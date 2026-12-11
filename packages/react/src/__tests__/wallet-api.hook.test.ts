@@ -16,7 +16,13 @@ jest.mock('../contexts/fiat.context', () => ({ useFiatContext: () => ({ currenci
 import { useBuy } from '../hooks/buy.hook';
 import { useSell } from '../hooks/sell.hook';
 import { useWalletApi } from '../hooks/wallet-api.hook';
-import type { WalletListQuery, WalletSparkNetwork } from '../index';
+import type {
+  WalletDestination,
+  WalletDestinationRequest,
+  WalletListQuery,
+  WalletSparkNetwork,
+  WalletSparkSend,
+} from '../index';
 
 const mockFetch = jest.fn();
 const originalFetch = globalThis.fetch;
@@ -57,6 +63,58 @@ describe('useWalletApi', () => {
 
     mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ families }) });
     expect((await useWalletApi().getConfig()).sparkNetwork).toBeUndefined();
+  });
+
+  it('posts a destination text with the wallet session and answers what wallet-api classified', async () => {
+    const answer: WalletDestination = { kind: 'bolt11', family: 'spark', normalized: 'lnbc1example', amountSats: 1000 };
+    mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => answer });
+    const request: WalletDestinationRequest = { input: ' LIGHTNING:LNBC1EXAMPLE ', blockchain: 'BitcoinRegtest' };
+
+    await expect(useWalletApi('wallet-session').checkDestination(request)).resolves.toEqual(answer);
+    const [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/destination$/);
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual(request);
+    expect(authorization(init)).toBe('Bearer wallet-session');
+  });
+
+  it('renews a Spark send at the route of its id, without a body', async () => {
+    const send = { id: 's 1', status: 'requested' } as WalletSparkSend;
+    mockFetch.mockResolvedValue({ ok: true, status: 201, json: async () => send });
+
+    await expect(useWalletApi('wallet-session').renewSparkSend('s 1')).resolves.toEqual(send);
+    const [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/spark\/send\/s%201\/renew$/);
+    expect(init.method).toBe('POST');
+    expect(init.body).toBeUndefined();
+    expect(authorization(init)).toBe('Bearer wallet-session');
+  });
+
+  it('keeps the send that holds an invoice in a SparkInvoiceSendOpen refusal', async () => {
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        statusCode: 409,
+        message: 'SparkInvoiceSendOpen',
+        code: 'SparkInvoiceSendOpen',
+        sendId: 's-1',
+      }),
+    });
+    await expect(useWalletApi('wallet-session').renewSparkSend('s-2')).rejects.toMatchObject({
+      code: 'SparkInvoiceSendOpen',
+      sendId: 's-1',
+    });
+
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ statusCode: 409, message: 'x', code: 'X', sendId: 7 }),
+    });
+    const odd = await useWalletApi('wallet-session')
+      .renewSparkSend('s-2')
+      .catch((error: unknown) => error);
+    expect((odd as { sendId?: unknown }).sendId).toBeUndefined();
   });
 
   it('sends the wallet session, never the customer session', async () => {

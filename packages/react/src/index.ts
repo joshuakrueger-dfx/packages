@@ -328,9 +328,61 @@ export type {
   WalletFamilies,
   WalletFiatCurrency,
   WalletHistoryPeriod,
+  WalletDestination,
+  WalletDestinationFamily,
+  WalletDestinationKind,
+  WalletDestinationRequest,
+  WalletFeatureName,
+  WalletFeatures,
+  WalletSparkAmountFiat,
+  WalletSparkCreateReceiveRequest,
   WalletSparkNetwork,
+  WalletSparkPayment,
+  WalletSparkPayments,
+  WalletSparkPaymentsQuery,
+  WalletSparkRate,
+  WalletSparkReceive,
+  WalletSparkSend,
+  WalletSparkSendKind,
+  WalletSparkSendStatus,
+  WalletSparkState,
   WalletUpsertAddressRequest,
 } from './definitions/wallet-api';
+export type {
+  SparkWalletDestination,
+  SparkWalletPreparedSend,
+  SparkWalletSendDecision,
+  SparkWalletSendOptions,
+  SparkWalletSendOutcome,
+  SparkWalletSendProgress,
+  SparkWalletSendRequest,
+  SparkWalletSendResult,
+  SparkWalletSendStage,
+  SparkWalletSession,
+  SparkWalletSessionState,
+  SparkWalletSessionStatus,
+  SparkWalletStopReason,
+} from './definitions/spark-wallet';
+export {
+  SparkWalletStore,
+  SPARK_WALLET_REFRESH_MS,
+  SPARK_WALLET_PAYMENTS_LIMIT,
+} from './spark-wallet/spark-wallet.store';
+export type {
+  SparkWalletStoreOptions,
+  SparkWalletState,
+  SparkWalletSessionView,
+  SparkWalletBalance,
+  SparkWalletPaymentsView,
+  SparkWalletReceiving,
+  SparkWalletDestinationCheck,
+  SparkWalletSending,
+  SparkWalletFailure,
+} from './spark-wallet/spark-wallet.store';
+export { useSparkWallet } from './hooks/spark-wallet.hook';
+export type { SparkWalletInterface, UseSparkWalletOptions } from './hooks/spark-wallet.hook';
+export { SparkWalletContextProvider, useSparkWalletContext } from './contexts/spark-wallet.context';
+export type { SparkWalletContextProviderProps } from './contexts/spark-wallet.context';
 export { ChainUrl } from './definitions/chain';
 export type { ChainCapabilities, ChainFamily, ChainInfo, EvmFeeModel, NativeAssetInfo } from './definitions/chain';
 export {

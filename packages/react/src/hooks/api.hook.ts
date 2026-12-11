@@ -104,6 +104,7 @@ export function useApi(): ApiInterface {
                 typeof body?.retryable === 'boolean' ? body.retryable : undefined,
                 typeof body?.prepareId === 'string' ? body.prepareId : undefined,
                 typeof body?.userMessage === 'string' ? body.userMessage : undefined,
+                typeof body?.sendId === 'string' ? body.sendId : undefined,
               );
             });
         });
