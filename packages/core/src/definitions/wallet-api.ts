@@ -96,6 +96,9 @@ export const WalletApiUrl = {
   sparkSend: (id: string) => `wallet/spark/send/${walletSegment(id)}`,
   sparkSendSignature: (id: string) => `wallet/spark/send/${walletSegment(id)}/signature`,
   sparkSendRefusal: (id: string) => `wallet/spark/send/${walletSegment(id)}/refusal`,
+  sparkSendRenew: (id: string) => `wallet/spark/send/${walletSegment(id)}/renew`,
+  // What a scanned, pasted or typed text is and which family pays it (`destinationCheck`).
+  destination: 'wallet/destination',
   // Asset registry (switch `assetList`), portfolio (`portfolioHistory`), chain receipts (`chainReceipts`).
   assets: 'wallet/assets',
   portfolio: 'wallet/portfolio',
@@ -195,6 +198,16 @@ export type WalletApiErrorCode =
   | 'SparkDestinationUnsupported'
   | 'SparkAmountRequired'
   | 'SparkInvoiceSendOpen'
+  | 'SparkAmountConflict'
+  | 'SparkAmountInvalid'
+  | 'SparkInvoiceExpired'
+  | 'SparkRequestIdConflict'
+  // The destination check (`POST /wallet/destination`).
+  | 'DestinationRateLimited'
+  | 'DestinationUnrecognized'
+  | 'DestinationUnsupported'
+  | 'DestinationOtherNetwork'
+  | 'DestinationExpired'
   // The payment life cycle (wallet-api docs/payment-lifecycle.md).
   | 'PaymentUnresolved'
   | 'PaymentNotSubmitted'
@@ -231,7 +244,7 @@ export type WalletApiErrorCode =
   | 'DescriptorTypeRegistered'
   | 'TooManyDescriptors'
   // A feature that is deployed but switched off in this environment (`walletFeatures` of wallet-api): every route of
-  // the feature answers 403 before any other work. `GET /wallet/config` does not list the features.
+  // the feature answers 403 before any other work. `GET /wallet/config` lists the switches under `features`.
   | 'WalletFeatureDisabled'
   // Portfolio and receipts.
   | 'PortfolioRateLimited'
@@ -286,7 +299,8 @@ export function isWalletFeatureDisabled(error: unknown): boolean {
  * A refusal of a wallet-api payment route (`POST account`, `prepare`, `submit` of `/wallet/bitcoin/:blockchain/`),
  * read from the `ApiException` the client throws. `userMessage` is a sentence meant for the user (show it, never the
  * code); `retryable` says whether the same request can succeed when it is sent again; `prepareId` names the
- * payment that is still being sent (`PaymentUnresolved`).
+ * payment that is still being sent (`PaymentUnresolved`), `sendId` the Spark send that holds an invoice
+ * (`SparkInvoiceSendOpen`).
  */
 export interface WalletApiRefusal {
   statusCode: number;
@@ -294,6 +308,7 @@ export interface WalletApiRefusal {
   userMessage: string;
   retryable: boolean;
   prepareId?: string;
+  sendId?: string;
 }
 
 /**
@@ -304,7 +319,7 @@ export interface WalletApiRefusal {
  */
 export function walletApiRefusal(error: unknown): WalletApiRefusal | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
-  const { statusCode, code, userMessage, retryable, prepareId } = error as Partial<WalletApiRefusal>;
+  const { statusCode, code, userMessage, retryable, prepareId, sendId } = error as Partial<WalletApiRefusal>;
   if (
     typeof retryable !== 'boolean' ||
     typeof userMessage !== 'string' ||
@@ -313,7 +328,14 @@ export function walletApiRefusal(error: unknown): WalletApiRefusal | undefined {
   ) {
     return undefined;
   }
-  return { statusCode, code, userMessage, retryable, ...(typeof prepareId === 'string' ? { prepareId } : {}) };
+  return {
+    statusCode,
+    code,
+    userMessage,
+    retryable,
+    ...(typeof prepareId === 'string' ? { prepareId } : {}),
+    ...(typeof sendId === 'string' ? { sendId } : {}),
+  };
 }
 
 // --- WebAuthn JSON (shapes of @simplewebauthn/server, base64url strings) -----------------------------------
@@ -488,6 +510,64 @@ export interface WalletConfig {
    * absent means `mainnet`.
    */
   sparkNetwork?: WalletSparkNetwork;
+  /**
+   * The feature switches of the environment (`walletFeatures` of wallet-api), each `true` or `false`, for example
+   * `destinationCheck` for `POST /wallet/destination`. A feature that is off answers 403 `WalletFeatureDisabled` on
+   * its routes. Absent on a wallet-api that does not list them yet; a switch this client does not know is a string
+   * key like the others.
+   */
+  features?: WalletFeatures;
+}
+
+/** The feature switches `GET /wallet/config` lists; a wallet-api may list more than this client knows. */
+export type WalletFeatures = { [feature in WalletFeatureName]?: boolean } & { [feature: string]: boolean | undefined };
+
+export type WalletFeatureName =
+  | 'assetList'
+  | 'businessReceipts'
+  | 'chainReceipts'
+  | 'destinationCheck'
+  | 'dfxHistory'
+  | 'fiatBalances'
+  | 'hardwareWallets'
+  | 'passwordWallet'
+  | 'portfolioHistory'
+  | 'ultra'
+  | 'walletManagement';
+
+// --- Destination --------------------------------------------------------------------------------------------
+
+/** `POST /wallet/destination` (bearer; switch `destinationCheck`). */
+export interface WalletDestinationRequest {
+  /** The raw text of a QR code, a paste or a manual entry, 1 to 2048 characters; the app decodes nothing itself. */
+  input: string;
+  /** The blockchain id of the Bitcoin routes the wallet pays on; default `Bitcoin`. */
+  blockchain?: WalletBitcoinBlockchain | string;
+}
+
+export type WalletDestinationKind = 'bolt11' | 'sparkAddress' | 'bitcoinAddress';
+
+/** The wallet family that pays a destination: `spark` for `bolt11` and `sparkAddress`, `bitcoin` else. */
+export type WalletDestinationFamily = 'spark' | 'bitcoin';
+
+/**
+ * Answer of `POST /wallet/destination` (200; the route stores nothing). Refusals: 403 `WalletFeatureDisabled`, 401
+ * `SessionRequired`/`SessionInvalid`, 400 `BadRequest`, 429 `DestinationRateLimited`, 400 `DestinationUnrecognized`,
+ * `DestinationUnsupported`, `DestinationOtherNetwork`, `DestinationExpired` (these five carry `userMessage` and
+ * `retryable`, see {@link walletApiRefusal}), 404 `EsploraNotConfigured` for a blockchain the Bitcoin routes do not
+ * answer for.
+ */
+export interface WalletDestination {
+  kind: WalletDestinationKind | string;
+  family: WalletDestinationFamily | string;
+  /** The destination as the send routes take it (`POST /wallet/spark/send`, `POST /wallet/bitcoin/:blockchain/prepare`). */
+  normalized: string;
+  /** Only for `bitcoinAddress`: the blockchain id of the Bitcoin routes. */
+  blockchain?: string;
+  /** The amount the destination asks for, in sats: of the invoice, or of a BIP-21 URI. */
+  amountSats?: number;
+  /** Only for `bolt11`: when the invoice expires, ISO 8601. */
+  expiresAt?: string;
 }
 
 // --- Prices -------------------------------------------------------------------------------------------------
@@ -1652,15 +1732,50 @@ export interface WalletSparkReceive {
   updatedAt: string;
 }
 
-/** `POST /wallet/spark/send` (bearer). */
+/**
+ * An amount in fiat: `amount` a decimal string with at most nine digits before the point and at most two after it,
+ * without a sign or a leading zero, above zero (`"10.50"`, `"10.5"`, `"10"`). A send answers it with two decimal
+ * places.
+ */
+export interface WalletSparkAmountFiat {
+  amount: string;
+  currency: WalletFiatCurrency;
+}
+
+/** The price a fiat amount was converted with: `price` of one bitcoin in `currency`, `time` of that quote (ISO 8601). */
+export interface WalletSparkRate {
+  currency: WalletFiatCurrency | string;
+  price: number;
+  time: string;
+}
+
+/**
+ * `POST /wallet/spark/send` (bearer, 201). A Spark address needs an amount (400 `SparkAmountRequired`), for an invoice
+ * both amounts are optional; `amountSats` and `amountFiat` at once answer 400 `SparkAmountConflict`, a malformed
+ * `amountFiat` 400 `SparkAmountInvalid`, an invoice that has expired 410 `SparkInvoiceExpired`, a fiat amount without
+ * a price of the last 60 seconds 503 `PricesNotSynced`. While another send of the account holds the invoice: 409
+ * `SparkInvoiceSendOpen`, whose error names that send as `sendId` (`ApiException.sendId`).
+ */
 export interface WalletSparkCreateSendRequest {
   /**
-   * What the user pasted or scanned: a mainnet Spark address or a mainnet BOLT11 invoice (an optional `lightning:`
-   * prefix is dropped). Anything else is refused with 400 `SparkDestinationUnsupported`.
+   * What the user pasted or scanned: a Spark address or a BOLT11 invoice (an optional `lightning:` prefix is
+   * dropped), as `normalized` of `POST /wallet/destination` answers it. Anything else is refused with 400
+   * `SparkDestinationUnsupported`.
    */
   destination: string;
+  /** 1 to 2,100,000,000,000,000. */
   amountSats?: number;
+  /** Instead of `amountSats`: wallet-api converts it once with its current price and rounds up to the next sat. */
+  amountFiat?: WalletSparkAmountFiat;
+  /**
+   * A UUID the device makes once per payment intent and sends with every repetition of the request. The same id with
+   * the same destination and amount answers the same send again (201) in whatever state it is, and stores nothing; with
+   * another destination or amount it answers 409 `SparkRequestIdConflict`.
+   */
+  clientRequestId?: string;
 }
+
+export type WalletSparkSendKind = 'bolt11' | 'sparkAddress';
 
 /**
  * `publishing`: the sync service is publishing the signed package; `unknown`: the outcome of a publish is not known
@@ -1677,11 +1792,26 @@ export type WalletSparkSendStatus =
   | 'refused'
   | 'expired';
 
-/** Answer of `POST /wallet/spark/send` and `GET /wallet/spark/send/:id` (bearer). */
+/**
+ * Answer of every send route: `POST /wallet/spark/send`, `GET /wallet/spark/send/:id`, and `POST
+ * /wallet/spark/send/:id/signature`, `/refusal` and `/renew` (bearer). Every field is always present; one without a
+ * value is `null`.
+ */
 export interface WalletSparkSend {
   id: string;
+  /** As stored: the invoice in lower case, or the Spark address. */
   destination: string;
+  kind: WalletSparkSendKind | string;
+  /** For `bolt11`: when the invoice expires, ISO 8601; `null` for `sparkAddress`. */
+  invoiceExpiresAt: string | null;
+  /** The amount requested, in sats: the request's `amountSats`, or the conversion of `amountFiat`. */
   amountSats: number | null;
+  /** As stored, `amount` with two decimal places; `null` when the amount was not entered in fiat. */
+  amountFiat: WalletSparkAmountFiat | null;
+  /** The price `amountFiat` was converted with; `null` without `amountFiat`. It never changes, also not on a renewal. */
+  rate: WalletSparkRate | null;
+  /** The request id, in lower case. */
+  clientRequestId: string | null;
   status: WalletSparkSendStatus | string;
   /** The SDK's `UnsignedTransferPackage` in the JSON encoding above, while `prepared`. */
   package: unknown;
@@ -1699,7 +1829,18 @@ export interface WalletSparkSend {
   updatedAt: string;
 }
 
-/** `POST /wallet/spark/send/:id/signature` (bearer): the SDK's `TransferSignature` in the JSON encoding above. */
+/**
+ * `POST /wallet/spark/send/:id/signature` (bearer): the SDK's `TransferSignature` in the JSON encoding above. 410
+ * `SparkRequestExpired` for a package that has run out by time (the client then renews the send), 409
+ * `SparkRequestClosed` for a send that is not `prepared`.
+ *
+ * `POST /wallet/spark/send/:id/renew` (bearer, no body, 201 with the send): a prepared send the device has not signed
+ * (its package valid or run out), or an expired send that was never signed, goes back to `requested` with `package`,
+ * `amountSat`, `feeSat`, `target`, `preparedAt` and `expiresAt` `null`; a `requested` send is answered unchanged. 409
+ * `SparkRequestClosed` for a send that is signed, publishing, published, unknown, failed, refused, or expired after
+ * its signature; 410 `SparkInvoiceExpired`; 409 `SparkInvoiceSendOpen` with `sendId`; 429 `SparkTooManyOpenRequests`;
+ * 404 `SparkRequestNotFound`.
+ */
 export interface WalletSparkSendSignatureRequest {
   signature: { type: 'transfer'; signed: unknown };
 }

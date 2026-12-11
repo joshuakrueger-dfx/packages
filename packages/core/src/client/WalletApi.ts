@@ -55,6 +55,8 @@ import {
   WalletBtcPricePoint,
   WalletConfig,
   WalletCredential,
+  WalletDestination,
+  WalletDestinationRequest,
   WalletDiagnostic,
   WalletDiagnosticResponse,
   WalletEncryptedSlot,
@@ -568,6 +570,24 @@ export class WalletApi {
   /** Closes a prepared send this device will not sign (the user declined, or the package failed the check). */
   async sparkRefuseSend(id: string, request: WalletSparkRefusalRequest, token?: string): Promise<WalletSparkSend> {
     return this.sessionCall({ url: WalletApiUrl.sparkSendRefusal(id), method: 'POST', data: request }, token);
+  }
+
+  /**
+   * Sends a prepared send the device has not signed (or an expired one that was never signed) back to be prepared
+   * again; it is `requested` then and gets a new package. A signed send is never renewed (409 `SparkRequestClosed`).
+   */
+  async sparkRenewSend(id: string, token?: string): Promise<WalletSparkSend> {
+    return this.sessionCall({ url: WalletApiUrl.sparkSendRenew(id), method: 'POST' }, token);
+  }
+
+  // --- Destination (bearer; switch `destinationCheck`) ------------------------------------------------------
+
+  /**
+   * What the text of a QR code, a paste or a manual entry is and which family pays it. wallet-api decodes the text
+   * and reaches no other service; the answer's `normalized` is what the send routes take.
+   */
+  async destination(request: WalletDestinationRequest, token?: string): Promise<WalletDestination> {
+    return this.sessionCall({ url: WalletApiUrl.destination, method: 'POST', data: request }, token);
   }
 
   // ----------------------------------------------------------------------------------------------------------

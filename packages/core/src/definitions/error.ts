@@ -24,6 +24,8 @@ export interface ApiError {
   userMessage?: string;
   /** wallet-api `PaymentUnresolved`: the prepared payment that is still being sent. Absent otherwise. */
   prepareId?: string;
+  /** wallet-api `SparkInvoiceSendOpen`: the send that holds the invoice. Absent otherwise. */
+  sendId?: string;
 }
 
 export class ApiException extends Error implements ApiError {
@@ -35,6 +37,7 @@ export class ApiException extends Error implements ApiError {
     public readonly retryable?: boolean,
     public readonly prepareId?: string,
     public readonly userMessage?: string,
+    public readonly sendId?: string,
   ) {
     super(message);
     this.name = 'ApiException';

@@ -8,8 +8,21 @@ import { WalletBitcoinBalanceHistory } from '../definitions/wallet-api';
 import {
   WalletApi as PublicWalletApi,
   walletApiRefusal,
+  ApiException as PublicApiException,
+  WalletApiUrl as PublicWalletApiUrl,
+  type SparkWalletSendResult as PublicSparkWalletSendResult,
+  type SparkWalletSession as PublicSparkWalletSession,
   type WalletApiErrorCode as PublicWalletApiErrorCode,
   type WalletConfig as PublicWalletConfig,
+  type WalletDestination as PublicWalletDestination,
+  type WalletDestinationRequest as PublicWalletDestinationRequest,
+  type WalletFeatureName as PublicWalletFeatureName,
+  type WalletFeatures as PublicWalletFeatures,
+  type WalletSparkAmountFiat as PublicWalletSparkAmountFiat,
+  type WalletSparkCreateSendRequest as PublicWalletSparkCreateSendRequest,
+  type WalletSparkRate as PublicWalletSparkRate,
+  type WalletSparkSend as PublicWalletSparkSend,
+  type WalletSparkSendKind as PublicWalletSparkSendKind,
   type WalletSparkNetwork as PublicWalletSparkNetwork,
   type WalletRevokeFinishRequest as PublicWalletRevokeFinishRequest,
 } from '../index';
@@ -587,6 +600,151 @@ describe('WalletApi Spark', () => {
     const api = new WalletApi(mock);
     await expect(api.sparkSend('..')).rejects.toThrow('Path segment leaves wallet-api');
     expect(mock.request).not.toHaveBeenCalled();
+  });
+});
+
+describe('WalletApi destination check and Spark sends (through the package root)', () => {
+  const SEND: PublicWalletSparkSend = {
+    id: '5d3c6f0e-8f2b-4a7e-9c55-2c1d7e0a9b11',
+    destination: 'lnbc1example',
+    kind: 'bolt11',
+    invoiceExpiresAt: '2026-12-11T13:00:00.000Z',
+    amountSats: 14480,
+    amountFiat: { amount: '10.50', currency: 'chf' },
+    rate: { currency: 'chf', price: 72514.31, time: '2026-12-11T11:59:50.000Z' },
+    clientRequestId: '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01',
+    status: 'requested',
+    package: null,
+    amountSat: null,
+    feeSat: null,
+    target: null,
+    paymentId: null,
+    errorCode: null,
+    createdAt: '2026-12-11T12:00:00.000Z',
+    preparedAt: null,
+    signedAt: null,
+    publishedAt: null,
+    expiresAt: null,
+    updatedAt: '2026-12-11T12:00:00.000Z',
+  };
+
+  it('posts the destination text with the wallet session and answers what wallet-api classified', async () => {
+    const answer: PublicWalletDestination = {
+      kind: 'bolt11',
+      family: 'spark',
+      normalized: 'lnbc1example',
+      amountSats: 1000,
+      expiresAt: '2026-12-11T13:00:00.000Z',
+    };
+    const mock = createMockHttpClient(answer);
+    const api = new PublicWalletApi(mock);
+    api.setSessionToken('wallet-token');
+
+    const request: PublicWalletDestinationRequest = { input: ' LIGHTNING:LNBC1EXAMPLE ', blockchain: 'BitcoinRegtest' };
+    await expect(api.destination(request)).resolves.toEqual(answer);
+    expect(lastCall(mock)).toEqual({ url: 'wallet/destination', method: 'POST', data: request, token: 'wallet-token' });
+    expect(PublicWalletApiUrl.destination).toBe('wallet/destination');
+
+    await api.destination({ input: 'bc1qexample' }, 'other');
+    expect(lastCall(mock)).toEqual({
+      url: 'wallet/destination',
+      method: 'POST',
+      data: { input: 'bc1qexample' },
+      token: 'other',
+    });
+  });
+
+  it('creates a send with a fiat amount and a request id, and one in sats', async () => {
+    const mock = createMockHttpClient(SEND);
+    const api = new PublicWalletApi(mock);
+    const fiat: PublicWalletSparkCreateSendRequest = {
+      destination: 'lnbc1example',
+      amountFiat: { amount: '10.50', currency: 'chf' },
+      clientRequestId: '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01',
+    };
+
+    const send = await api.sparkCreateSend(fiat, 's');
+    expect(lastCall(mock)).toEqual({ url: 'wallet/spark/send', method: 'POST', data: fiat, token: 's' });
+    const amountFiat: PublicWalletSparkAmountFiat | null = send.amountFiat;
+    const rate: PublicWalletSparkRate | null = send.rate;
+    const kind: PublicWalletSparkSendKind | string = send.kind;
+    expect({ amountFiat, rate, kind }).toEqual({ amountFiat: SEND.amountFiat, rate: SEND.rate, kind: 'bolt11' });
+    expect(send.clientRequestId).toBe(fiat.clientRequestId);
+    expect(send.invoiceExpiresAt).toBe('2026-12-11T13:00:00.000Z');
+
+    const sats = { destination: 'spark1example', amountSats: 1000, clientRequestId: fiat.clientRequestId };
+    await api.sparkCreateSend(sats, 's');
+    expect(lastCall(mock)).toEqual({ url: 'wallet/spark/send', method: 'POST', data: sats, token: 's' });
+  });
+
+  it('renews a send without a body, at the route of its id', async () => {
+    const mock = createMockHttpClient(SEND);
+    const api = new PublicWalletApi(mock);
+    api.setSessionToken('wallet-token');
+
+    await expect(api.sparkRenewSend(SEND.id)).resolves.toEqual(SEND);
+    expect(lastCall(mock)).toEqual({
+      url: `wallet/spark/send/${SEND.id}/renew`,
+      method: 'POST',
+      token: 'wallet-token',
+    });
+    expect(PublicWalletApiUrl.sparkSendRenew('a b')).toBe('wallet/spark/send/a%20b/renew');
+    await expect(api.sparkRenewSend('..')).rejects.toThrow('Path segment leaves wallet-api');
+  });
+
+  it('reads the send that holds an invoice from a SparkInvoiceSendOpen refusal', () => {
+    const open = new PublicApiException(
+      409,
+      'SparkInvoiceSendOpen',
+      'SparkInvoiceSendOpen',
+      undefined,
+      true,
+      undefined,
+      'Wait.',
+      's-1',
+    );
+    expect(open.sendId).toBe('s-1');
+    expect(walletApiRefusal(open)).toEqual({
+      statusCode: 409,
+      code: 'SparkInvoiceSendOpen',
+      userMessage: 'Wait.',
+      retryable: true,
+      sendId: 's-1',
+    });
+    expect(new PublicApiException(409, 'x').sendId).toBeUndefined();
+    const code: PublicWalletApiErrorCode[] = [
+      'SparkAmountConflict',
+      'SparkAmountInvalid',
+      'SparkInvoiceExpired',
+      'SparkRequestIdConflict',
+      'DestinationRateLimited',
+      'DestinationUnrecognized',
+      'DestinationUnsupported',
+      'DestinationOtherNetwork',
+      'DestinationExpired',
+    ];
+    expect(new Set(code).size).toBe(9);
+  });
+
+  it('answers the feature switches of the config, absent on a wallet-api that does not list them', async () => {
+    const families = { bitcoin: true, spark: false, evm: false };
+    const features: PublicWalletFeatures = { destinationCheck: true, assetList: false, somethingNewer: true };
+    const mock = createMockHttpClient({ families, features });
+    const config = await new PublicWalletApi(mock).config();
+    const name: PublicWalletFeatureName = 'destinationCheck';
+    expect(config.features?.[name]).toBe(true);
+    expect(config.features?.somethingNewer).toBe(true);
+    expect((await new PublicWalletApi(createMockHttpClient({ families })).config()).features).toBeUndefined();
+  });
+
+  it('describes the session of a Spark wallet for a screen', () => {
+    const result: PublicSparkWalletSendResult = { send: SEND, outcome: 'unknown', final: false, mayPayAgain: false };
+    const session: Pick<PublicSparkWalletSession, 'readSend' | 'sessionState'> = {
+      sessionState: { status: 'running', attempt: 0 },
+      readSend: async () => result,
+    };
+    expect(session.sessionState.status).toBe('running');
+    return expect(session.readSend('x')).resolves.toBe(result);
   });
 });
 
