@@ -55,9 +55,10 @@ export interface SparkWalletSendRequest {
   /** The amount in fiat instead: wallet-api converts it once, and the user confirms the sats it answers. */
   amountFiat?: WalletSparkAmountFiat;
   /**
-   * Most the user agreed to pay in total (amount plus fee), in sats. Required for an amount in sats and for an invoice
-   * with its own amount. With `amountFiat` it is an optional upper bound: the total is fixed by what the user
-   * confirms once the send is prepared.
+   * An optional upper bound for the total (amount plus fee), in sats, checked before the user is asked. Without it
+   * the total is fixed by what the user confirms once the send is prepared: the device signs only the package whose
+   * amount and fee the confirmation showed. The fee is then bounded by nothing but that confirmation, so the screen
+   * must show it.
    */
   maxTotalSats?: number;
   /**
