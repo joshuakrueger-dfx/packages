@@ -3,6 +3,32 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.12.0-beta.11](https://github.com/DFXswiss/packages/compare/@dfx.swiss/react@1.7.0-beta.0...@dfx.swiss/react@1.12.0-beta.11) (2026-12-11)
+
+### Bug Fixes
+
+- **core,react:** format the fiat type tests and state when dfxReference is null ([55cc825](https://github.com/DFXswiss/packages/commit/55cc825e084398b7a5d78242914fb94ca22f3751))
+- **core:** name the wallet list filter refusal WalletFilterInvalid ([59b24ad](https://github.com/DFXswiss/packages/commit/59b24add4d5edc19674cc591f713c54012e0ad3d))
+- **react:** keep the support chat sync alive, and let a failed message be sent again ([#210](https://github.com/DFXswiss/packages/issues/210)) ([a3bace9](https://github.com/DFXswiss/packages/commit/a3bace9de2171ad179f7311028eedb7d7e38b6f7))
+- **react:** refresh the cached user after updateMail ([#196](https://github.com/DFXswiss/packages/issues/196)) ([9462884](https://github.com/DFXswiss/packages/commit/9462884498b296decbfb024f8c602455a5627eba)), closes [#473](https://github.com/DFXswiss/packages/issues/473)
+- **react:** show a route list the API leaves out as no routes ([4b721f0](https://github.com/DFXswiss/packages/commit/4b721f0ec9a3775fa94a976b5c03a9ec840af604)), closes [#316](https://github.com/DFXswiss/packages/issues/316)
+- **react:** swallow blocked localStorage in the auth token store ([#229](https://github.com/DFXswiss/packages/issues/229)) ([3d0ca6a](https://github.com/DFXswiss/packages/commit/3d0ca6ad03b3b195386c0047db6cbe95030707b8))
+- **wallet,core,react:** review 1 findings of the seed import ([c7c7095](https://github.com/DFXswiss/packages/commit/c7c7095f8932aedcf71cdde5852290a8542a21f0))
+
+### Features
+
+- **core,react,wallet:** add the wallet-api sign-out call (M-07) ([e92b730](https://github.com/DFXswiss/packages/commit/e92b730547a27f656849fe90f952c6662a3ce53c))
+- **core,react,wallet:** encrypted seed import for the passkey wallet (M-03 part B) ([98f4459](https://github.com/DFXswiss/packages/commit/98f44593f5e17d6245886ebde362011beb72a7ab))
+- **core,react,wallet:** release a prepared Bitcoin payment that will not be submitted ([25cdbc1](https://github.com/DFXswiss/packages/commit/25cdbc133ee9299ffddbb359e6f906ce0e3c4b55)), closes [DFXswiss/wallet-api#94](https://github.com/DFXswiss/wallet-api/issues/94)
+- **core,react:** add the merchant info call ([#256](https://github.com/DFXswiss/packages/issues/256)) ([f922082](https://github.com/DFXswiss/packages/commit/f9220826c8a2eb13b2752beb09c712e6b3be800a))
+- **core,react:** add the sell address check call ([#262](https://github.com/DFXswiss/packages/issues/262)) ([14e31f8](https://github.com/DFXswiss/packages/commit/14e31f8c214af6f489d143b64c684b45aa9ed3a6))
+- **core,react:** filter the wallet list by kind and blockchain ([13817e2](https://github.com/DFXswiss/packages/commit/13817e2fd9b99d3d1dcbc3a117793f0a4c11d363))
+- **core,react:** let the buy invoice call target the collection account ([#204](https://github.com/DFXswiss/packages/issues/204)) ([d388d81](https://github.com/DFXswiss/packages/commit/d388d8105a539e56f78d246462c6ca021233bf39)), closes [DFXswiss/api#4686](https://github.com/DFXswiss/api/issues/4686) [DFXswiss/services#1270](https://github.com/DFXswiss/services/issues/1270) [#152](https://github.com/DFXswiss/packages/issues/152) [DFXswiss/api#4686](https://github.com/DFXswiss/api/issues/4686) [DFXswiss/services#1270](https://github.com/DFXswiss/services/issues/1270)
+- **core,react:** type the fiat entries of the wallet history and the fiat assets of the portfolio ([6264f96](https://github.com/DFXswiss/packages/commit/6264f96b334152d8dee9bc056691a29df3e3dfe1))
+- **core,wallet,react:** add the wallet-api client and Bitcoin send ([#271](https://github.com/DFXswiss/packages/issues/271)) ([ed8d403](https://github.com/DFXswiss/packages/commit/ed8d4039ab639b73e3ba6a2bbe00c7eb16e7187f))
+- **core:** add the Yapeal personal IBAN provider member ([#211](https://github.com/DFXswiss/packages/issues/211)) ([2880e00](https://github.com/DFXswiss/packages/commit/2880e00f161f311a15bc6e454dc08937fa5c3754))
+- **react:** let a useApi call send request headers of its own ([5f151df](https://github.com/DFXswiss/packages/commit/5f151df111cbdf3d2a0ae98689baf92029743e25))
+
 # [1.12.0-beta.10](https://github.com/DFXswiss/packages/compare/@dfx.swiss/react@1.12.0-beta.9...@dfx.swiss/react@1.12.0-beta.10) (2026-12-10)
 
 ### Bug Fixes
