@@ -217,7 +217,14 @@ seed, and only as ciphertext (section "Imported seeds").
 - **Wire format:** SDK values travel as JSON; a `Uint8Array` is `{ "$bytes": "<lower-case hex>" }`, a `bigint`
   `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`).
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
-  waits (up to 60 s) for its payment request. Only receives started this way get their signatures.
+  waits (up to 60 s) for its payment request. Only receives started this way get their signatures. The answer
+  carries `invoiceExpiresAt`, `paid` (`false`, then `true`; `null` for a Spark address), `paidAt` and `paymentId`.
+  `followReceive(id, { intervalMs?, stopped?, onUpdate? })` reads `GET receive/:id` every 5 s
+  (`SPARK_RECEIVE_FOLLOW_MS`; wallet-api stores a payment with its sync every 30 s) and answers
+  `{ receive, outcome }`: `paid`; `expired` once the invoice ran out and a read 60 s later
+  (`SPARK_RECEIVE_FOLLOW_GRACE_MS`) still shows it unpaid; `stopped` when `stopped()` says so; `none` for what cannot
+  be followed (a Spark address, a receive that is not ready, a wallet-api without `paid`). It reads nothing while the
+  page is hidden or offline, as the session does.
 - **Sending (spike 6.1):** `send({ destination, amountSats? | amountFiat?, maxTotalSats?, clientRequestId? }, confirm,
   { onProgress? })` reads the destination on the
   device (`parseSparkDestination`: plain Spark address or BOLT11 invoice of the session's network, the two
@@ -275,6 +282,25 @@ seed, and only as ciphertext (section "Imported seeds").
   ended). `readSend(id)` reads a send, `followSend(id)` follows one to its end, both for example after a reload;
   `renewSend(id)` renews one by id. They only read or renew: a send of an earlier page load is not bound to the new
   session, so the device still refuses sign requests of it.
+- **Open sends after a reload (owner decision of 2026-12-11: wallet-api lists open payments, the client keeps no
+  storage of its own as the source of truth):** `sends({ open? })` reads `GET sends`: the sends that are not final
+  and, without `open: true`, those that became final in the last 24 hours, newest first. `sparkSendResume(row)` of
+  `@dfx.swiss/core` names what to do with each row:
+  - `follow` (`signed`, `publishing`, `unknown`, any row with `signedAt`): `followSend(row.id)`. It is only read; it
+    is never signed, renewed, declined or paid again while it is not final.
+  - `takeUp` (`requested`, `prepared` with a `clientRequestId`): `send(sparkSendRequestOfSend(row), confirm)`. The row
+    carries everything `send()` needs: `destination`, the amount as it was entered (`amountFiat`, else `amountSats`;
+    none for an invoice without a stored amount) and `clientRequestId`, which makes wallet-api answer the same send.
+    It is prepared, checked and confirmed again like a new one. `maxTotalSats` is not stored and not needed (the
+    confirmation binds the total).
+  - `declineOnly`: an unsigned row without `clientRequestId` (a send made without one) cannot be taken up through
+    `send()`; decline it or let it expire.
+  - `declineSend(id)` closes a prepared send as refused with `user-declined` (409 `SparkRequestClosed` from
+    wallet-api for a send that is not `prepared`).
+  - **A signed send after a reload, as it is today:** the new session did not confirm it, so it is not bound to that
+    session, and a sign request the sync service still makes for it (job `send` with its id) is refused with
+    `policy`. Following only reads. The sign policy is unchanged by this; whether such a send still needs a device
+    signature after its transfer signature is a question for the sync service.
 - **For a screen:** `SparkDeviceSession` implements `SparkWalletSession` of `@dfx.swiss/core`, the shape
   `useSparkWallet` of `@dfx.swiss/react` takes; neither package imports the other.
 - **Reports:** a failed SDK load throws `SparkSdkUnavailableError` with only the kind of the cause (`causeKind`), never
@@ -684,6 +710,11 @@ const spark = new SparkDeviceSession({ enabled, api: api.wallet, token, accountI
   `confirm` directly from the handler of the confirming click (not after an animation, a timer or another request),
   and call `change()` directly from the click on the switch. Where a browser still refuses the prompt
   (`passkey-declined`), the payment is unsigned and can be started again with a new click.
+- **Showing the prompt of a Bitcoin payment:** `new BitcoinSend({ …, onPasskeyPrompt })` reports `'open'` directly
+  before the passkey is asked (after `confirm`, or after a 403 `PaymentConfirmationRequired`) and `'closed'` once the
+  prompt has ended, with or without an assertion, so a screen needs no wrapper around `PaymentConfirmation`. It is
+  not called while the setting is off; without the option nothing changes; what the callback throws is ignored. A
+  Spark send reports the same step as the stage `verifying`.
 - **DFX Ultra:** wallet-api asks for the same confirmation on `ultra/:blockchain/submit`
   (`WalletUltraSubmitRequest.confirmation` of `@dfx.swiss/core`). This package has no Ultra send and asks no passkey
   there.
