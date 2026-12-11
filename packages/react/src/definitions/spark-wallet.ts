@@ -12,4 +12,5 @@ export type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentConfirmationControl,
 } from '@dfx.swiss/core';

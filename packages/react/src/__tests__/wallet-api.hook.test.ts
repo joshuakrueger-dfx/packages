@@ -20,6 +20,12 @@ import type {
   WalletDestination,
   WalletDestinationRequest,
   WalletListQuery,
+  WalletPaymentConfirmation,
+  WalletPaymentConfirmationBeginRequest,
+  WalletPaymentConfirmationBeginResponse,
+  WalletPaymentConfirmationSetting,
+  WalletPaymentConfirmationSettingRequest,
+  WalletPaymentKind,
   WalletSparkNetwork,
   WalletSparkSend,
 } from '../index';
@@ -449,6 +455,65 @@ describe('useWalletApi: assets, portfolio, receipts, password wallet and wallet 
     const submit = { preparedId: 'p-1', psbt: 'cHNidP8A' };
     await api.submitUltraSend('BitcoinRegtest', submit);
     expectCall(/\/v1\/wallet\/ultra\/BitcoinRegtest\/submit$/, 'POST', 'Bearer wallet-session', submit);
+  });
+
+  it('reads and changes "passkey before every payment" and begins a payment confirmation with the wallet session', async () => {
+    const api = await rootApi('wallet-session');
+    const setting: WalletPaymentConfirmationSetting = { passkeyBeforePayment: true };
+    const begin: WalletPaymentConfirmationBeginResponse = {
+      challengeId: 'c-1',
+      challenge: 'AAAA',
+      rpId: 'app.dfx.swiss',
+      userVerification: 'required',
+      allowCredentials: [],
+    };
+    const confirmation: WalletPaymentConfirmation = { challengeId: 'c-1', response: { id: 'cred' } };
+
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => setting });
+    await expect(api.getPaymentConfirmation()).resolves.toEqual(setting);
+    expectCall(/\/v1\/wallet\/payment-confirmation$/, 'GET', 'Bearer wallet-session');
+
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 201, json: async () => begin });
+    await expect(api.beginPaymentConfirmationSetting()).resolves.toEqual(begin);
+    expectCall(/\/v1\/wallet\/payment-confirmation\/setting\/begin$/, 'POST', 'Bearer wallet-session', {});
+
+    const change: WalletPaymentConfirmationSettingRequest = { passkeyBeforePayment: false, ...confirmation };
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ passkeyBeforePayment: false }) });
+    await expect(api.setPaymentConfirmation(change)).resolves.toEqual({ passkeyBeforePayment: false });
+    expectCall(/\/v1\/wallet\/payment-confirmation\/setting$/, 'PUT', 'Bearer wallet-session', change);
+
+    const kind: WalletPaymentKind = 'spark';
+    const payment: WalletPaymentConfirmationBeginRequest = { kind, paymentId: 's-1' };
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 201, json: async () => begin });
+    await expect(api.beginPaymentConfirmation(payment)).resolves.toEqual(begin);
+    expectCall(/\/v1\/wallet\/payment-confirmation\/begin$/, 'POST', 'Bearer wallet-session', payment);
+
+    // The payment routes carry the assertion.
+    await api.submitBitcoinSend('BitcoinRegtest', { prepareId: 'p', transactionHex: '02', confirmation });
+    expectCall(/\/v1\/wallet\/bitcoin\/BitcoinRegtest\/submit$/, 'POST', 'Bearer wallet-session', {
+      prepareId: 'p',
+      transactionHex: '02',
+      confirmation,
+    });
+  });
+
+  it('surfaces a payment route that asks for the passkey by its code', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      statusText: 'Forbidden',
+      json: async () => ({
+        statusCode: 403,
+        code: 'PaymentConfirmationRequired',
+        message: 'PaymentConfirmationRequired',
+        userMessage: 'Confirm this payment with your passkey.',
+        retryable: false,
+      }),
+    });
+    const api = await rootApi('wallet-session');
+    await expect(
+      api.submitBitcoinSend('BitcoinRegtest', { prepareId: 'p', transactionHex: '02' }),
+    ).rejects.toMatchObject({ statusCode: 403, code: 'PaymentConfirmationRequired', retryable: false });
   });
 
   it('surfaces a switched-off feature by its code and keeps the customer session', async () => {

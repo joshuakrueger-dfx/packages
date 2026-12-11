@@ -63,6 +63,10 @@ import {
   WalletImportedSeedRequest,
   WalletDestination,
   WalletDestinationRequest,
+  WalletPaymentConfirmationBeginRequest,
+  WalletPaymentConfirmationBeginResponse,
+  WalletPaymentConfirmationSetting,
+  WalletPaymentConfirmationSettingRequest,
   WalletSparkSend,
   WalletUpsertAddressRequest,
 } from '../definitions/wallet-api';
@@ -196,6 +200,23 @@ export interface WalletApiInterface {
    * screen normally renews through `useSparkWallet`, which also checks and confirms the new package.
    */
   renewSparkSend: (id: string) => Promise<WalletSparkSend>;
+  /**
+   * The account's setting "passkey before every payment" (`GET wallet/payment-confirmation`, switch
+   * `paymentConfirmation`), off by default. A screen normally reads and changes it through `useSparkWallet`
+   * (`paymentConfirmation`, `setPasskeyBeforePayment`), and the payments ask the passkey by themselves
+   * (`PaymentConfirmation` of `@dfx.swiss/wallet`).
+   */
+  getPaymentConfirmation: () => Promise<WalletPaymentConfirmationSetting>;
+  /** The challenge for the passkey assertion that changes the setting; it lives five minutes and is used once. */
+  beginPaymentConfirmationSetting: () => Promise<WalletPaymentConfirmationBeginResponse>;
+  /** Stores the setting with that assertion (user verification required, no PRF results). */
+  setPaymentConfirmation: (
+    request: WalletPaymentConfirmationSettingRequest,
+  ) => Promise<WalletPaymentConfirmationSetting>;
+  /** The challenge for the passkey assertion of exactly one payment: a prepared Bitcoin payment or a Spark send. */
+  beginPaymentConfirmation: (
+    request: WalletPaymentConfirmationBeginRequest,
+  ) => Promise<WalletPaymentConfirmationBeginResponse>;
 }
 
 /**
@@ -549,8 +570,47 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
     [sessionCall],
   );
 
+  const getPaymentConfirmation = useCallback(
+    () => sessionCall<WalletPaymentConfirmationSetting>({ url: WalletApiUrl.paymentConfirmation, method: 'GET' }),
+    [sessionCall],
+  );
+
+  const beginPaymentConfirmationSetting = useCallback(
+    () =>
+      sessionCall<WalletPaymentConfirmationBeginResponse>({
+        url: WalletApiUrl.paymentConfirmationSettingBegin,
+        method: 'POST',
+        data: {},
+      }),
+    [sessionCall],
+  );
+
+  const setPaymentConfirmation = useCallback(
+    (request: WalletPaymentConfirmationSettingRequest) =>
+      sessionCall<WalletPaymentConfirmationSetting>({
+        url: WalletApiUrl.paymentConfirmationSetting,
+        method: 'PUT',
+        data: request,
+      }),
+    [sessionCall],
+  );
+
+  const beginPaymentConfirmation = useCallback(
+    (request: WalletPaymentConfirmationBeginRequest) =>
+      sessionCall<WalletPaymentConfirmationBeginResponse>({
+        url: WalletApiUrl.paymentConfirmationBegin,
+        method: 'POST',
+        data: request,
+      }),
+    [sessionCall],
+  );
+
   return useMemo(
     () => ({
+      getPaymentConfirmation,
+      beginPaymentConfirmationSetting,
+      setPaymentConfirmation,
+      beginPaymentConfirmation,
       checkDestination,
       renewSparkSend,
       getDfxLink,
@@ -602,6 +662,10 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
       deleteImportedSeedSlot,
     }),
     [
+      getPaymentConfirmation,
+      beginPaymentConfirmationSetting,
+      setPaymentConfirmation,
+      beginPaymentConfirmation,
       checkDestination,
       renewSparkSend,
       getDfxLink,

@@ -140,6 +140,7 @@ describe('SparkWalletStore: session, balance and payments', () => {
       receiving: { status: 'idle' },
       destination: { status: 'idle' },
       sending: { stage: 'idle' },
+      paymentConfirmation: { status: 'unavailable', passkeyBeforePayment: null },
     });
     const stopped = setup({ initial: { status: 'stopped', attempt: 0, error: 'locked' } });
     expect(stopped.store.getSnapshot().session).toEqual({ status: 'stopped', attempt: 0, stopReason: 'locked' });

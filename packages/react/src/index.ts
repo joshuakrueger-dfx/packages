@@ -334,6 +334,12 @@ export type {
   WalletDestinationRequest,
   WalletFeatureName,
   WalletFeatures,
+  WalletPaymentConfirmation,
+  WalletPaymentConfirmationBeginRequest,
+  WalletPaymentConfirmationBeginResponse,
+  WalletPaymentConfirmationSetting,
+  WalletPaymentConfirmationSettingRequest,
+  WalletPaymentKind,
   WalletSparkAmountFiat,
   WalletSparkCreateReceiveRequest,
   WalletSparkNetwork,
@@ -362,6 +368,7 @@ export type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentConfirmationControl,
 } from './definitions/spark-wallet';
 export {
   SparkWalletStore,
@@ -377,6 +384,7 @@ export type {
   SparkWalletReceiving,
   SparkWalletDestinationCheck,
   SparkWalletSending,
+  SparkWalletPaymentConfirmation,
   SparkWalletFailure,
 } from './spark-wallet/spark-wallet.store';
 export { useSparkWallet } from './hooks/spark-wallet.hook';
