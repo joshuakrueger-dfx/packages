@@ -609,7 +609,10 @@ describe('SparkDeviceSession.send: confirmation and signature', () => {
     expect((await send(context).outcome).error).toBe(closed);
     expect(context.api.sparkRefuseSend).not.toHaveBeenCalled();
     expect(context.api.sparkRenewSend).not.toHaveBeenCalled();
-    const frost = signRequest({ method: 'signFrost', request: { args: [[{ adaptorV2: false }]] } });
+    const frost = signRequest({
+      method: 'signFrost',
+      request: { args: [[{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, adaptorV2: false }]] },
+    });
     await context.signRequests([frost]);
     expect(context.api.sparkAnswerSignRequest).toHaveBeenCalledWith(frost.id, expect.anything(), 'tok');
   });
@@ -898,7 +901,10 @@ describe('SparkDeviceSession.send: an invoice that already has a send', () => {
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
 
     // The send it took up is bound: its sign requests are answered.
-    const frost = signRequest({ method: 'signFrost', request: { args: [[{ adaptorV2: false }]] } });
+    const frost = signRequest({
+      method: 'signFrost',
+      request: { args: [[{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, adaptorV2: false }]] },
+    });
     await context.signRequests([frost]);
     expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(frost.id, expect.anything(), 'tok');
   });

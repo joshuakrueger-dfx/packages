@@ -231,7 +231,7 @@ describe('SparkDeviceSession: loop', () => {
   ])('refuses as invalid-request when %s', async (_label, prepare) => {
     const { api, signers, poll } = await start();
     prepare(signers);
-    const jobs = [{ sighash: [1], adaptorV2: false }];
+    const jobs = [{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, sighash: [1], adaptorV2: false }];
     const request = signRequest({ job: 'claim', method: 'signFrost', request: { args: [jobs] } });
     await poll.respond([request]);
     expect(signers.sparkSigner.signFrost).toHaveBeenCalledWith(jobs);
@@ -385,7 +385,11 @@ describe('SparkDeviceSession: loop', () => {
     const pending = deferred<unknown>();
     signers.sparkSigner.signFrost.mockReturnValue(pending.promise);
     await poll.respond([
-      signRequest({ job: 'claim', method: 'signFrost', request: { args: [[{ adaptorV2: false }]] } }),
+      signRequest({
+        job: 'claim',
+        method: 'signFrost',
+        request: { args: [[{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, adaptorV2: false }]] },
+      }),
     ]);
     await session.disconnect();
     pending.resolve({ bytes: [1] });

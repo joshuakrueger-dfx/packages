@@ -21,6 +21,8 @@ export interface SdkTreeNodeId {
  */
 export interface SdkFrostJob {
   adaptorV2: boolean;
+  /** `ExternalFrostDerivation`: the key to sign with, e.g. `{ type: 'signingLeaf', leafId: { id } }`. */
+  derivation?: unknown;
   adaptorPublicKey?: number[];
   [key: string]: unknown;
 }

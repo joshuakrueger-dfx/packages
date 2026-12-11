@@ -244,10 +244,11 @@ describe('device signer with the real Breez SDK Spark', () => {
       ...('adaptor' in options ? { adaptorPublicKey: identity } : {}),
       adaptorV2: 'adaptorV2' in options ? options.adaptorV2 : false,
     };
-    // The same arguments pass the device's policy: `adaptorV2` is the field SDK 0.28.3 requires in every job.
+    // The same arguments pass the device's policy (`adaptorV2` is the field SDK 0.28.3 requires in every job), except
+    // a version 2 adaptor signature: the real signer can make one, the policy refuses it (no flow of this stage does).
     expect(
       decideSignRequest({ job: 'claim', jobRef: null, signer: 'spark', method: 'signFrost', args: [[job]] }, context),
-    ).toEqual({ allow: true });
+    ).toEqual(job.adaptorV2 ? { allow: false, code: 'policy', reason: 'adaptor-v2' } : { allow: true });
 
     const shares = (await signer.call('spark', 'signFrost', [[job]])) as Record<string, unknown>[];
     expect(shares).toHaveLength(1);

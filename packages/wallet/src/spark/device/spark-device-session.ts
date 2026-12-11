@@ -33,7 +33,12 @@ import { WalletError } from '../../util/errors';
 import { browserEnvironment, SparkEnvironment, sparkRetryDelay } from '../environment';
 import type { SdkPrepareTransferRequest, SdkUnsignedTransferPackage } from '../sdk-types';
 import { decodeSparkJson, encodeSparkJson } from './spark-codec';
-import { SparkDeviceSigner, SparkSdkLoaderLike, SparkSignerKind } from './spark-device-signer';
+import {
+  SPARK_SIGNER_CALL_TIMEOUT_MS,
+  SparkDeviceSigner,
+  SparkSdkLoaderLike,
+  SparkSignerKind,
+} from './spark-device-signer';
 import {
   checkSparkFiatQuote,
   checkSparkSend,
@@ -51,6 +56,8 @@ import { decideSignRequest, StartedReceive } from './spark-sign-policy';
 export const SPARK_POLL_WAIT_SECONDS = 25;
 /** Pause before a request held back while this device is still creating its receive or send is read again. */
 export const SPARK_DEFER_MS = 250;
+/** Time kept free before a sign request expires, for its answer to reach wallet-api. */
+export const SPARK_SIGN_ANSWER_MARGIN_MS = 2_000;
 /** Interval at which a receive or send request is read again while the sync service works on it. */
 export const SPARK_REQUEST_POLL_MS = 1_000;
 /** How long `receive` waits for the payment request. */
@@ -808,14 +815,27 @@ export class SparkDeviceSession implements SparkWalletSession {
       await this.answer(request, { refuse: decision.code });
       return false;
     }
+    // The signer gets at most the time that is left to answer this request, less a margin for the answer to travel:
+    // the device answers or refuses before wallet-api gives the request up. A request without that time (or without
+    // a readable expiry) is refused unsigned.
+    const budget = Math.min(
+      SPARK_SIGNER_CALL_TIMEOUT_MS,
+      Date.parse(request.expiresAt) - this.now() - SPARK_SIGN_ANSWER_MARGIN_MS,
+    );
+    if (!(budget > 0)) {
+      await this.answer(request, { refuse: 'invalid-request' });
+      return false;
+    }
     let answer: unknown;
     try {
-      const result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[]);
+      const result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
       answer = encodeSparkJson(result);
     } catch (error) {
       // Closed by `disconnect` or a pause meanwhile: the loop ends or pauses, nothing is answered.
       if (codeOf(error) === 'spark-signer-closed') throw error;
+      // The signer failed or did not answer in time (`spark-signer-timeout`): refused. A result that still arrives
+      // after the timeout is dropped by the signer and never sent.
       await this.answer(request, { refuse: 'invalid-request' });
       return false;
     }

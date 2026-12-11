@@ -179,11 +179,35 @@ seed, and only as ciphertext (section "Imported seeds").
   `startWatchtowerExitRecovery` sign given bytes with the identity key in the proof's scheme, so each of them is
   refused (`policy`) when its bytes contain the title `DFX wallet: prove Spark identity` anywhere, and when its bytes
   are neither a `Uint8Array` nor an array of integers 0 to 255 and so cannot be checked; this is decided before
-  anything else about the method, also for the four that are refused anyway. Every `signFrost` job must carry the flag `adaptorV2` that SDK
-  0.28.3 requires (`invalid-request` otherwise: the SDK's signer cannot read a job without it). The SDK signer's
+  anything else about the method, also for the four that are refused anyway. Every `signFrost` job must carry the flag `adaptorV2` and the
+  key to sign with (`derivation` with a `type`) that SDK 0.28.3 requires (`invalid-request` otherwise: the SDK's
+  signer cannot read a job without them). The SDK signer's
   synchronous questions `isRemote` and `supportsAdaptorV2` are answered by the sync service itself and are no sign
   requests (`unknown-method`). Refusal codes: `policy`, `unknown-method`, `invalid-request`, `locked`. A refusal never
   signs.
+- **Deny by default (owner decision of 2026-12-11: what is not needed is refused):** a `signFrost` request is
+  refused with `policy` when any of its jobs
+  - carries `adaptorV2: true` (reason `adaptor-v2`). The sync service's proxy signer answers `supportsAdaptorV2()`
+    with false and the SDK sets the flag only for a signer that answers true, so no legitimate job carries it;
+  - signs with another key than a leaf signing key (reason `frost-derivation`): only the derivation
+    `{ type: 'signingLeaf', leafId: { id } }` is signed. `staticDeposit` belongs to static deposits, which are never
+    signed here. `identity` and `htlcPreimage` are refused as well: in the SDK source of tag 0.28.3 (commit
+    `a2732768`) every FROST job a flow builds (operator login needs none; deposit claim, transfer and claim, Lightning
+    receive, Spark-address receive, BOLT11 send, Spark-address send, leaf swap with the SSP, renewal) uses
+    `FrostDerivation::SigningLeaf`, no flow builds an `Identity` or `HtlcPreimage` job, and the SDK's own local signer
+    refuses both (`spark_signer_adapter.rs`). A derivation type this client does not know is refused too.
+- **A signer call never hangs the session (same decision):** every call of the SDK's signer runs with a time limit
+  (`SparkDeviceSigner.call`, `SPARK_SIGNER_CALL_TIMEOUT_MS` = 10 s; a signer call only computes and takes
+  milliseconds). For a sign request the limit is the smaller of that and the time left until the request expires
+  less `SPARK_SIGN_ANSWER_MARGIN_MS` (2 s) for the answer to travel, so the device answers before wallet-api gives
+  up (its sync service waits 60 s for a signature and 30 s for the operator login). A call that does not answer in
+  time ends as a refused sign request (`invalid-request`; the refusal codes of wallet-api have no code of its own
+  for it) and the session goes on with the next request. A request that has less than the margin left, or no
+  readable expiry, is refused without calling the signer. What a timed-out call answers later is dropped inside the
+  signer and never sent. The same limit holds for the device's own calls: the signature of a confirmed send (the
+  send fails with `spark-signer-timeout`, is closed with `invalid-request`, and a late signature is not posted), the
+  identity proof of the session start and the identity check when the signer opens (both are tried again with the
+  usual back-off).
 - **Wire format:** SDK values travel as JSON; a `Uint8Array` is `{ "$bytes": "<lower-case hex>" }`, a `bigint`
   `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`).
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and

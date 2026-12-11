@@ -301,6 +301,7 @@ export { SPARK_CODEC_MAX_DEPTH, encodeSparkJson, decodeSparkJson } from './spark
 export {
   SPARK_SIGNER_NETWORK,
   SPARK_ACCOUNT_NUMBER,
+  SPARK_SIGNER_CALL_TIMEOUT_MS,
   SPARK_SIGNER_METHODS,
   BREEZ_SIGNER_METHODS,
   SparkDeviceSigner,
@@ -348,6 +349,7 @@ export type { SparkDestination, SparkSendConfirmation, SparkSendMismatch } from 
 export {
   SPARK_POLL_WAIT_SECONDS,
   SPARK_DEFER_MS,
+  SPARK_SIGN_ANSWER_MARGIN_MS,
   SPARK_REQUEST_POLL_MS,
   SPARK_RECEIVE_TIMEOUT_MS,
   SPARK_SEND_PREPARE_TIMEOUT_MS,
