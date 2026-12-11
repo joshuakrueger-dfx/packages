@@ -529,6 +529,12 @@ export interface WalletConfig {
    */
   sparkNetwork?: WalletSparkNetwork;
   /**
+   * Only from a wallet-api of a local run (`ENVIRONMENT` `loc`) on a Spark network of its own: the service provider
+   * (SSP) of that network. No deployed wallet-api sends it, and a device accepts it only in a local build
+   * (`sparkLocalSspOf` of `@dfx.swiss/wallet`).
+   */
+  sparkLocalSsp?: { identityPublicKey: string };
+  /**
    * The feature switches of the environment (`walletFeatures` of wallet-api), each `true` or `false`, for example
    * `destinationCheck` for `POST /wallet/destination`. A feature that is off answers 403 `WalletFeatureDisabled` on
    * its routes. Absent on a wallet-api that does not list them yet; a switch this client does not know is a string
