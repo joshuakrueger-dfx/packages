@@ -63,6 +63,9 @@ function fakeSession(initial: SparkWalletSessionState = { status: 'running', att
     readSend: jest.fn(),
     followSend: jest.fn(),
     renewSend: jest.fn(),
+    sends: jest.fn(async () => ({ sends: [] as unknown[] })),
+    declineSend: jest.fn(),
+    followReceive: jest.fn(),
   };
   return {
     session,
@@ -130,6 +133,7 @@ describe('SparkWalletStore: session, balance and payments', () => {
       session: { status: 'idle', attempt: 0 },
       balance: {
         sats: null,
+        fiat: null,
         walletStatus: null,
         walletErrorCode: null,
         syncedAt: null,
@@ -137,6 +141,7 @@ describe('SparkWalletStore: session, balance and payments', () => {
         loading: false,
       },
       payments: { items: [], loadedAt: null, loading: false },
+      sends: { open: [], recent: [], loadedAt: null, loading: false },
       receiving: { status: 'idle' },
       destination: { status: 'idle' },
       sending: { stage: 'idle' },
@@ -155,6 +160,7 @@ describe('SparkWalletStore: session, balance and payments', () => {
 
     expect(store.getSnapshot().balance).toEqual({
       sats: 21_000,
+      fiat: null,
       walletStatus: 'idle',
       walletErrorCode: null,
       syncedAt: '2026-12-11T11:59:00.000Z',
@@ -337,8 +343,15 @@ describe('SparkWalletStore: receive', () => {
       request,
       receive,
       paymentRequest: 'lnbc10u1example',
+      // A wallet-api that does not answer `paid` yet: nothing is known and nothing is followed.
+      paid: null,
+      paidAt: null,
+      paymentId: null,
+      invoiceExpiresAt: null,
+      expired: false,
     });
     await flush();
+    expect(session.followReceive).not.toHaveBeenCalled();
     expect(session.state).toHaveBeenCalledTimes(2);
     store.dispose();
   });

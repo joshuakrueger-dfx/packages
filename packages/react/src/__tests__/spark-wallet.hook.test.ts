@@ -41,6 +41,9 @@ function fakeSession() {
     readSend: jest.fn(),
     followSend: jest.fn(),
     renewSend: jest.fn(),
+    sends: jest.fn(async () => ({ sends: [] as unknown[] })),
+    declineSend: jest.fn(),
+    followReceive: jest.fn(),
   };
   return { session: session as unknown as SparkWalletSession, mocks: session, listeners };
 }
@@ -68,6 +71,8 @@ describe('useSparkWallet', () => {
     expect(wallet.session).toEqual({ status: 'running', attempt: 0 });
     expect(wallet.balance.sats).toBeNull();
     expect(wallet.payments.items).toEqual([]);
+    expect(wallet.sends).toEqual({ open: [], recent: [], loadedAt: null, loading: false });
+    expect(wallet.balance.fiat).toBeNull();
     expect(wallet.receiving).toEqual({ status: 'idle' });
     expect(wallet.destination).toEqual({ status: 'idle' });
     expect(wallet.sending).toEqual({ stage: 'idle' });
@@ -78,6 +83,9 @@ describe('useSparkWallet', () => {
       'checkDestination',
       'resetDestination',
       'send',
+      'sendDestination',
+      'resumeSend',
+      'declineOpenSend',
       'confirmSend',
       'declineSend',
       'renewSend',

@@ -22,7 +22,7 @@ export interface UseSparkWalletOptions {
 
 /**
  * What a Spark wallet screen shows and does. The state: `session` (status and stop reason), `balance` (sats and how
- * fresh they are), `payments`, `receiving`, `destination`, `sending` and `paymentConfirmation` (the setting "passkey
+ * fresh they are), `payments`, `sends` (the open and recently ended sends wallet-api lists), `receiving`, `destination`, `sending` and `paymentConfirmation` (the setting "passkey
  * before every payment"). The actions change that state; none of them throws, a failure is a state with a `code` the
  * app translates.
  */
@@ -41,6 +41,15 @@ export interface SparkWalletInterface extends SparkWalletState {
    * `signing`, `following`, and ends `done` (with the final status) or `failed`.
    */
   send: SparkWalletStore['send'];
+  /**
+   * Pays the destination `checkDestination` classified, with the amount its answer fixes (`amountSource`) or the one
+   * the user entered.
+   */
+  sendDestination: SparkWalletStore['sendDestination'];
+  /** Goes on with a send of `sends.open` after a reload: follows a signed one, takes an unsigned one up again. */
+  resumeSend: (sendId: string) => Promise<void>;
+  /** The user declines a prepared send of `sends.open`. */
+  declineOpenSend: (sendId: string) => Promise<void>;
   confirmSend: () => void;
   declineSend: () => void;
   /** While `confirming`: asks for a current package; it is shown and confirmed again. */
@@ -104,6 +113,9 @@ export function useSparkWallet(
       checkDestination: store.checkDestination,
       resetDestination: store.resetDestination,
       send: store.send,
+      sendDestination: store.sendDestination,
+      resumeSend: store.resumeSend,
+      declineOpenSend: store.declineOpenSend,
       confirmSend: store.confirmSend,
       declineSend: store.declineSend,
       renewSend: store.renewSend,

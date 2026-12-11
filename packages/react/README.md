@@ -40,7 +40,7 @@ void wallet.setPasskeyBeforePayment(true); // from the click on the switch: the 
 ```
 
 - **State:** `session`, `balance` (`syncedAt` is how fresh the sats are at wallet-api, `loadedAt` when this screen read
-  them), `payments`, `receiving`, `destination`, `sending`. No action throws: a failure is a state with a `code` the
+  them), `payments`, `sends`, `receiving`, `destination`, `sending`. No action throws: a failure is a state with a `code` the
   app translates (a wallet-api code such as `DestinationUnsupported` or `PricesNotSynced`, or a device code such as
   `spark-send-mismatch` with `detail`), plus `userMessage` and `retryable` where wallet-api sends them.
 - **Send:** while `sending.stage` is `confirming`, show `sending.prepared`: `amountSat`, `feeSat`, `totalSat`, and for an
@@ -62,6 +62,29 @@ void wallet.setPasskeyBeforePayment(true); // from the click on the switch: the 
   `passkey-declined`, nothing is signed, and `retrySend()` starts the same payment again. Browsers may show the
   prompt only shortly after a click: call `confirmSend()` and `setPasskeyBeforePayment()` directly in the click
   handler.
+- **Paying a checked destination:** `sendDestination(entered?)` pays `destination.destination` with the amount its
+  answer fixes (`amountSource`, owner decision of 2026-12-11): `invoice` sends no amount (the invoice fixes it; a
+  differing `uriAmountSats` is only shown), `uri` sends the amount of the BIP-21 URI for an invoice without an amount
+  or a Spark address (the user sees it in `confirming`), and without an amount in the answer it sends what the user
+  entered (`{ amountSats }` or `{ amountFiat }`). `sparkSendRequestOfDestination(destination, entered)` is the same
+  rule as a function. A destination the Spark wallet does not pay ends `failed` with `spark-destination-not-payable`.
+- **Open sends, no storage in the app:** `sends` is `{ open, recent, loadedAt, loading, errorCode? }`, the list
+  wallet-api keeps (`GET wallet/spark/sends`), read when the screen starts, whenever the session starts to run and
+  with every refresh. `open` are the sends that are not final, `recent` those that ended in the last 24 hours. After
+  a reload the app goes on from this list alone: `resumeSend(sendId)` follows a send the device signed (`signed`,
+  `publishing`, `unknown`; it is never signed or paid again) and takes an unsigned one (`requested`, `prepared`) up
+  with the request of its row, through `confirming` again; `declineOpenSend(sendId)` closes a prepared one as
+  declined. `sparkSendResume(send)` says which of these a row allows (`follow`, `takeUp`, `declineOnly`, `final`).
+  `resumeSend` fails with `spark-send-not-open` or, for an unsigned send without a request id,
+  `spark-send-not-resumable`.
+- **A receive that is paid:** while `receiving` is `ready`, a BOLT11 receive is followed: `receiving.paid` is `false`
+  and turns `true` with `paidAt` and `paymentId` once wallet-api has stored the payment; balance, payments and sends
+  are read again then. `receiving.invoiceExpiresAt` is when the invoice runs out and `receiving.expired` turns true
+  once it did unpaid. Following stops with `resetReceive()`, a new `receive()` and the unmount, and pauses while the
+  page is hidden or offline. For a Spark address `paid` is `null` (see `payments`). `followErrorCode` names a read
+  that failed for good.
+- **Balance in fiat:** `balance.fiat` is wallet-api's `{ chf, eur, usd, priceTime, stale }` passed through (decimal
+  strings with two places, `null` for a currency without a current price), or `null`. Nothing is converted here.
 - **Same payment, never twice:** `retrySend()` repeats a failed send with the request id of the failed attempt. Keep
   `sending.clientRequestId` and `sending.sendId` if the payment must survive a reload: `send({ ...request,
   clientRequestId })` takes the same send up again, `followSend(sendId)` follows a signed one.

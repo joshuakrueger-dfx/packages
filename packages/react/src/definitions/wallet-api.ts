@@ -121,6 +121,7 @@ export type {
   WalletHistoryPeriod,
   WalletDestination,
   WalletDestinationFamily,
+  WalletDestinationAmountSource,
   WalletDestinationKind,
   WalletDestinationRequest,
   WalletFeatureName,
@@ -142,6 +143,9 @@ export type {
   WalletSparkSend,
   WalletSparkSendKind,
   WalletSparkSendStatus,
+  WalletSparkSends,
+  WalletSparkSendsQuery,
+  WalletSparkBalanceFiat,
   WalletSparkState,
   WalletUpsertAddressRequest,
 } from '@dfx.swiss/core';

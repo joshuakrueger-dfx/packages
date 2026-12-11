@@ -10,12 +10,16 @@ import type {
   SparkWalletStopReason,
   WalletPaymentConfirmationControl,
 } from '../definitions/spark-wallet';
+import { sparkSendRequestOfDestination, sparkSendRequestOfSend, sparkSendResume } from '../definitions/spark-wallet';
 import type {
   WalletDestination,
   WalletDestinationRequest,
+  WalletSparkAmountFiat,
+  WalletSparkBalanceFiat,
   WalletSparkCreateReceiveRequest,
   WalletSparkPayment,
   WalletSparkReceive,
+  WalletSparkSend,
 } from '../definitions/wallet-api';
 
 /** How often balance and payments are read again while the session runs. */
@@ -56,6 +60,12 @@ export interface SparkWalletSessionView {
 
 export interface SparkWalletBalance {
   sats: number | null;
+  /**
+   * The value of `sats` in CHF, EUR and USD as wallet-api computed it (`wallet.balanceFiat`), passed through: decimal
+   * strings with two places, `null` for a currency without a current price. `null` while no balance is synced or
+   * wallet-api does not answer it. Nothing is converted here.
+   */
+  fiat: WalletSparkBalanceFiat | null;
   /** The wallet's status at wallet-api, for example `idle` or `syncing`. */
   walletStatus: string | null;
   walletErrorCode: string | null;
@@ -88,10 +98,28 @@ export interface SparkWalletFailure {
   openSendId?: string;
 }
 
+/**
+ * A receive. While `ready`, a BOLT11 receive is followed until it is paid: `paid` is `false` and turns `true` with
+ * `paidAt` and `paymentId` (the payment in `payments`) once wallet-api has stored the payment; balance and payments
+ * are then read again. `invoiceExpiresAt` is when the invoice runs out, `expired` turns true once it did unpaid. For
+ * a Spark address, and for a wallet-api that does not answer it, `paid` is `null` and nothing is followed.
+ * `followErrorCode` names a read that failed for good; the payment request itself stays valid.
+ */
 export type SparkWalletReceiving =
   | { status: 'idle' }
   | { status: 'pending'; request: WalletSparkCreateReceiveRequest }
-  | { status: 'ready'; request: WalletSparkCreateReceiveRequest; receive: WalletSparkReceive; paymentRequest: string }
+  | {
+      status: 'ready';
+      request: WalletSparkCreateReceiveRequest;
+      receive: WalletSparkReceive;
+      paymentRequest: string;
+      paid: boolean | null;
+      paidAt: string | null;
+      paymentId: string | null;
+      invoiceExpiresAt: string | null;
+      expired: boolean;
+      followErrorCode?: string;
+    }
   | ({ status: 'failed'; request: WalletSparkCreateReceiveRequest } & SparkWalletFailure);
 
 export type SparkWalletDestinationCheck =
@@ -147,10 +175,26 @@ export type SparkWalletSending =
       sendId?: string;
     } & SparkWalletFailure);
 
+/**
+ * The sends wallet-api lists for the account (`GET wallet/spark/sends`), read when the screen starts, whenever the
+ * session starts to run and with every refresh. `open`: not final; go on with each by `sparkSendResume(send)`
+ * (`resumeSend`, `declineOpenSend`). `recent`: became final in the last 24 hours. This list, not a storage of the
+ * app, is the source of truth for an unfinished payment.
+ */
+export interface SparkWalletSendsView {
+  open: WalletSparkSend[];
+  recent: WalletSparkSend[];
+  loadedAt: number | null;
+  loading: boolean;
+  /** The code of the last read or decline that failed; the lists are then those of the read before. */
+  errorCode?: string;
+}
+
 export interface SparkWalletState {
   session: SparkWalletSessionView;
   balance: SparkWalletBalance;
   payments: SparkWalletPaymentsView;
+  sends: SparkWalletSendsView;
   receiving: SparkWalletReceiving;
   destination: SparkWalletDestinationCheck;
   sending: SparkWalletSending;
@@ -218,6 +262,7 @@ export class SparkWalletStore {
       session: options.session ? sessionView(options.session.sessionState) : { status: 'idle', attempt: 0 },
       balance: {
         sats: null,
+        fiat: null,
         walletStatus: null,
         walletErrorCode: null,
         syncedAt: null,
@@ -225,6 +270,7 @@ export class SparkWalletStore {
         loading: false,
       },
       payments: { items: [], loadedAt: null, loading: false },
+      sends: { open: [], recent: [], loadedAt: null, loading: false },
       receiving: { status: 'idle' },
       destination: { status: 'idle' },
       sending: { stage: 'idle' },
@@ -282,7 +328,10 @@ export class SparkWalletStore {
     this.answer(false);
   }
 
-  /** Reads balance and payments again. A read that fails keeps the values of the read before and names its code. */
+  /**
+   * Reads balance, payments and the list of sends again. A read that fails keeps the values of the read before and
+   * names its code.
+   */
   readonly refresh = async (): Promise<void> => {
     const { session } = this.options;
     if (!session || !this.active) return;
@@ -290,10 +339,12 @@ export class SparkWalletStore {
     this.set({
       balance: { ...this.state.balance, loading: true },
       payments: { ...this.state.payments, loading: true },
+      sends: { ...this.state.sends, loading: true },
     });
-    const [state, payments] = await Promise.all([
+    const [state, payments, sends] = await Promise.all([
       settle(session.state()),
       settle(session.payments({ limit: this.options.paymentsLimit ?? SPARK_WALLET_PAYMENTS_LIMIT })),
+      settle(session.sends()),
     ]);
     if (run !== this.refreshRun) return;
     const loadedAt = (this.options.now ?? Date.now)();
@@ -302,6 +353,7 @@ export class SparkWalletStore {
         'value' in state
           ? {
               sats: state.value.wallet.balanceSats,
+              fiat: state.value.wallet.balanceFiat ?? null,
               walletStatus: state.value.wallet.status,
               walletErrorCode: state.value.wallet.errorCode,
               syncedAt: state.value.wallet.syncedAt,
@@ -313,6 +365,15 @@ export class SparkWalletStore {
         'value' in payments
           ? { items: payments.value.payments, loadedAt, loading: false }
           : { ...this.state.payments, loading: false, errorCode: failureOf(payments.error).code },
+      sends:
+        'value' in sends
+          ? {
+              open: sends.value.sends.filter((send) => sparkSendResume(send) !== 'final'),
+              recent: sends.value.sends.filter((send) => sparkSendResume(send) === 'final'),
+              loadedAt,
+              loading: false,
+            }
+          : { ...this.state.sends, loading: false, errorCode: failureOf(sends.error).code },
     });
   };
 
@@ -335,12 +396,45 @@ export class SparkWalletStore {
     if (run !== this.receiveRun) return;
     if ('error' in outcome) return this.set({ receiving: { status: 'failed', request, ...failureOf(outcome.error) } });
     const receive = outcome.value;
-    this.set({
-      receiving:
-        typeof receive.paymentRequest === 'string'
-          ? { status: 'ready', request, receive, paymentRequest: receive.paymentRequest }
-          : { status: 'failed', request, code: 'spark-receive-failed' },
-    });
+    if (typeof receive.paymentRequest !== 'string') {
+      this.set({ receiving: { status: 'failed', request, code: 'spark-receive-failed' } });
+    } else {
+      const { paymentRequest } = receive;
+      const show = (current: WalletSparkReceive, more: { expired?: boolean; followErrorCode?: string } = {}) => {
+        // A newer receive, a reset or a screen that is gone: the answer of this one changes nothing.
+        if (run !== this.receiveRun) return;
+        this.set({
+          receiving: {
+            status: 'ready',
+            request,
+            receive: current,
+            paymentRequest,
+            paid: current.paid ?? null,
+            paidAt: current.paidAt ?? null,
+            paymentId: current.paymentId ?? null,
+            invoiceExpiresAt: current.invoiceExpiresAt ?? null,
+            expired: more.expired === true,
+            ...(more.followErrorCode ? { followErrorCode: more.followErrorCode } : {}),
+          },
+        });
+      };
+      show(receive);
+      // An invoice is followed until it is paid or has expired; a Spark address is not paid once.
+      if (receive.paid === false) {
+        let last = receive;
+        void settle(
+          session.followReceive(receive.id, {
+            stopped: () => run !== this.receiveRun || !this.active,
+            onUpdate: (current) => show((last = current)),
+          }),
+        ).then((followed) => {
+          if ('error' in followed) return show(last, { followErrorCode: failureOf(followed.error).code });
+          if (followed.value.outcome === 'expired') show(followed.value.receive, { expired: true });
+          // Paid: the balance and the payment are there with it.
+          if (followed.value.outcome === 'paid') void this.refresh();
+        });
+      }
+    }
     void this.refresh();
   };
 
@@ -377,6 +471,63 @@ export class SparkWalletStore {
    * nothing while another send of this screen is on its way.
    */
   readonly send = (request: SparkWalletSendRequest): Promise<void> => this.runSend(request);
+
+  /**
+   * Pays the destination wallet-api classified last (`destination` is `ready`), with the amount its answer fixes:
+   * none for an invoice with its own amount (`amountSource` `invoice`), the amount of a BIP-21 URI for an invoice
+   * without one or a Spark address (`amountSource` `uri`), otherwise what the user `entered`
+   * (`sparkSendRequestOfDestination`). Ends `failed` with `spark-destination-not-payable` when there is no checked
+   * destination or the Spark wallet does not pay it (a Bitcoin address).
+   */
+  readonly sendDestination = (
+    entered: { amountSats?: number; amountFiat?: WalletSparkAmountFiat } = {},
+  ): Promise<void> => {
+    const { destination } = this.state;
+    const request =
+      destination.status === 'ready' ? sparkSendRequestOfDestination(destination.destination, entered) : undefined;
+    if (!request) {
+      if (!this.sendBusy()) this.set({ sending: { stage: 'failed', code: 'spark-destination-not-payable' } });
+      return Promise.resolve();
+    }
+    return this.runSend(request);
+  };
+
+  /**
+   * Goes on with an open send of `sends.open`, for example after a reload, by its row alone
+   * (`sparkSendResume(send)`): a send the device signed (`signed`, `publishing`, `unknown`) is followed to its end and
+   * never signed or paid again; one that is not signed yet (`requested`, `prepared`) is taken up with the request id
+   * and the destination and amount of its row, and goes through preparing and `confirming` again. Ends `failed` with
+   * `spark-send-not-open` for an id that is not in the list, and with `spark-send-not-resumable` for an unsigned send
+   * without a request id (decline it, or let it expire).
+   */
+  readonly resumeSend = (sendId: string): Promise<void> => {
+    if (this.sendBusy()) return Promise.resolve();
+    const send = this.state.sends.open.find((candidate) => candidate.id === sendId);
+    if (!send) {
+      this.set({ sending: { stage: 'failed', sendId, code: 'spark-send-not-open' } });
+      return Promise.resolve();
+    }
+    if (sparkSendResume(send) === 'follow') return this.followSend(sendId);
+    const request = sparkSendRequestOfSend(send);
+    if (!request) {
+      this.set({ sending: { stage: 'failed', sendId, code: 'spark-send-not-resumable' } });
+      return Promise.resolve();
+    }
+    return this.runSend(request);
+  };
+
+  /**
+   * The user declines an open send that is not signed (`prepared`): wallet-api closes it as refused, and the list is
+   * read again. A failure (for example 409 `SparkRequestClosed` for a send that is signed or not prepared yet) is
+   * `sends.errorCode`.
+   */
+  readonly declineOpenSend = async (sendId: string): Promise<void> => {
+    const { session } = this.options;
+    if (!session || !this.active) return;
+    const outcome = await settle(session.declineSend(sendId));
+    await this.refresh();
+    if ('error' in outcome) this.set({ sends: { ...this.state.sends, errorCode: failureOf(outcome.error).code } });
+  };
 
   /**
    * Repeats a failed send as the same payment intent: with the request id of the failed attempt, so wallet-api
