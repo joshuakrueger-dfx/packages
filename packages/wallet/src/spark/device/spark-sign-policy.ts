@@ -41,6 +41,12 @@ export interface SparkSignContext {
   network?: SparkNetwork;
   /** Another pinned identity of the Spark service provider than the one of {@link network}. */
   sspIdentityPublicKey?: string;
+  /**
+   * The claim signing payloads this device built from its own `prepareClaim` answers and has not signed yet, as
+   * lower-case hex (`sparkClaimSigningPayload`). `signMessage` signs exactly these and nothing else; without the set
+   * it signs nothing.
+   */
+  claims?: { has(payloadHex: string): boolean };
 }
 
 /** A sign request with its arguments already decoded (`decodeSparkJson`). */
@@ -73,6 +79,8 @@ export type SparkRefusalReason =
   | 'adaptor-v2'
   /** A FROST job signs with another key than a leaf signing key (static deposit, HTLC preimage, identity, unknown). */
   | 'frost-derivation'
+  /** A `signMessage` whose bytes are no claim signing payload this device built from an answer of its own. */
+  | 'unknown-claim'
   /** The bytes to sign contain the title of the identity proof. */
   | 'identity-proof'
   /** The bytes to sign are neither a `Uint8Array` nor an array of integers 0 to 255, so they cannot be checked. */
@@ -143,6 +151,13 @@ const NEVER: readonly string[] = [
   'signWatchtowerExitRecovery',
   'prepareTokenTransaction',
 ];
+
+/**
+ * The jobs in which a transfer to this wallet is claimed: `claim`, and a `send` of this device, whose leaf swap with
+ * the SSP ends with the claim of the leaves that come back (wallet-api, sync service, `transferPackage`). A claim only
+ * ever brings leaves under the wallet's own keys.
+ */
+const CLAIM_JOBS: readonly string[] = ['claim', 'send'];
 
 /** The `userStatement` of a request object (the first argument). */
 function userStatement(args: unknown[]): unknown {
@@ -224,9 +239,17 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
   }
   if (NEVER.includes(method)) return refuse('policy', 'method-not-allowed');
   if (method === 'signMessage') {
-    // Only known message formats may be signed (spike 6.2) and none is known yet: every message, and so every DFX
-    // login text, is refused. A format that is added later must still refuse `isDfxLoginText`.
-    return refuse('policy', 'method-not-allowed');
+    // Only known message formats may be signed (spike 6.2). One is known: the signing payload of a claim package,
+    // which SDK 0.28.3 has signed at the end of every claim. The device does not read the message it is given: it
+    // signs only bytes that equal a payload it built itself from a `prepareClaim` it answered in this session
+    // (`context.claims`), inside the job `claim`. Every other message, and so every DFX login text, is refused: such
+    // a payload starts with 64 bytes of a SHA-256 tag and is never a text.
+    const claimJob = bindJob(request, context);
+    if (!claimJob.allow) return claimJob;
+    if (args.length !== 1) return refuse('invalid-request', 'invalid-args');
+    if (!CLAIM_JOBS.includes(request.job)) return refuse('policy', 'wrong-job');
+    const payload = bytesToHex(sparkProofBytes(args[0]) as Uint8Array);
+    return context.claims?.has(payload) === true ? ALLOW : refuse('policy', 'unknown-claim');
   }
 
   const bound = bindJob(request, context);
@@ -241,7 +264,7 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
     case 'signAuthenticationChallenge':
       return job === 'session' ? ALLOW : refuse('policy', 'wrong-job');
     case 'prepareClaim':
-      return job === 'claim' ? ALLOW : refuse('policy', 'wrong-job');
+      return CLAIM_JOBS.includes(job) ? ALLOW : refuse('policy', 'wrong-job');
     case 'prepareLightningReceive':
       return receiveOf(request, context, 'bolt11');
     case 'signSparkInvoice': {

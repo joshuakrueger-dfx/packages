@@ -32,6 +32,7 @@ import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
 import { isPaymentConfirmationRequired } from '../../session/payment-confirmation';
 import type { PaymentPasskey } from '../../session/payment-confirmation';
+import { bytesToHex } from '../../util/bytes';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
 import { browserEnvironment, SparkEnvironment, sparkRetryDelay } from '../environment';
@@ -53,7 +54,13 @@ import {
   SparkSendConfirmation,
   SparkSendMismatchError,
 } from './spark-send-check';
-import { proveSparkIdentity, signSparkIdentityProof, withSparkIdentityProof } from './spark-identity-proof';
+import { sparkClaimSigningPayload } from './spark-claim-payload';
+import {
+  proveSparkIdentity,
+  signSparkIdentityProof,
+  sparkProofBytes,
+  withSparkIdentityProof,
+} from './spark-identity-proof';
 import { decideSignRequest, StartedReceive } from './spark-sign-policy';
 
 /** Long poll of `GET sign-requests`; wallet-api's maximum. */
@@ -298,6 +305,8 @@ export class SparkDeviceSession implements SparkWalletSession {
   private readonly receives = new Map<string, StartedReceive>();
   /** Sends the user confirmed in this session; only their sign requests are answered. */
   private readonly confirmedSends = new Map<string, true>();
+  /** Claim signing payloads (hex) of the `prepareClaim` answers of this session that are not signed yet. */
+  private readonly claims = new Map<string, true>();
 
   /** The Spark network of this session, checked against the environment of the build. */
   readonly network: SparkNetwork;
@@ -878,7 +887,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     }
     const decision = decideSignRequest(
       { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args },
-      { receives: this.receives, sends: this.confirmedSends, network: this.network },
+      { receives: this.receives, sends: this.confirmedSends, claims: this.claims, network: this.network },
     );
     if (!decision.allow) {
       if (decision.reason === 'unbound-job' && this.creating > 0) return true;
@@ -900,6 +909,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     try {
       const result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
+      this.trackClaim(request.method, args as unknown[], result);
       answer = encodeSparkJson(result);
     } catch (error) {
       // Closed by `disconnect` or a pause meanwhile: the loop ends or pauses, nothing is answered.
@@ -911,6 +921,20 @@ export class SparkDeviceSession implements SparkWalletSession {
     }
     await this.answer(request, { answer });
     return false;
+  }
+
+  /**
+   * A `prepareClaim` this device answered allows one `signMessage`: the signing payload of that claim package, built
+   * here from the request and the answer. Signing it uses it up.
+   */
+  private trackClaim(method: string, args: unknown[], result: unknown): void {
+    if (method === 'prepareClaim') {
+      const payload = sparkClaimSigningPayload(args[0], result);
+      if (payload) remember(this.claims, bytesToHex(payload), true);
+    } else if (method === 'signMessage') {
+      const signed = sparkProofBytes(args[0]);
+      if (signed) this.claims.delete(bytesToHex(signed));
+    }
   }
 
   private async answer(

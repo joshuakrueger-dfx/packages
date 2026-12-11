@@ -64,11 +64,11 @@ const ALLOWED_IN: Record<string, JobName[]> = {
   getPublicKeyForLeaf: ALL_JOBS,
   getStaticDepositPublicKey: [],
   signAuthenticationChallenge: ['session'],
-  signMessage: [],
+  signMessage: [], // only a claim signing payload of this device, which this context has none of
   signLeafRefundSpend: ALL_JOBS,
   signFrost: ALL_JOBS,
   prepareTransfer: ALL_JOBS, // receiver = pinned SSP (leaf swap)
-  prepareClaim: ['claim'],
+  prepareClaim: ['claim', 'send'], // a send of this device claims what its leaf swap brings back
   prepareLightningReceive: ['receive bolt11'],
   prepareStaticDeposit: [],
   startStaticDepositRefund: [],
@@ -342,9 +342,10 @@ describe('Spark sign policy: no sign request yields an identity proof', () => {
       code: 'invalid-request',
       reason: 'invalid-args',
     });
-    // The other four stay refused whatever the bytes are.
+    // A message is signed only as a claim signing payload (below); the other three stay refused whatever the bytes are.
     expect(decideSignRequest(request('session', 'signMessage', [BYTES]), context)).toMatchObject({
-      reason: 'method-not-allowed',
+      code: 'policy',
+      reason: 'wrong-job',
     });
     for (const method of ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery']) {
       expect(decideSignRequest(request('claim', method, [{ userStatement: BYTES }]), context)).toMatchObject({
@@ -363,6 +364,94 @@ describe('Spark sign policy: no sign request yields an identity proof', () => {
       args: [PROOF],
     };
     expect(decideSignRequest(decoded, context)).toMatchObject({ code: 'policy', reason: 'identity-proof' });
+  });
+});
+
+describe('Spark sign policy: signMessage signs only a claim signing payload of this device', () => {
+  const PAYLOAD = new Uint8Array([9, 8, 7, 6]);
+  const claims = new Set(['09080706']);
+  const withClaims: SparkSignContext = { ...context, claims };
+
+  it.each(['claim', 'send'] as const)('signs a payload the device built itself in job %s', (job) => {
+    expect(decideSignRequest(request(job, 'signMessage', [PAYLOAD]), withClaims)).toEqual({ allow: true });
+    // The same bytes as an array of integers, as a sign request may carry them.
+    expect(decideSignRequest(request(job, 'signMessage', [[9, 8, 7, 6]]), withClaims)).toEqual({ allow: true });
+  });
+
+  it.each(['session', 'receive bolt11', 'receive sparkAddress'] as const)('refuses it in job %s', (job) => {
+    expect(decideSignRequest(request(job, 'signMessage', [PAYLOAD]), withClaims)).toEqual({
+      allow: false,
+      code: 'policy',
+      reason: 'wrong-job',
+    });
+  });
+
+  it('refuses every other message, also one that differs in one byte, and everything without the set', () => {
+    const unknown = { allow: false, code: 'policy', reason: 'unknown-claim' };
+    expect(decideSignRequest(request('claim', 'signMessage', [BYTES]), withClaims)).toEqual(unknown);
+    expect(decideSignRequest(request('claim', 'signMessage', [new Uint8Array([9, 8, 7, 7])]), withClaims)).toEqual(
+      unknown,
+    );
+    expect(decideSignRequest(request('claim', 'signMessage', [new Uint8Array([9, 8, 7])]), withClaims)).toEqual(
+      unknown,
+    );
+    expect(decideSignRequest(request('claim', 'signMessage', [new Uint8Array()]), withClaims)).toEqual(unknown);
+    expect(decideSignRequest(request('claim', 'signMessage', [PAYLOAD]), context)).toEqual(unknown);
+    expect(decideSignRequest(request('send', 'signMessage', [PAYLOAD]), { ...context, claims: new Set() })).toEqual(
+      unknown,
+    );
+  });
+
+  it('refuses a DFX login text and an identity proof even in the claim job', () => {
+    const login = utf8ToBytes(
+      'By_signing_this_message,_you_confirm_that_you_are_the_sole_owner_of_the_provided_Blockchain_address.',
+    );
+    expect(decideSignRequest(request('claim', 'signMessage', [login]), withClaims)).toMatchObject({
+      allow: false,
+      reason: 'unknown-claim',
+    });
+    const proof = utf8ToBytes('DFX wallet: prove Spark identity\npurpose: session');
+    expect(
+      decideSignRequest(request('claim', 'signMessage', [proof]), { ...context, claims: { has: () => true } }),
+    ).toMatchObject({
+      allow: false,
+      reason: 'identity-proof',
+    });
+  });
+
+  it('refuses a call with more than the message, a send of another device and an unknown job', () => {
+    expect(decideSignRequest(request('claim', 'signMessage', [PAYLOAD, 'm']), withClaims)).toEqual({
+      allow: false,
+      code: 'invalid-request',
+      reason: 'invalid-args',
+    });
+    expect(
+      decideSignRequest(
+        { job: 'send', jobRef: 's-other', signer: 'spark', method: 'signMessage', args: [PAYLOAD] },
+        withClaims,
+      ),
+    ).toMatchObject({ allow: false, reason: 'unbound-job' });
+    expect(
+      decideSignRequest(
+        { job: 'sweep', jobRef: null, signer: 'spark', method: 'signMessage', args: [PAYLOAD] },
+        withClaims,
+      ),
+    ).toMatchObject({ allow: false, reason: 'unknown-job' });
+    expect(
+      decideSignRequest(
+        { job: 'claim', jobRef: 'c-1', signer: 'spark', method: 'signMessage', args: [PAYLOAD] },
+        withClaims,
+      ),
+    ).toMatchObject({ allow: false, code: 'invalid-request', reason: 'invalid-job-ref' });
+  });
+
+  it('refuses a claim in a send of another device', () => {
+    expect(
+      decideSignRequest(
+        { job: 'send', jobRef: 's-other', signer: 'spark', method: 'prepareClaim', args: ARGS.prepareClaim },
+        context,
+      ),
+    ).toMatchObject({ allow: false, reason: 'unbound-job' });
   });
 });
 
