@@ -362,3 +362,83 @@ describe('BitcoinSend with "passkey before every payment"', () => {
     expect(passkey.confirm).not.toHaveBeenCalled();
   });
 });
+
+describe('BitcoinSend reports the passkey prompt', () => {
+  function reporting(setting: boolean, onPasskeyPrompt?: (state: 'open' | 'closed') => void) {
+    const context = setup(setting);
+    const events: string[] = [];
+    context.passkey.confirm.mockImplementation(async () => {
+      events.push('prompt');
+      return CONFIRMATION;
+    });
+    const send = new BitcoinSend({
+      api: context.api as unknown as WalletApi,
+      keys: ring(),
+      token: 'tok',
+      submitBackoffMs: () => 0,
+      now: NOW,
+      paymentConfirmation: context.passkey as PaymentPasskey,
+      onPasskeyPrompt: onPasskeyPrompt ?? ((state) => events.push(state)),
+    });
+    const signing = jest.spyOn(send, 'sign');
+    const original = BitcoinSend.prototype.sign;
+    signing.mockImplementation(function (this: BitcoinSend, prepared) {
+      events.push('sign');
+      return original.call(send, prepared);
+    });
+    const confirm = jest.fn((): boolean => {
+      events.push('confirm');
+      return true;
+    });
+    return { ...context, send, events, confirm };
+  }
+
+  it('says open after the confirmation and closed before the key signs', async () => {
+    const { send, events, confirm } = reporting(true);
+
+    await send.send(PARAMS, confirm);
+
+    expect(events).toEqual(['confirm', 'open', 'prompt', 'closed', 'sign']);
+  });
+
+  it('says closed as well when the prompt gives no assertion, and nothing is signed', async () => {
+    const { send, events, confirm, passkey } = reporting(true);
+    passkey.confirm.mockImplementation(async () => {
+      events.push('prompt');
+      throw new PasskeyDeclinedError(new Error('cancelled'));
+    });
+
+    expect(((await failure(send.send(PARAMS, confirm))) as { code?: string }).code).toBe('passkey-declined');
+    expect(events).toEqual(['confirm', 'open', 'prompt', 'closed']);
+  });
+
+  it('reports nothing while the setting is off, and nothing when the user declines', async () => {
+    const off = reporting(false);
+    await off.send.send(PARAMS, off.confirm);
+    expect(off.events).toEqual(['confirm', 'sign']);
+
+    const declined = reporting(true);
+    await failure(declined.send.send(PARAMS, () => false));
+    expect(declined.events).toEqual([]);
+  });
+
+  it('reports the late prompt after wallet-api asked for the passkey, around that prompt only', async () => {
+    const { api, send, events, confirm } = reporting(false);
+    api.bitcoinSubmit.mockRejectedValueOnce(required());
+
+    await send.send(PARAMS, confirm);
+
+    expect(events).toEqual(['confirm', 'sign', 'open', 'prompt', 'closed']);
+    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(2);
+  });
+
+  it('goes on with the payment when the report itself fails', async () => {
+    const { api, send, confirm, passkey } = reporting(true, () => {
+      throw new Error('screen gone');
+    });
+
+    await expect(send.send(PARAMS, confirm)).resolves.toMatchObject({ txid: PREPARE.txid });
+    expect(passkey.confirm).toHaveBeenCalledTimes(1);
+    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
+  });
+});

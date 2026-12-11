@@ -166,7 +166,17 @@ interface BitcoinSendCommonOptions {
    * read and nothing is asked, and such a refusal is a `submit-refused`.
    */
   paymentConfirmation?: PaymentPasskey;
+  /**
+   * Reports the passkey prompt of "passkey before every payment", so a screen can show it without wrapping
+   * `paymentConfirmation`: `'open'` directly before the prompt is asked for (after `confirm`, or after wallet-api
+   * answered 403 `PaymentConfirmationRequired`), `'closed'` once it has ended, with or without an assertion. It is
+   * not called while the setting is off or without `paymentConfirmation`. What the callback throws is ignored.
+   */
+  onPasskeyPrompt?: (state: BitcoinSendPasskeyPrompt) => void;
 }
+
+/** The passkey prompt of a Bitcoin payment: `open` while the authenticator is asked, `closed` once it has answered. */
+export type BitcoinSendPasskeyPrompt = 'open' | 'closed';
 
 /** The passkey wallet (and an opened imported seed): the key ring of this device signs. */
 export interface BitcoinSendKeyOptions extends BitcoinSendCommonOptions {
@@ -404,7 +414,7 @@ export class BitcoinSend {
         if (isPaymentConfirmationRequired(error) && passkey && !asked) {
           asked = true;
           try {
-            confirmation = await passkey.confirm('bitcoin', prepareId);
+            confirmation = await this.askPasskey(passkey, prepareId);
           } catch (cause) {
             throw new BitcoinSubmitError(
               'submit-refused',
@@ -483,6 +493,24 @@ export class BitcoinSend {
     }
   }
 
+  /** Asks the passkey for this prepared payment and reports the prompt to `onPasskeyPrompt`. */
+  private async askPasskey(passkey: PaymentPasskey, prepareId: string): Promise<WalletPaymentConfirmation> {
+    this.reportPasskeyPrompt('open');
+    try {
+      return await passkey.confirm('bitcoin', prepareId);
+    } finally {
+      this.reportPasskeyPrompt('closed');
+    }
+  }
+
+  private reportPasskeyPrompt(state: BitcoinSendPasskeyPrompt): void {
+    try {
+      this.options.onPasskeyPrompt?.(state);
+    } catch {
+      // A screen that fails to show the prompt does not change the payment.
+    }
+  }
+
   /**
    * prepare → verify → `confirm` (the app shows `prepared.summary`, including the fee; `false` cancels) → sign →
    * submit. `confirm` is required: nothing is signed without the user seeing the fee. Throws
@@ -523,7 +551,7 @@ export class BitcoinSend {
     try {
       // The order is binding: the key signs only after the authenticator answered. A prompt that gives nothing
       // (`passkey-declined`) ends the payment unsigned, like a declined confirmation.
-      if (passkey && passkeyRequired) confirmation = await passkey.confirm('bitcoin', prepared.prepare.prepareId);
+      if (passkey && passkeyRequired) confirmation = await this.askPasskey(passkey, prepared.prepare.prepareId);
       signed = this.options.keys ? this.sign(prepared) : await this.signAsync(prepared);
     } catch (error) {
       // Not signed (for example `txid-mismatch`): nothing can be submitted, so its coins are released as well.
