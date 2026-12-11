@@ -84,6 +84,7 @@ export const WalletApiUrl = {
   importedSeedDelete: (id: string) => `wallet/imported-seeds/${walletSegment(id)}/delete`,
   importedSeedSlotDelete: (id: string, slotId: string) =>
     `wallet/imported-seeds/${walletSegment(id)}/slots/${walletSegment(slotId)}/delete`,
+  sparkIdentityChallenge: 'wallet/spark/identity-challenge',
   sparkSession: 'wallet/spark/session',
   sparkState: 'wallet/spark/state',
   sparkSignRequests: 'wallet/spark/sign-requests',
@@ -189,6 +190,9 @@ export type WalletApiErrorCode =
   | 'WalletFamilyDisabled'
   | 'SparkAddressMissing'
   | 'SparkIdentityMismatch'
+  | 'SparkIdentityProofRequired'
+  | 'SparkIdentityProofInvalid'
+  | 'SparkIdentityInUse'
   | 'SparkSessionRequired'
   | 'SparkRequestNotFound'
   | 'SparkRequestClosed'
@@ -469,8 +473,13 @@ export interface WalletCredential {
 
 // --- Addresses ----------------------------------------------------------------------------------------------
 
-/** `PUT /wallet/addresses` (bearer); refused when the chain's family is off in `GET /wallet/config`. */
-export interface WalletUpsertAddressRequest {
+/**
+ * `PUT /wallet/addresses` (bearer); refused when the chain's family is off in `GET /wallet/config`. A `spark` address
+ * is stored only with the proof that the device holds its identity key ({@link WalletSparkIdentityProof} for purpose
+ * `address`): 400 `SparkIdentityProofRequired` without `challenge` or `signature`, 403 `SparkIdentityProofInvalid` for
+ * a proof that does not hold. Other chains take neither field.
+ */
+export interface WalletUpsertAddressRequest extends Partial<WalletSparkIdentityProof> {
   chain: WalletChainId;
   /** 1..512 characters. */
   address: string;
@@ -1626,8 +1635,58 @@ export interface WalletUltraSubmitRequest {
 // (`Uint8Array`) is `{ "$bytes": "<lower-case hex>" }`, a `bigint` is `{ "$bigint": "<decimal>" }`. The SDK's
 // `number[]` byte fields stay plain arrays.
 
-/** `PUT /wallet/spark/session` (bearer): starts or renews the device session. */
-export interface WalletSparkStartSessionRequest {
+/** What a Spark identity proof is for: storing the Spark address, or starting a device session. */
+export type WalletSparkIdentityPurpose = 'address' | 'session';
+
+/**
+ * `POST /wallet/spark/identity-challenge` (bearer, 201): asks for a challenge the device signs to prove that it holds
+ * the key of a Spark identity (wallet-api docs/spark-spike.md, section 9). Needed before `PUT /wallet/addresses` with
+ * chain `spark` (purpose `address`) and before every `PUT /wallet/spark/session` (purpose `session`).
+ */
+export interface WalletSparkIdentityChallengeRequest {
+  /** The compressed identity public key the device will prove (33 bytes, hex). */
+  identityPublicKey: string;
+  purpose: WalletSparkIdentityPurpose;
+}
+
+/**
+ * Answer of `POST /wallet/spark/identity-challenge`. An account has one challenge per purpose; a new one replaces the
+ * old one. A challenge is valid for 120 s and can be used once, also when the proof fails.
+ */
+export interface WalletSparkIdentityChallenge {
+  purpose: WalletSparkIdentityPurpose | string;
+  /** In lower-case hex. */
+  identityPublicKey: string;
+  /** 32 random bytes, hex. */
+  challenge: string;
+  /**
+   * The text to sign: five lines joined with `\n`, without a final line end: the title `DFX wallet: prove Spark
+   * identity`, `purpose: …`, `account: <wallet account id>`, `identity: …`, `challenge: …`. The device signs it only
+   * after it found every value to be its own.
+   */
+  message: string;
+  /** ISO 8601. */
+  expiresAt: string;
+}
+
+/**
+ * The proof of a Spark identity: the challenge and the identity key's signature of its message (ECDSA secp256k1 over
+ * SHA-256 of the UTF-8 text, 64 bytes `r || s` as 128 hex characters), sent in the body of `PUT /wallet/addresses`
+ * and `PUT /wallet/spark/session`.
+ */
+export interface WalletSparkIdentityProof {
+  challenge: string;
+  signature: string;
+}
+
+/**
+ * `PUT /wallet/spark/session` (bearer): starts or renews the device session, with the proof of the identity for
+ * purpose `session`. 400 `SparkIdentityProofRequired` without `challenge` or `signature`, 403
+ * `SparkIdentityProofInvalid` for a proof that does not hold (also a challenge that expired, was replaced or was used
+ * before), 409 `SparkIdentityInUse` while another account holds a live session on the identity, 409
+ * `SparkAddressMissing` and `SparkIdentityMismatch` as before.
+ */
+export interface WalletSparkStartSessionRequest extends Partial<WalletSparkIdentityProof> {
   /** Compressed identity public key of account 1 (hex); must match the stored Spark address. */
   identityPublicKey: string;
 }

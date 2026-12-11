@@ -22,7 +22,17 @@ export type SparkWalletStopReason =
   | 'identity-mismatch'
   | 'address-missing'
   | 'family-disabled'
-  | 'unauthorized';
+  | 'unauthorized'
+  /** The session was given no wallet account id, so it cannot prove its identity. */
+  | 'account-missing'
+  /** wallet-api's challenge was not the message of this device's own account, purpose and identity. */
+  | 'identity-challenge-invalid'
+  /** wallet-api refused the start for want of a proof (`SparkIdentityProofRequired`). */
+  | 'identity-proof-required'
+  /** wallet-api refused the proof twice, or the signer gave no usable signature (`SparkIdentityProofInvalid`). */
+  | 'identity-proof-invalid'
+  /** Another account holds a live session on this identity (`SparkIdentityInUse`). */
+  | 'identity-in-use';
 
 export interface SparkWalletSessionState {
   status: SparkWalletSessionStatus;
