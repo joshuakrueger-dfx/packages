@@ -320,6 +320,7 @@ export {
   containsSparkIdentityProofTitle,
   sparkIdentitySignatureHex,
   proveSparkIdentity,
+  signSparkIdentityProof,
   withSparkIdentityProof,
 } from './spark/device/spark-identity-proof';
 export type { SparkIdentityProofRequest } from './spark/device/spark-identity-proof';

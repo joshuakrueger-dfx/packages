@@ -49,7 +49,7 @@ import {
   SparkSendConfirmation,
   SparkSendMismatchError,
 } from './spark-send-check';
-import { proveSparkIdentity, withSparkIdentityProof } from './spark-identity-proof';
+import { proveSparkIdentity, signSparkIdentityProof, withSparkIdentityProof } from './spark-identity-proof';
 import { decideSignRequest, StartedReceive } from './spark-sign-policy';
 
 /** Long poll of `GET sign-requests`; wallet-api's maximum. */
@@ -736,7 +736,7 @@ export class SparkDeviceSession implements SparkWalletSession {
           this.signer = signer = opened;
         }
         if (!this.sessionOpen) {
-          await this.startSession(signer);
+          await this.startSession(signer, keys);
           if (!alive()) {
             // `disconnect` ran while the session was being announced: end it again.
             await this.options.api.sparkEndSession(this.options.token).catch(() => undefined);
@@ -773,11 +773,12 @@ export class SparkDeviceSession implements SparkWalletSession {
 
   /**
    * Announces the session with the proof that this device holds its identity key: a challenge of wallet-api for this
-   * account and the purpose `session`, signed by the Spark signer's `signMessage` here, in the device's own flow. A
+   * account and the purpose `session`, signed with the identity key of the key ring (`signSparkIdentityProof`, the
+   * function the login signs with) here, in the device's own flow. A
    * sign request never gets such a signature (`decideSignRequest`). A proof wallet-api refuses as invalid (the
    * challenge expired, or another tab replaced it) is repeated once with a fresh challenge.
    */
-  private async startSession(signer: SparkDeviceSigner): Promise<void> {
+  private async startSession(signer: SparkDeviceSigner, keys: KeyRing): Promise<void> {
     const { api, token, accountId } = this.options;
     const identityPublicKey = signer.identityPublicKey;
     await withSparkIdentityProof(
@@ -788,7 +789,7 @@ export class SparkDeviceSession implements SparkWalletSession {
           accountId,
           identityPublicKey,
           purpose: 'session',
-          sign: (message) => signer.call('spark', 'signMessage', [message]),
+          sign: (message) => signSparkIdentityProof(keys, message),
         }),
       (proof) => api.sparkStartSession({ identityPublicKey, ...proof }, token),
     );

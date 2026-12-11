@@ -145,10 +145,16 @@ seed, and only as ciphertext (section "Imported seeds").
   `message` is exactly that text for its own account, the purpose of the step it is in and its own identity key
   (`spark-identity-challenge-invalid` otherwise, nothing is signed). The account is `accountId` of the device's own
   login or registration answer, passed to the session as `accountId`; it is never taken from the challenge answer, and
-  without it nothing is asked (`spark-account-missing`). The signature is the Spark signer's `signMessage`: ECDSA
-  secp256k1 over SHA-256 of the UTF-8 text with the identity key, 64 bytes `r || s` as 128 hex characters (what SDK
-  0.28.3 answers; a DER signature would be converted), verified on the device before it is sent
-  (`sparkIdentitySignatureHex`; `spark-real-sdk.test.ts` checks the real signer against `@noble/curves`). `challenge`
+  without it nothing is asked (`spark-account-missing`). The signature is made by the key ring alone
+  (`signSparkIdentityProof(keys, message)`, `@noble/curves`; owner decision of 2026-12-11: the variant with fewer
+  moving parts and no network access from the device): ECDSA secp256k1 over SHA-256 of the UTF-8 text with the
+  identity key, 64 bytes `r || s` as 128 hex characters. These are the very bytes the `signMessage` of the Breez
+  SDK's Spark signer answers for the same key and text; `spark-real-sdk.test.ts` pins that equality with the real
+  SDK 0.28.3 and a known answer. So neither the login nor the proof of a session start loads the SDK's WebAssembly
+  for it, and `WalletApiAuth` has no `sparkLoader` any more; login, registration and the session sign with this one
+  function. It signs nothing but a proof (bytes that do not begin with the title line are refused,
+  `spark-identity-message-invalid`), and the signature is verified on the device before it is sent
+  (`sparkIdentitySignatureHex`). `challenge`
   and `signature` go with the request. A proof wallet-api refuses as invalid (403 `SparkIdentityProofInvalid`: the
   challenge expired after 120 s, was replaced by another tab, or was used) is repeated once with a fresh challenge,
   never in a loop. The session then stops with a reason the app can show: `identity-proof-invalid`,
@@ -323,9 +329,24 @@ The Spark network is not compiled into the app: the device follows wallet-api, w
   `encodeSparkAddress(publicKey, network)` and `decodeSparkAddress(address, network)` take the network (default
   mainnet; an address of the other network is refused). `WalletApiAuth` registers the Spark address of the config's
   network and compares a stored or cached Spark address on the network its prefix names, as it does for Bitcoin; an
-  address of a network this environment may not use counts as another seed. `KeyRing.sparkIdentity().address`, the
-  DFX login (`AutoSigner`) and `seedPublicData` stay on mainnet. The known-answer fixture holds the regtest address of
+  address of a network this environment may not use counts as another seed. The known-answer fixture holds the regtest address of
   every vector (`spark.regtest.address`), made by `scripts/kat` with the Spark SDK and the Breez SDK on regtest.
+- **The key ring carries the network (owner decision of 2026-12-11):** like `bitcoinNetwork`, a `KeyRing` has a
+  `sparkNetwork` (option `sparkNetwork` of `KeyRing.fromMnemonic` and `fromImportedSeed`, default mainnet; `regtest`
+  is gated by `env` exactly as Bitcoin regtest, `network-not-allowed` or `invalid-network` otherwise).
+  `keys.sparkIdentity().address`, `seedPublicData(keys).spark.address` and so everything an app shows are of that
+  network; the identity key and every mainnet known-answer value are unchanged. `keys.forSparkNetwork(network, gate)`
+  gives a ring of the same seed on another Spark network, `forBitcoinNetwork` keeps the Spark network. The rings
+  `WalletApiAuth` answers (`login`, `register`, `unlock`) are on the Spark network of wallet-api's config. The DFX
+  login with a Spark address stays on mainnet: `LoginAutoSigner` and the deprecated `PasskeyAuth` use the mainnet
+  address of the identity, whatever network the ring is on.
+- **A refused network fails the sign-in (owner decision of 2026-12-11, fail closed):** when wallet-api's config names
+  a Spark network this device refuses (an unknown value, or `regtest` where the environment does not allow it),
+  `login()` and `register()` reject with `invalid-network` or `network-not-allowed` instead of going on without
+  Spark, also while the spark family is off. `register()` fails before the passkey is created; `login()` fails after
+  the passkey prompt (the prompt must start inside the user's click) and before anything is derived from the PRF
+  output, read, registered or cached. `unlock()` reads the same config (loaded once per page load) and fails the same
+  way; `exportRecovery()` calls nothing and is not affected.
 
 ## Watch-only descriptor
 
@@ -426,8 +447,8 @@ prepare and submit (broadcast) go through wallet-api (`/v1/wallet/bitcoin/:block
 The WebAuthn options come from the server; the credential goes back with PRF results stripped; the seed is derived
 from the PRF output on the device. Only the families `GET /v1/wallet/config` turns on are registered (Bitcoin only
 at launch: no EVM or Spark address or proof is sent). While the spark family is on, the Spark address is stored with
-the proof of its identity (section [Spark device signer](#spark-device-signer), "Identity proof"): the SDK's signer
-is loaded for that one signature (`sparkLoader`, default the shared loader) and closed again, and
+the proof of its identity (section [Spark device signer](#spark-device-signer), "Identity proof"): the key ring
+signs it, nothing of the Breez SDK is loaded for a sign-in, and
 `syncAddresses(token, keys, families, accountId)` needs the account id of the session for it. On login, every stored address wallet-api holds is checked
 against the seed, whether or not its family is on: a stored address of another seed is a seed mismatch and
 nothing is registered, so the account's stored addresses (`passkey_address`) never belong to two seeds. Imported seeds

@@ -11,7 +11,7 @@ import { PasskeyRefusedError } from '../session/passkey-auth';
 import { WalletApiAuth } from '../session/wallet-api-auth';
 import * as bytes from '../util/bytes';
 import { isWalletError as isPublicWalletError } from '../index';
-import { FAKE_CHALLENGE, fakeLoader, identityChallenges } from './spark/fake-signers';
+import { FAKE_CHALLENGE, identityChallenges } from './spark/fake-signers';
 
 const RP_ID = 'stg-app.dfx.swiss';
 const PRF = hexToBytes(fixture.vectors[0].prfOutput);
@@ -159,7 +159,6 @@ function setup(families = BITCOIN_ONLY, stored: WalletAddress[] = []) {
     ceremonies: new PasskeyCeremonies('stg', credentials, win),
     env: 'stg',
     cache,
-    sparkLoader: fakeLoader(),
   });
   return { api, credentials, cache, flow, signalUnknown: win.signalUnknown };
 }
