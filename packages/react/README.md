@@ -44,7 +44,10 @@ void wallet.setPasskeyBeforePayment(true); // from the click on the switch: the 
   app translates (a wallet-api code such as `DestinationUnsupported` or `PricesNotSynced`, or a device code such as
   `spark-send-mismatch` with `detail`), plus `userMessage` and `retryable` where wallet-api sends them.
 - **Send:** while `sending.stage` is `confirming`, show `sending.prepared`: `amountSat`, `feeSat`, `totalSat`, and for an
-  amount in fiat `amountFiat` and `rate`. `confirmSend()` lets the device sign exactly these sats. `done` carries
+  amount in fiat `amountFiat` and `rate`. `confirmSend()` lets the device sign exactly these sats. `send` needs no
+  `maxTotalSats` (`send({ destination, amountSats })`, or only `destination` for an invoice with its own amount): the
+  total is bound by this confirmation, so always show `feeSat` and `totalSat` here; nothing else limits the fee. With
+  `maxTotalSats` a total above it fails with `spark-send-mismatch` (`detail` `total`) before `confirming`. `done` carries
   `result.outcome`: `published`, `failed`, `refused`, `expired`, `unknown` or `pending`. Only `result.mayPayAgain` allows
   a new payment; `unknown` and `pending` must not be paid again, follow them with `followSend(sendId)`.
 - **Passkey before every payment:** an account setting at wallet-api, off by default. Give the hook (or the provider)
