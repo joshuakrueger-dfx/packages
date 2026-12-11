@@ -55,6 +55,10 @@ import {
   WalletBtcPricePoint,
   WalletConfig,
   WalletCredential,
+  WalletPaymentConfirmationBeginRequest,
+  WalletPaymentConfirmationBeginResponse,
+  WalletPaymentConfirmationSetting,
+  WalletPaymentConfirmationSettingRequest,
   WalletDestination,
   WalletDestinationRequest,
   WalletDiagnostic,
@@ -591,6 +595,37 @@ export class WalletApi {
    */
   async sparkRenewSend(id: string, token?: string): Promise<WalletSparkSend> {
     return this.sessionCall({ url: WalletApiUrl.sparkSendRenew(id), method: 'POST' }, token);
+  }
+
+  // --- Payment confirmation, "passkey before every payment" (bearer; switch `paymentConfirmation`) ----------
+
+  /** Whether the account asks for a fresh passkey assertion before every payment. Off by default. */
+  async paymentConfirmation(token?: string): Promise<WalletPaymentConfirmationSetting> {
+    return this.sessionCall({ url: WalletApiUrl.paymentConfirmation, method: 'GET' }, token);
+  }
+
+  /** The challenge of a change of the setting; both directions need the assertion. */
+  async paymentConfirmationSettingBegin(token?: string): Promise<WalletPaymentConfirmationBeginResponse> {
+    return this.sessionCall({ url: WalletApiUrl.paymentConfirmationSettingBegin, method: 'POST', data: {} }, token);
+  }
+
+  /** Stores the setting with the assertion of {@link paymentConfirmationSettingBegin}. */
+  async paymentConfirmationSetting(
+    request: WalletPaymentConfirmationSettingRequest,
+    token?: string,
+  ): Promise<WalletPaymentConfirmationSetting> {
+    return this.sessionCall({ url: WalletApiUrl.paymentConfirmationSetting, method: 'PUT', data: request }, token);
+  }
+
+  /**
+   * The challenge of the assertion for one payment: a prepared Bitcoin payment (`prepareId`; Ultra: `preparedId`) or a
+   * Spark send (`id`). Its answer goes as `confirmation` with the payment's signature.
+   */
+  async paymentConfirmationBegin(
+    request: WalletPaymentConfirmationBeginRequest,
+    token?: string,
+  ): Promise<WalletPaymentConfirmationBeginResponse> {
+    return this.sessionCall({ url: WalletApiUrl.paymentConfirmationBegin, method: 'POST', data: request }, token);
   }
 
   // --- Destination (bearer; switch `destinationCheck`) ------------------------------------------------------

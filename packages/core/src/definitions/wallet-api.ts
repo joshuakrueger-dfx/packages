@@ -100,6 +100,11 @@ export const WalletApiUrl = {
   sparkSendRenew: (id: string) => `wallet/spark/send/${walletSegment(id)}/renew`,
   // What a scanned, pasted or typed text is and which family pays it (`destinationCheck`).
   destination: 'wallet/destination',
+  // "Passkey before every payment" (`paymentConfirmation`).
+  paymentConfirmation: 'wallet/payment-confirmation',
+  paymentConfirmationSettingBegin: 'wallet/payment-confirmation/setting/begin',
+  paymentConfirmationSetting: 'wallet/payment-confirmation/setting',
+  paymentConfirmationBegin: 'wallet/payment-confirmation/begin',
   // Asset registry (switch `assetList`), portfolio (`portfolioHistory`), chain receipts (`chainReceipts`).
   assets: 'wallet/assets',
   portfolio: 'wallet/portfolio',
@@ -206,6 +211,8 @@ export type WalletApiErrorCode =
   | 'SparkAmountInvalid'
   | 'SparkInvoiceExpired'
   | 'SparkRequestIdConflict'
+  // "Passkey before every payment" (`/wallet/payment-confirmation`).
+  | 'PaymentConfirmationRequired'
   // The destination check (`POST /wallet/destination`).
   | 'DestinationRateLimited'
   | 'DestinationUnrecognized'
@@ -540,6 +547,7 @@ export type WalletFeatureName =
   | 'fiatBalances'
   | 'hardwareWallets'
   | 'passwordWallet'
+  | 'paymentConfirmation'
   | 'portfolioHistory'
   | 'ultra'
   | 'walletManagement';
@@ -950,7 +958,14 @@ export interface WalletBitcoinPrepare {
  * transaction never arrived, so nothing was sent; wallet-api then ends the prepared payment, and a later submit of it
  * answers 410).
  */
-export type WalletBitcoinSubmitRequest = { prepareId: string } & (
+export type WalletBitcoinSubmitRequest = {
+  prepareId: string;
+  /**
+   * The passkey assertion for this prepared payment, needed with a signed transaction while the account's setting
+   * "passkey before every payment" is on (403 `PaymentConfirmationRequired` without it); ignored otherwise.
+   */
+  confirmation?: WalletPaymentConfirmation;
+} & (
   | { transactionHex: string; psbt?: never }
   | { psbt: string; transactionHex?: never }
   | { transactionHex?: never; psbt?: never }
@@ -1625,6 +1640,12 @@ export interface WalletUltraCombineResponse {
 export interface WalletUltraSubmitRequest {
   preparedId: string;
   psbt: string;
+  /**
+   * The passkey assertion for this prepared payment (`paymentConfirmationBegin` with kind `bitcoin` and the
+   * `preparedId`), needed while the account's setting "passkey before every payment" is on; one per submit, not one
+   * per co-signer.
+   */
+  confirmation?: WalletPaymentConfirmation;
 }
 
 // --- Spark --------------------------------------------------------------------------------------------------
@@ -1902,6 +1923,64 @@ export interface WalletSparkSend {
  */
 export interface WalletSparkSendSignatureRequest {
   signature: { type: 'transfer'; signed: unknown };
+  /**
+   * The passkey assertion for this send (`paymentConfirmationBegin` with kind `spark` and the send's `id`), needed
+   * while the account's setting "passkey before every payment" is on (403 `PaymentConfirmationRequired` without it).
+   * It is used up before the signature is stored: a renewed package needs a new one.
+   */
+  confirmation?: WalletPaymentConfirmation;
+}
+
+// --- Payment confirmation ("passkey before every payment") ----------------------------------------------------
+// A setting of the wallet account, off by default (feature `paymentConfirmation`; 403 `WalletFeatureDisabled` on the
+// four routes while the feature is off, and the payment routes then ignore the setting). While it is on, the routes
+// that take the device's signature of a payment (`POST bitcoin/:blockchain/submit`, `POST ultra/:blockchain/submit`,
+// `POST spark/send/:id/signature`) store it only together with a fresh passkey assertion with user verification for
+// exactly that payment: 403 `PaymentConfirmationRequired` (with `userMessage`, `retryable` false) without it. Other
+// codes: 400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, 401
+// `PasskeyCredentialRevoked`, 404 `PrepareNotFound` / `SparkRequestNotFound` (begin), 429 `ChallengeRateLimited`, 503
+// `ChallengeLockBusy`.
+
+/** `GET /wallet/payment-confirmation` (bearer), and the answer of `PUT /wallet/payment-confirmation/setting`. */
+export interface WalletPaymentConfirmationSetting {
+  passkeyBeforePayment: boolean;
+}
+
+/**
+ * Answer of `POST /wallet/payment-confirmation/setting/begin` and `POST /wallet/payment-confirmation/begin` (bearer):
+ * WebAuthn request options (`challenge`, `rpId`, `timeout` 60000, `userVerification: 'required'`, `allowCredentials`
+ * with the account's active passkeys) and the `challengeId`. A challenge lives 300 s and is used once.
+ */
+export type WalletPaymentConfirmationBeginResponse = WalletAuthenticateBeginResponse;
+
+/**
+ * A passkey assertion with the id of its challenge: `response` is the `AuthenticationResponseJSON` of
+ * `navigator.credentials.get`, with user verification and WITHOUT PRF results (400 `PrfResultsRefused` otherwise).
+ */
+export interface WalletPaymentConfirmation {
+  challengeId: string;
+  response: WalletWebAuthnResponseJSON;
+}
+
+/**
+ * `PUT /wallet/payment-confirmation/setting` (bearer): the new value with the assertion of `setting/begin`. Switching
+ * on and switching off both need it; the challenge is bound to the account and to the session that began it.
+ */
+export interface WalletPaymentConfirmationSettingRequest extends WalletPaymentConfirmation {
+  passkeyBeforePayment: boolean;
+}
+
+/** `bitcoin`: a prepared payment of the Bitcoin routes or of a DFX Ultra account; `spark`: a Spark send. */
+export type WalletPaymentKind = 'bitcoin' | 'spark';
+
+/**
+ * `POST /wallet/payment-confirmation/begin` (bearer): the challenge of the assertion for one payment. `paymentId` is
+ * the `prepareId` of a prepared Bitcoin payment (Ultra: `preparedId`) or the `id` of a Spark send. Answered whatever
+ * the setting says; one assertion allows one signature.
+ */
+export interface WalletPaymentConfirmationBeginRequest {
+  kind: WalletPaymentKind;
+  paymentId: string;
 }
 
 // --- Proxies ------------------------------------------------------------------------------------------------

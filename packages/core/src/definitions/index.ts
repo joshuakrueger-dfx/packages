@@ -454,4 +454,13 @@ export type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentConfirmationControl,
 } from './spark-wallet';
+export type {
+  WalletPaymentConfirmation,
+  WalletPaymentConfirmationBeginRequest,
+  WalletPaymentConfirmationBeginResponse,
+  WalletPaymentConfirmationSetting,
+  WalletPaymentConfirmationSettingRequest,
+  WalletPaymentKind,
+} from './wallet-api';

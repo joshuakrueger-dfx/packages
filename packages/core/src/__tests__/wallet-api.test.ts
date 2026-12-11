@@ -12,6 +12,15 @@ import {
   WalletApiUrl as PublicWalletApiUrl,
   type SparkWalletSendResult as PublicSparkWalletSendResult,
   type SparkWalletSession as PublicSparkWalletSession,
+  type SparkWalletSendStage as PublicSparkWalletSendStage,
+  type WalletPaymentConfirmation as PublicWalletPaymentConfirmation,
+  type WalletPaymentConfirmationBeginRequest as PublicWalletPaymentConfirmationBeginRequest,
+  type WalletPaymentConfirmationBeginResponse as PublicWalletPaymentConfirmationBeginResponse,
+  type WalletPaymentConfirmationControl as PublicWalletPaymentConfirmationControl,
+  type WalletPaymentConfirmationSetting as PublicWalletPaymentConfirmationSetting,
+  type WalletPaymentConfirmationSettingRequest as PublicWalletPaymentConfirmationSettingRequest,
+  type WalletPaymentKind as PublicWalletPaymentKind,
+  type WalletUltraSubmitRequest as PublicWalletUltraSubmitRequest,
   type SparkWalletStopReason as PublicSparkWalletStopReason,
   type WalletSparkIdentityChallenge as PublicWalletSparkIdentityChallenge,
   type WalletSparkIdentityChallengeRequest as PublicWalletSparkIdentityChallengeRequest,
@@ -820,6 +829,124 @@ describe('WalletApi Spark identity proof (through the package root)', () => {
       'identity-in-use',
     ];
     expect(new Set(reasons).size).toBe(5);
+  });
+});
+
+describe('WalletApi payment confirmation, "passkey before every payment" (through the package root)', () => {
+  const OPTIONS: PublicWalletPaymentConfirmationBeginResponse = {
+    challenge: 'Y2hhbGxlbmdl',
+    rpId: 'app.dfx.swiss',
+    timeout: 60000,
+    userVerification: 'required',
+    allowCredentials: [{ id: 'Y3JlZA', type: 'public-key' }],
+    challengeId: '5d3c6f0e-8f2b-4a7e-9c55-2c1d7e0a9b11',
+  };
+  const CONFIRMATION: PublicWalletPaymentConfirmation = {
+    challengeId: OPTIONS.challengeId,
+    response: { id: 'Y3JlZA', rawId: 'Y3JlZA', type: 'public-key', response: {}, clientExtensionResults: {} },
+  };
+
+  it('reads the setting with the wallet session', async () => {
+    const setting: PublicWalletPaymentConfirmationSetting = { passkeyBeforePayment: true };
+    const mock = createMockHttpClient(setting);
+    const api = new PublicWalletApi(mock);
+    api.setSessionToken('wallet-token');
+
+    await expect(api.paymentConfirmation()).resolves.toEqual(setting);
+    expect(lastCall(mock)).toEqual({ url: 'wallet/payment-confirmation', method: 'GET', token: 'wallet-token' });
+    await api.paymentConfirmation('other');
+    expect(lastCall(mock)).toMatchObject({ token: 'other' });
+  });
+
+  it('begins a change of the setting with an empty body and stores it with the assertion', async () => {
+    const mock = createMockHttpClient(OPTIONS);
+    const api = new PublicWalletApi(mock);
+
+    await expect(api.paymentConfirmationSettingBegin('t')).resolves.toEqual(OPTIONS);
+    expect(lastCall(mock)).toEqual({
+      url: 'wallet/payment-confirmation/setting/begin',
+      method: 'POST',
+      data: {},
+      token: 't',
+    });
+
+    const request: PublicWalletPaymentConfirmationSettingRequest = { passkeyBeforePayment: true, ...CONFIRMATION };
+    await api.paymentConfirmationSetting(request, 't');
+    expect(lastCall(mock)).toEqual({
+      url: 'wallet/payment-confirmation/setting',
+      method: 'PUT',
+      data: request,
+      token: 't',
+    });
+  });
+
+  it.each<[PublicWalletPaymentKind, string]>([
+    ['bitcoin', '0193002d-0000-7000-8000-000000000001'],
+    ['spark', '0193002d-0000-7000-8000-000000000002'],
+  ])('begins the confirmation of a %s payment by its id', async (kind, paymentId) => {
+    const mock = createMockHttpClient(OPTIONS);
+    const api = new PublicWalletApi(mock);
+    const request: PublicWalletPaymentConfirmationBeginRequest = { kind, paymentId };
+
+    await expect(api.paymentConfirmationBegin(request, 't')).resolves.toEqual(OPTIONS);
+    expect(lastCall(mock)).toEqual({
+      url: 'wallet/payment-confirmation/begin',
+      method: 'POST',
+      data: request,
+      token: 't',
+    });
+  });
+
+  it('sends the confirmation with the three payment routes', async () => {
+    const mock = createMockHttpClient({});
+    const api = new PublicWalletApi(mock);
+
+    const bitcoin = { prepareId: 'p', transactionHex: '00', confirmation: CONFIRMATION };
+    await api.bitcoinSubmit('BitcoinRegtest', bitcoin, 't');
+    expect(lastCall(mock)).toEqual({
+      url: 'wallet/bitcoin/BitcoinRegtest/submit',
+      method: 'POST',
+      data: bitcoin,
+      token: 't',
+    });
+
+    const spark = { signature: { type: 'transfer' as const, signed: {} }, confirmation: CONFIRMATION };
+    await api.sparkSignSend('s-1', spark, 't');
+    expect(lastCall(mock)).toEqual({ url: 'wallet/spark/send/s-1/signature', method: 'POST', data: spark, token: 't' });
+
+    const ultra: PublicWalletUltraSubmitRequest = { preparedId: 'p', psbt: 'cHNidA==', confirmation: CONFIRMATION };
+    await api.ultraSubmit('BitcoinRegtest', ultra, 't');
+    expect(lastCall(mock)).toMatchObject({ url: 'wallet/ultra/BitcoinRegtest/submit', data: ultra });
+  });
+
+  it('names the routes, the feature and the refusal', () => {
+    expect([
+      PublicWalletApiUrl.paymentConfirmation,
+      PublicWalletApiUrl.paymentConfirmationSettingBegin,
+      PublicWalletApiUrl.paymentConfirmationSetting,
+      PublicWalletApiUrl.paymentConfirmationBegin,
+    ]).toEqual([
+      'wallet/payment-confirmation',
+      'wallet/payment-confirmation/setting/begin',
+      'wallet/payment-confirmation/setting',
+      'wallet/payment-confirmation/begin',
+    ]);
+    const feature: PublicWalletFeatureName = 'paymentConfirmation';
+    const code: PublicWalletApiErrorCode = 'PaymentConfirmationRequired';
+    const stage: PublicSparkWalletSendStage = 'verifying';
+    const required = new PublicApiException(403, code, code, undefined, false, undefined, 'Confirm with your passkey.');
+    expect(walletApiRefusal(required)).toEqual({
+      statusCode: 403,
+      code: 'PaymentConfirmationRequired',
+      userMessage: 'Confirm with your passkey.',
+      retryable: false,
+    });
+    expect([feature, stage]).toEqual(['paymentConfirmation', 'verifying']);
+    const control: PublicWalletPaymentConfirmationControl = {
+      setting: async () => true,
+      change: async (value) => value,
+    };
+    return expect(control.change(false)).resolves.toBe(false);
   });
 });
 
