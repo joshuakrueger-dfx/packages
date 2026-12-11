@@ -119,5 +119,6 @@ export type {
   WalletFamilies,
   WalletFiatCurrency,
   WalletHistoryPeriod,
+  WalletSparkNetwork,
   WalletUpsertAddressRequest,
 } from '@dfx.swiss/core';

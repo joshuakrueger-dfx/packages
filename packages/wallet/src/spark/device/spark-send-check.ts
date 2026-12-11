@@ -1,10 +1,11 @@
 import type { WalletSparkSend } from '@dfx.swiss/core';
+import type { SparkNetwork } from '../../config/environment';
+import { knownSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
 import { decodeSparkAddress } from '../../derivation/spark-keys';
 import { bytesToHex } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 import type { SdkPrepareTransferRequest, SdkTransferTarget, SdkUnsignedTransferPackage } from '../sdk-types';
 import { decodeBolt11, msatToSats } from './bolt11';
-import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from './spark-ssp';
 
 /**
  * The device's check of a prepared send before it signs (wallet-api docs/spark-spike.md, 6.1): the package must pay
@@ -33,23 +34,26 @@ function tryDecode<T>(decode: () => T): T | undefined {
 }
 
 /**
- * Reads a destination on the device: a plain mainnet Spark address or a mainnet BOLT11 invoice (with or without
- * `lightning:`), as wallet-api does. Lightning addresses, LNURL strings, Bitcoin addresses, Spark invoices and BIP-21
- * URIs throw `spark-destination-unsupported`: wallet-api refuses them, because paying them would make the SDK fetch
- * data from a third-party server first.
+ * Reads a destination on the device: a plain Spark address or a BOLT11 invoice (with or without `lightning:`) of
+ * `network` (default mainnet: `spark1…`, `lnbc…`; regtest: `sparkrt1…`, `lnbcrt…`), as wallet-api does. A destination
+ * of the other network, Lightning addresses, LNURL strings, Bitcoin addresses, Spark invoices and BIP-21 URIs throw
+ * `spark-destination-unsupported`: wallet-api refuses them, because paying them would make the SDK fetch data from a
+ * third-party server first. An unknown network throws `invalid-network`.
  */
-export function parseSparkDestination(text: string): SparkDestination {
+export function parseSparkDestination(text: string, network?: SparkNetwork): SparkDestination {
+  const known = knownSparkNetwork(network);
+  const { addressHrp, bolt11Hrp } = SPARK_NETWORKS[known];
   if (typeof text !== 'string') throw unsupported();
   const trimmed = text.trim();
   const lower = trimmed.toLowerCase();
 
-  if (lower.startsWith('spark1')) {
-    const identity = tryDecode(() => decodeSparkAddress(lower));
+  if (lower.startsWith(`${addressHrp}1`)) {
+    const identity = tryDecode(() => decodeSparkAddress(lower, known));
     if (!identity) throw unsupported();
     return { kind: 'spark', address: lower, identityPublicKey: bytesToHex(identity) };
   }
-  if (lower.startsWith('lnbc') || lower.startsWith('lightning:lnbc')) {
-    const bolt11 = tryDecode(() => decodeBolt11(lower));
+  if (lower.startsWith(bolt11Hrp) || lower.startsWith(`lightning:${bolt11Hrp}`)) {
+    const bolt11 = tryDecode(() => decodeBolt11(lower, known));
     if (!bolt11) throw unsupported();
     return bolt11.amountMsat === undefined
       ? { kind: 'bolt11', invoice: bolt11.invoice }
@@ -79,7 +83,8 @@ export type SparkSendMismatch =
   | 'target'
   | 'amount'
   | 'total'
-  | 'receiver';
+  | 'receiver'
+  | 'network';
 
 /** The prepared send does not match what the user confirmed; nothing was signed. */
 export class SparkSendMismatchError extends WalletError {
@@ -123,15 +128,28 @@ function targetMatches(target: SdkTransferTarget, destination: SparkDestination)
   }
 }
 
+/** Whether `destination` is one of `network`: the prefix of its address, or the currency of its invoice. */
+function destinationOf(destination: SparkDestination, network: SparkNetwork): boolean {
+  const decoded =
+    destination.kind === 'spark'
+      ? tryDecode(() => decodeSparkAddress(destination.address, network))
+      : tryDecode(() => decodeBolt11(destination.invoice, network));
+  return decoded !== undefined;
+}
+
 /**
  * Checks a prepared send against the confirmation and returns the transfer request the device may sign. Throws
- * {@link SparkSendMismatchError} on any difference; nothing is signed then.
+ * {@link SparkSendMismatchError} on any difference; nothing is signed then. `network` (default mainnet) is the Spark
+ * network of the session: the confirmed destination must be one of that network (`network` otherwise, so a package of
+ * the other network is never signed), and the SSP a Lightning payment goes to is the one pinned for that network
+ * unless `sspIdentityPublicKey` names another key. An unknown network throws `invalid-network`.
  */
 export function checkSparkSend(
   send: Pick<WalletSparkSend, 'status' | 'expiresAt' | 'amountSat' | 'feeSat'> & { package: unknown },
   confirmation: SparkSendConfirmation,
-  options: { now?: number; sspIdentityPublicKey?: string } = {},
+  options: { now?: number; sspIdentityPublicKey?: string; network?: SparkNetwork } = {},
 ): SdkPrepareTransferRequest {
+  const network = knownSparkNetwork(options.network);
   const now = options.now ?? Date.now();
   if (send.status !== 'prepared') throw new SparkSendMismatchError('not-prepared');
   const expiresAt = send.expiresAt ? Date.parse(send.expiresAt) : NaN;
@@ -156,6 +174,7 @@ export function checkSparkSend(
     throw new SparkSendMismatchError('amount-invalid');
   }
 
+  if (!destinationOf(confirmation.destination, network)) throw new SparkSendMismatchError('network');
   if (!targetMatches(target, confirmation.destination)) throw new SparkSendMismatchError('target');
 
   // The target is the invoice the user pasted, whose amount was decoded on the device (`parseSparkDestination`); the
@@ -166,7 +185,7 @@ export function checkSparkSend(
     throw new SparkSendMismatchError('total');
   }
 
-  const ssp = (options.sspIdentityPublicKey ?? SPARK_SSP_IDENTITY_PUBLIC_KEY).toLowerCase();
+  const ssp = (options.sspIdentityPublicKey ?? SPARK_NETWORKS[network].sspIdentityPublicKey).toLowerCase();
   const expected = confirmation.destination.kind === 'spark' ? confirmation.destination.identityPublicKey : ssp;
   if (byteArrayHex(transfer.prepareTransfer.receiverPublicKey) !== expected) {
     throw new SparkSendMismatchError('receiver');

@@ -9,6 +9,8 @@ import {
   WalletApi as PublicWalletApi,
   walletApiRefusal,
   type WalletApiErrorCode as PublicWalletApiErrorCode,
+  type WalletConfig as PublicWalletConfig,
+  type WalletSparkNetwork as PublicWalletSparkNetwork,
   type WalletRevokeFinishRequest as PublicWalletRevokeFinishRequest,
 } from '../index';
 
@@ -585,6 +587,22 @@ describe('WalletApi Spark', () => {
     const api = new WalletApi(mock);
     await expect(api.sparkSend('..')).rejects.toThrow('Path segment leaves wallet-api');
     expect(mock.request).not.toHaveBeenCalled();
+  });
+});
+
+describe('WalletApi config: Spark network', () => {
+  const families = { bitcoin: true, spark: false, evm: false };
+
+  it.each<[string, PublicWalletConfig, PublicWalletSparkNetwork | undefined]>([
+    ['regtest', { families, sparkNetwork: 'regtest' }, 'regtest'],
+    ['mainnet', { families, sparkNetwork: 'mainnet' }, 'mainnet'],
+    ['nothing on a wallet-api that does not send the field yet', { families }, undefined],
+  ])('answers %s as GET wallet/config sent it', async (_label, body, expected) => {
+    const mock = createMockHttpClient(body);
+    const config: PublicWalletConfig = await new PublicWalletApi(mock).config();
+    expect(lastCall(mock)).toEqual({ url: 'wallet/config', method: 'GET', token: false });
+    expect(config.sparkNetwork).toBe(expected);
+    expect(config.families).toEqual(families);
   });
 });
 

@@ -328,6 +328,7 @@ export type {
   WalletFamilies,
   WalletFiatCurrency,
   WalletHistoryPeriod,
+  WalletSparkNetwork,
   WalletUpsertAddressRequest,
 } from './definitions/wallet-api';
 export { ChainUrl } from './definitions/chain';

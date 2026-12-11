@@ -172,7 +172,10 @@ export class KeyRing implements BitcoinAccountKeys {
     };
   }
 
-  /** Spark identity key `m/8797555'/1'/0'` and its plain mainnet `spark1` address. */
+  /**
+   * Spark identity key `m/8797555'/1'/0'` and its plain mainnet `spark1` address. The key is the same on every Spark
+   * network; its address on another network is `encodeSparkAddress(publicKey, network)`.
+   */
   sparkIdentity(): SparkIdentityInfo {
     const nodes = this.publicNodes();
     if (!nodes.spark) {

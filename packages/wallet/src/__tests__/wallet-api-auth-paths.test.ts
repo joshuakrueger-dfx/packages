@@ -83,10 +83,11 @@ class MemoryStorage {
   }
 }
 
-function fakeApi(env: WalletEnv, families: WalletFamilies, stored: WalletAddress[]) {
+function fakeApi(env: WalletEnv, families: WalletFamilies, stored: WalletAddress[], sparkNetwork?: unknown) {
   const rpId = RP_IDS[env];
   return {
-    config: jest.fn(async () => ({ families })),
+    // A wallet-api before `sparkNetwork` does not send the field at all.
+    config: jest.fn(async () => ({ families, ...(sparkNetwork === undefined ? {} : { sparkNetwork }) })),
     registerBegin: jest.fn(
       async (): Promise<Record<string, unknown>> => ({
         rp: { name: 'DFX', id: rpId },
@@ -123,10 +124,16 @@ function fakeApi(env: WalletEnv, families: WalletFamilies, stored: WalletAddress
 }
 
 function setup(
-  options: { env?: WalletEnv; families?: WalletFamilies; stored?: WalletAddress[]; withCache?: boolean } = {},
+  options: {
+    env?: WalletEnv;
+    families?: WalletFamilies;
+    stored?: WalletAddress[];
+    withCache?: boolean;
+    sparkNetwork?: unknown;
+  } = {},
 ) {
   const env = options.env ?? 'stg';
-  const api = fakeApi(env, options.families ?? BITCOIN_ONLY, options.stored ?? []);
+  const api = fakeApi(env, options.families ?? BITCOIN_ONLY, options.stored ?? [], options.sparkNetwork);
   const credentials = new FakeCredentials();
   const signalUnknown = jest.fn();
   const win = {
@@ -400,6 +407,146 @@ describe('WalletApiAuth.unlock paths', () => {
     credentials.nextGet = fakeCredential(PRF);
 
     await expect(flow.unlock()).resolves.toEqual({ state: 'locked' });
+  });
+});
+
+describe('WalletApiAuth: the Spark network follows wallet-api', () => {
+  const SPARK = fixture.vectors[0].spark;
+  const OTHER_SPARK = fixture.vectors[1].spark;
+  const SPARK_ONLY: WalletFamilies = { bitcoin: false, spark: true, evm: false };
+
+  function sparkUpserts(api: ReturnType<typeof fakeApi>): string[] {
+    return api.upsertAddress.mock.calls
+      .map((call) => call[0] as WalletAddress)
+      .filter((address) => address.chain === 'spark')
+      .map((address) => address.address);
+  }
+
+  it.each([
+    ['mainnet when wallet-api names mainnet', 'mainnet', 'mainnet'],
+    ['mainnet when wallet-api does not send the field yet', undefined, 'mainnet'],
+    ['regtest when wallet-api names regtest outside PRD', 'regtest', 'regtest'],
+  ])('answers %s', async (_label, sparkNetwork, expected) => {
+    const { api, flow } = setup({ sparkNetwork });
+
+    await expect(flow.sparkNetwork()).resolves.toBe(expected);
+    await expect(flow.families()).resolves.toEqual(BITCOIN_ONLY);
+    expect(api.config).toHaveBeenCalledTimes(1);
+    await expect(flow.sparkNetwork(true)).resolves.toBe(expected);
+    expect(api.config).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['regtest on PRD', 'prd' as const, 'regtest', 'network-not-allowed'],
+    ['a network it has no pins for', 'stg' as const, 'testnet', 'invalid-network'],
+    ['null', 'stg' as const, null, 'invalid-network'],
+    ['another spelling', 'stg' as const, 'REGTEST', 'invalid-network'],
+  ])('refuses %s', async (_label, env, sparkNetwork, code) => {
+    const { flow } = setup({ env, sparkNetwork });
+
+    await expect(flow.sparkNetwork()).rejects.toMatchObject({ code });
+    // The families of the same config still load: Bitcoin does not depend on the Spark network.
+    await expect(flow.families()).resolves.toEqual(BITCOIN_ONLY);
+  });
+
+  it.each([
+    ['the mainnet address on mainnet', 'mainnet', SPARK.address],
+    ['the mainnet address for a wallet-api without the field', undefined, SPARK.address],
+    ['the regtest address on regtest', 'regtest', SPARK.regtest.address],
+  ])('registers %s', async (_label, sparkNetwork, address) => {
+    const { api, credentials, flow } = setup({ families: ALL, sparkNetwork });
+    credentials.nextGet = fakeCredential(PRF);
+
+    const result = await flow.login();
+
+    expect(result.state).toBe('unlocked');
+    expect(result.addressSyncError).toBeUndefined();
+    expect(sparkUpserts(api)).toEqual([address]);
+    expect(address).toHaveLength(sparkNetwork === 'regtest' ? 70 : 68);
+  });
+
+  it.each([
+    ['regtest on PRD', 'prd' as const, 'regtest', 'network-not-allowed'],
+    ['an unknown network', 'stg' as const, 'signet', 'invalid-network'],
+  ])('registers no Spark address for %s and reports it', async (_label, env, sparkNetwork, code) => {
+    const { api, credentials, flow } = setup({ env, families: ALL, sparkNetwork });
+    credentials.nextGet = fakeCredential(PRF);
+
+    const result = await flow.login();
+
+    expect(result.state).toBe('unlocked');
+    expect(result.addressSyncError).toMatchObject({ code });
+    expect(sparkUpserts(api)).toEqual([]);
+  });
+
+  it.each([
+    ['its regtest address on regtest', 'regtest', SPARK.regtest.address],
+    ['its mainnet address on regtest (compared by its prefix)', 'regtest', SPARK.address],
+    ['its regtest address on mainnet (compared by its prefix)', 'mainnet', SPARK.regtest.address],
+  ])('accepts a stored Spark address of this seed: %s', async (_label, sparkNetwork, address) => {
+    const { credentials, flow } = setup({ sparkNetwork, stored: [{ chain: 'spark', address }] });
+    credentials.nextGet = fakeCredential(PRF);
+
+    await expect(flow.login()).resolves.toMatchObject({ state: 'unlocked' });
+  });
+
+  it('derives each Spark address once for several stored addresses of a network', async () => {
+    const stored: WalletAddress[] = [
+      { chain: 'spark', address: SPARK.regtest.address },
+      { chain: 'spark', address: SPARK.regtest.address },
+    ];
+    const { credentials, flow } = setup({ sparkNetwork: 'regtest', stored });
+    credentials.nextGet = fakeCredential(PRF);
+
+    await expect(flow.login()).resolves.toMatchObject({ state: 'unlocked' });
+  });
+
+  it.each([
+    ['the regtest address of another seed', 'stg' as const, OTHER_SPARK.regtest.address],
+    ['the mainnet address of another seed', 'stg' as const, OTHER_SPARK.address],
+    ['its own regtest address on PRD, where regtest cannot be used', 'prd' as const, SPARK.regtest.address],
+    ['an address with an unknown prefix', 'stg' as const, `sparkt1${SPARK.address.slice(6)}`],
+    ['an address that is no text', 'stg' as const, 42 as unknown as string],
+  ])('treats a stored Spark address as another seed: %s', async (_label, env, address) => {
+    const { api, credentials, flow } = setup({ env, families: ALL, stored: [{ chain: 'spark', address }] });
+    credentials.nextGet = fakeCredential(PRF);
+
+    await expect(flow.login()).resolves.toMatchObject({ state: 'seed-mismatch' });
+    expect(api.upsertAddress).not.toHaveBeenCalled();
+  });
+
+  it('caches the regtest Spark address as seed check address and unlocks with it', async () => {
+    const { credentials, cache, flow } = setup({ families: SPARK_ONLY, sparkNetwork: 'regtest' });
+    credentials.nextGet = fakeCredential(PRF);
+
+    await expect(flow.login()).resolves.toMatchObject({ state: 'unlocked' });
+    expect(cache.list()[0].seedCheckAddress).toBe(SPARK.regtest.address);
+    await expect(flow.unlock()).resolves.toMatchObject({ state: 'unlocked' });
+
+    cache.put({ ...cache.list()[0], seedCheckAddress: OTHER_SPARK.regtest.address });
+    await expect(flow.unlock()).resolves.toMatchObject({ state: 'seed-mismatch' });
+  });
+
+  it('caches the mainnet Spark address as before, and does not unlock on PRD with a regtest one', async () => {
+    const { credentials, cache, flow } = setup({ env: 'prd', families: SPARK_ONLY });
+    credentials.nextGet = fakeCredential(PRF);
+
+    await expect(flow.login()).resolves.toMatchObject({ state: 'unlocked' });
+    expect(cache.list()[0].seedCheckAddress).toBe(SPARK.address);
+    await expect(flow.unlock()).resolves.toMatchObject({ state: 'unlocked' });
+
+    cache.put({ ...cache.list()[0], seedCheckAddress: SPARK.regtest.address });
+    await expect(flow.unlock()).resolves.toMatchObject({ state: 'seed-mismatch' });
+  });
+
+  it('caches no seed check address when Spark is the only family and its network is refused', async () => {
+    const { credentials, cache, flow } = setup({ env: 'prd', families: SPARK_ONLY, sparkNetwork: 'regtest' });
+    credentials.nextGet = fakeCredential(PRF);
+
+    const result = await flow.login();
+
+    expect(result.addressSyncError).toMatchObject({ code: 'network-not-allowed' });
+    expect(cache.list()[0].seedCheckAddress).toBeUndefined();
   });
 });
 

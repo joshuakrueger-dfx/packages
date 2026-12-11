@@ -17,6 +17,17 @@ export {
 } from './config/environment';
 export type { WalletEnv, BitcoinNetwork, SparkNetwork, EvmNetworkKind, WalletNetworks } from './config/environment';
 export { WALLET_API_BITCOIN_BLOCKCHAINS, walletApiBitcoinNetwork } from './config/wallet-api';
+export {
+  SPARK_NETWORKS,
+  SPARK_NETWORK_NAMES,
+  DEFAULT_SPARK_NETWORK,
+  isSparkNetwork,
+  knownSparkNetwork,
+  checkSparkNetwork,
+  sparkNetworkOf,
+  sparkNetworkOfAddress,
+} from './config/spark-network';
+export type { SparkNetworkParams, SparkNetworkGate } from './config/spark-network';
 
 // Errors
 export { WalletError, isWalletError } from './util/errors';
@@ -269,7 +280,7 @@ export { TabLock } from './session/tab-lock';
 export type { LockManagerLike } from './session/tab-lock';
 
 // Spark device signer (the Breez SDK runs in the sync service of wallet-api; this device only signs and talks only
-// to wallet-api; mainnet in every environment, D28). The loader itself is not exported: the SDK's signer module is
+// to wallet-api; on the Spark network wallet-api's config names, mainnet by default). The loader itself is not exported: the SDK's signer module is
 // loaded only behind the Spark switch (`SparkDeviceSession.connect` / `SparkDeviceSigner.open`).
 export { SparkSdkUnavailableError } from './spark/loader';
 export {

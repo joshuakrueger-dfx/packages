@@ -9,6 +9,9 @@ import type {
   WalletSparkSignRequest,
   WalletSparkState,
 } from '@dfx.swiss/core';
+import type { SparkNetwork } from '../../config/environment';
+import { checkSparkNetwork } from '../../config/spark-network';
+import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
@@ -71,7 +74,15 @@ export interface SparkDeviceSessionEvents {
   signRequest: SparkSignOutcome;
 }
 
-export interface SparkDeviceSessionOptions {
+export interface SparkDeviceSessionOptions extends SparkNetworkGate {
+  /**
+   * Spark network of this session; default mainnet. Pass `sparkNetworkOf(config, { env })` of wallet-api's
+   * `GET /v1/wallet/config`, which names the network its sync service runs on. The session signs with the SDK's
+   * signers of this network, pins its SSP, and reads only destinations of it (`spark1…`/`lnbc…` on mainnet,
+   * `sparkrt1…`/`lnbcrt…` on regtest). `regtest` needs `env` of an enabled non-PRD environment, exactly as Bitcoin
+   * regtest: the constructor throws `network-not-allowed` otherwise, and `invalid-network` for an unknown value.
+   */
+  network?: SparkNetwork;
   /**
    * The Spark switch; anything but `true` is off. Pass `families.spark` of wallet-api's `GET /v1/wallet/config`.
    * While it is off, `connect` stops at once with `disabled`: nothing is loaded, the mnemonic is not read and no
@@ -145,7 +156,9 @@ function destinationText(destination: SparkDestination): string {
 
 /**
  * The device's Spark session (wallet-api docs/spark-spike.md, step S3). The Breez SDK runs in the sync service of
- * wallet-api; this device only signs, and talks only to wallet-api. `connect` opens the device signer, announces the
+ * wallet-api; this device only signs, and talks only to wallet-api. The session works on one Spark network
+ * (`options.network`, default mainnet) and refuses destinations, packages and SSP identities of the other one.
+ * `connect` opens the device signer, announces the
  * session (`PUT session`), then long-polls the sign requests, decides each with `decideSignRequest`, signs or
  * refuses, and answers. It stops on `disconnect()`, when the key ring is wiped (lock), and pauses while the page is
  * hidden or offline; a stop or pause ends the session (`DELETE session`) and frees the signer. Errors back off from
@@ -166,7 +179,11 @@ export class SparkDeviceSession {
   private readonly receives = new Map<string, StartedReceive>();
   private readonly sends = new Map<string, true>();
 
+  /** The Spark network of this session, checked against the environment of the build. */
+  readonly network: SparkNetwork;
+
   constructor(private readonly options: SparkDeviceSessionOptions) {
+    this.network = checkSparkNetwork(options.network, { env: options.env, regtestEnvs: options.regtestEnvs });
     this.environment = options.environment ?? browserEnvironment();
     this.now = options.now ?? (() => Date.now());
   }
@@ -254,7 +271,7 @@ export class SparkDeviceSession {
     options: { timeoutMs?: number } = {},
   ): Promise<WalletSparkSend> {
     this.requireRunning();
-    const destination = parseSparkDestination(request.destination);
+    const destination = parseSparkDestination(request.destination, this.network);
     const confirmation: SparkSendConfirmation = {
       destination,
       amountSats: request.amountSats,
@@ -291,7 +308,7 @@ export class SparkDeviceSession {
       if (row.status !== 'prepared') throw new WalletError('spark-send-failed', 'The send could not be prepared');
 
       const prepared = { ...row, package: decodeSparkJson(row.package) };
-      checkSparkSend(prepared, confirmation, { now: this.now() });
+      checkSparkSend(prepared, confirmation, { now: this.now(), network: this.network });
       const pkg = prepared.package as Extract<SdkUnsignedTransferPackage, { type: 'transfer' }>;
       const accepted = await confirm({
         id: row.id,
@@ -302,7 +319,7 @@ export class SparkDeviceSession {
       });
       if (accepted !== true) throw new WalletError('spark-send-declined', 'The user declined the send');
       // Checked again: the user may have taken long enough for the package to expire.
-      const transfer = checkSparkSend(prepared, confirmation, { now: this.now() });
+      const transfer = checkSparkSend(prepared, confirmation, { now: this.now(), network: this.network });
       const signed = await this.requireRunning().prepareTransfer(transfer);
       signedTransfer = true;
       return await this.options.api.sparkSignSend(
@@ -352,7 +369,14 @@ export class SparkDeviceSession {
         let signer = this.signer;
         if (!signer) {
           this.setState({ status: attempt ? 'retrying' : 'starting', attempt });
-          const opened = await SparkDeviceSigner.open({ enabled: true, keys, loader: this.options.loader });
+          const opened = await SparkDeviceSigner.open({
+            enabled: true,
+            keys,
+            loader: this.options.loader,
+            network: this.network,
+            env: this.options.env,
+            regtestEnvs: this.options.regtestEnvs,
+          });
           if (!alive()) {
             opened.close();
             return;
@@ -409,7 +433,7 @@ export class SparkDeviceSession {
     }
     const decision = decideSignRequest(
       { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args },
-      { receives: this.receives, sends: this.sends },
+      { receives: this.receives, sends: this.sends, network: this.network },
     );
     if (!decision.allow) {
       if (decision.reason === 'unbound-job' && this.creating > 0) return true;

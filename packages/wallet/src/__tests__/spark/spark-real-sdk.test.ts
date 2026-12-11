@@ -8,6 +8,8 @@
  * also compare the method lists of the device signer with the signers of the installed SDK.
  */
 import * as net from 'net';
+import { SPARK_NETWORK_NAMES, SPARK_NETWORKS } from '../../config/spark-network';
+import { encodeSparkAddress } from '../../derivation/spark-keys';
 import { encodeSparkJson } from '../../spark/device/spark-codec';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS, SparkDeviceSigner } from '../../spark/device/spark-device-signer';
 import { decideSignRequest } from '../../spark/device/spark-sign-policy';
@@ -87,6 +89,40 @@ afterAll(() => {
 describe('device signer with the real Breez SDK Spark', () => {
   it('pins the SSP identity of the SDK mainnet configuration', () => {
     expect(sdk.defaultConfig('mainnet').sparkConfig.sspConfig.identityPublicKey).toBe(SPARK_SSP_IDENTITY_PUBLIC_KEY);
+  });
+
+  it.each(SPARK_NETWORK_NAMES)('pins the SSP identity of the SDK %s configuration in SPARK_NETWORKS', (network) => {
+    const { sdkNetwork, sspIdentityPublicKey } = SPARK_NETWORKS[network];
+    expect(sdkNetwork).toBe(network);
+    expect(sdk.defaultConfig(sdkNetwork).sparkConfig.sspConfig.identityPublicKey).toBe(sspIdentityPublicKey);
+    noConnection();
+  });
+
+  it('derives the same account-1 identity on regtest, signs the same and opens no connection', async () => {
+    const loader = new SparkSdkLoader(async () => sdk);
+    const options = { enabled: true, keys: katKeys(), loader, network: 'regtest' as const, env: 'stg' as const };
+    const signer = await SparkDeviceSigner.open(options);
+    expect(signer.network).toBe('regtest');
+    expect(signer.identityPublicKey).toBe(KAT.spark.identityPublicKey);
+    // The known-answer regtest address of the fixture is the address of the identity the SDK derives on regtest.
+    const identity = (await signer.call('spark', 'getIdentityPublicKey', [])) as { bytes: number[] };
+    expect(encodeSparkAddress(Uint8Array.from(identity.bytes), 'regtest')).toBe(KAT.spark.regtest.address);
+
+    const auth = await signer.call('spark', 'signAuthenticationChallenge', [INPUT]);
+    expect(bytesToHex(Uint8Array.from((auth as { bytes: number[] }).bytes))).toBe(KNOWN_SIGNATURE);
+
+    signer.close();
+    noConnection();
+  });
+
+  it('opens no regtest signer in a production build: the SDK is not asked for it', async () => {
+    const load = jest.fn(async () => sdk);
+    const options = { enabled: true, keys: katKeys(), loader: new SparkSdkLoader(load), network: 'regtest' as const };
+    await expect(SparkDeviceSigner.open({ ...options, env: 'prd' })).rejects.toMatchObject({
+      code: 'network-not-allowed',
+    });
+    expect(load).not.toHaveBeenCalled();
+    noConnection();
   });
 
   it('derives the account-1 identity, signs fixed inputs and opens no connection', async () => {

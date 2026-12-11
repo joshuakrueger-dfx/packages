@@ -117,8 +117,9 @@ declarations; other files below `dist/` (source maps) are not exported. Deep imp
 The Breez SDK Spark does not run on the device. It runs in the sync service of wallet-api, one instance per wallet,
 with proxy signers (wallet-api `docs/spark-spike.md`). Every signer call of the SDK becomes a sign request in
 wallet-api's database; the device reads it through wallet-api, checks it, signs locally and writes the answer back.
-**The device only signs and talks only to wallet-api** (`/v1/wallet/spark/*` through `WalletApi`). It is always on
-mainnet (D28). The mnemonic and every private key stay on the device; DFX sees the Spark balance and history in its
+**The device only signs and talks only to wallet-api** (`/v1/wallet/spark/*` through `WalletApi`). Its Spark network
+follows wallet-api (`sparkNetwork` of `GET /v1/wallet/config`, see [Spark network](#spark-network)): mainnet, or
+regtest outside production. The mnemonic and every private key stay on the device; DFX sees the Spark balance and history in its
 own database, as it does for Bitcoin. This holds for Spark unchanged; the only seed that leaves the device is an imported
 seed, and only as ciphertext (section "Imported seeds").
 
@@ -129,8 +130,8 @@ seed, and only as ciphertext (section "Imported seeds").
   (`src/__tests__/spark/spark-switch.test.ts`). The loader is internal: the package exports no function that loads
   the SDK past the switch.
 - **Signer, no connection:** `SparkDeviceSigner` creates the SDK's local signers with
-  `defaultExternalSigners(keys.mnemonic(), null, 'mainnet', 1)`; the SDK identity must equal `keys.sparkIdentity()`
-  (account 1, `m/8797555'/1'/0'`), otherwise `spark-identity-mismatch`. The signers only compute and open no
+  `defaultExternalSigners(keys.mnemonic(), null, network, 1)`; the SDK identity must equal `keys.sparkIdentity()`
+  (account 1, `m/8797555'/1'/0'`, the same key on every network), otherwise `spark-identity-mismatch`. The signers only compute and open no
   connection: `src/__tests__/spark/spark-real-sdk.test.ts` runs the real SDK 0.28.3 with `fetch`, `WebSocket`,
   `XMLHttpRequest`, `EventSource` and `net.Socket.connect` replaced by failing spies and checks the identity and
   signatures of a known-answer mnemonic. The SDK connect of the former on-device `SparkWallet` (#275) is removed.
@@ -163,13 +164,13 @@ seed, and only as ciphertext (section "Imported seeds").
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
   waits (up to 60 s) for its payment request. Only receives started this way get their signatures.
 - **Sending (spike 6.1):** `send({ destination, amountSats?, maxTotalSats }, confirm)` reads the destination on the
-  device (`parseSparkDestination`: plain mainnet Spark address or mainnet BOLT11 invoice, the two destinations
-  wallet-api accepts; Lightning addresses, LNURL strings, Bitcoin addresses, Spark invoices and BIP-21 URIs are
-  refused, as wallet-api refuses them), creates the send, waits until the sync service has prepared it, and checks the
+  device (`parseSparkDestination`: plain Spark address or BOLT11 invoice of the session's network, the two
+  destinations wallet-api accepts; a destination of the other network, Lightning addresses, LNURL strings, Bitcoin
+  addresses, Spark invoices and BIP-21 URIs are refused, as wallet-api refuses them), creates the send, waits until the sync service has prepared it, and checks the
   package with `checkSparkSend` before anything is signed: the target equals the confirmed destination; the receiver
   of the transfer is the identity inside the confirmed Spark address, or for Lightning the SSP identity pinned in the
-  client
-  (`SPARK_SSP_IDENTITY_PUBLIC_KEY`, from `defaultConfig('mainnet')` of SDK 0.28.3); a BOLT11 amount is read from the
+  client for the session's network
+  (`SPARK_NETWORKS[network].sspIdentityPublicKey`, from `defaultConfig(network)` of SDK 0.28.3); a BOLT11 amount is read from the
   invoice on the device (`decodeBolt11`), an amount-less invoice takes the amount the user entered; amount plus fee
   stay within `maxTotalSats`; the package has not expired. Then `confirm` shows amount and fee, the device signs
   `package.prepareTransfer` and posts the signature. A mismatch throws `SparkSendMismatchError`; nothing is signed.
@@ -182,11 +183,12 @@ seed, and only as ciphertext (section "Imported seeds").
 
 ```typescript
 import { DfxApiClient } from '@dfx.swiss/core';
-import { SparkDeviceSession } from '@dfx.swiss/wallet';
+import { SparkDeviceSession, sparkNetworkOf } from '@dfx.swiss/wallet';
 
 const api = new DfxApiClient({ apiUrl }).wallet; // after WalletApiAuth login
-const { families } = await api.config();
-const spark = new SparkDeviceSession({ enabled: families.spark, api, token });
+const config = await api.config();
+const network = sparkNetworkOf(config, { env }); // 'mainnet' | 'regtest'; throws for regtest on PRD
+const spark = new SparkDeviceSession({ enabled: config.families.spark, api, token, network, env });
 await spark.connect(keys); // stays `stopped`/`disabled` while families.spark is false
 
 const { wallet } = await spark.state(); // balance from wallet-api's database
@@ -196,6 +198,37 @@ await spark.send({ destination, amountSats: 1000, maxTotalSats: 1010 }, (prepare
 );
 await spark.disconnect();
 ```
+
+### Spark network
+
+The Spark network is not compiled into the app: the device follows wallet-api, whose sync service runs the SDK.
+`GET /v1/wallet/config` names it in `sparkNetwork` (`'mainnet'` or `'regtest'`, type `WalletSparkNetwork` of
+`@dfx.swiss/core`), also while the spark family is off; a wallet-api that does not send the field yet is on mainnet.
+
+- **One table:** `SPARK_NETWORKS[network]` is `{ sdkNetwork, sspIdentityPublicKey, addressHrp, bolt11Hrp }` and the
+  only place that pins what differs: the SDK network of the signers, the SSP identity (read from
+  `defaultConfig(network)` of SDK 0.28.3; `spark-real-sdk.test.ts` compares both keys with the installed SDK), the
+  address prefix (`spark1…`, on regtest `sparkrt1…`, 70 characters) and the invoice prefix (`lnbc…`, `lnbcrt…`).
+- **From the config to the session:** `sparkNetworkOf(config, { env, regtestEnvs? })` reads and checks the field
+  (`WalletApiAuth.sparkNetwork()` does the same with the config it already loaded); pass the result as `network` of
+  `SparkDeviceSession`, together with `env`. Without `network` a session is on mainnet, as before.
+- **Regtest never in production:** `regtest` is allowed exactly where Bitcoin regtest is (`isRegtestAllowed`: DEV,
+  STG and LOC by default, narrowed by `regtestEnvs`, never PRD, and not without an `env`). `sparkNetworkOf`,
+  `checkSparkNetwork`, the constructor of `SparkDeviceSession` and `SparkDeviceSigner.open` throw
+  `network-not-allowed` otherwise, and `invalid-network` for any value that is not one of the two names (also `null`
+  or another spelling); nothing is loaded, derived or sent then. So a production build never signs on a test network,
+  whatever a server answers.
+- **One network per session:** a session reads only destinations of its network (`parseSparkDestination(text,
+  network)`), checks a prepared package against it (`checkSparkSend(..., { network })`: mismatch `network` for a
+  confirmed destination of the other network, `receiver` for a Lightning transfer to the SSP of the other network)
+  and signs a leaf swap only to the SSP of its network (`decideSignRequest` with `network` in its context).
+- **Address:** the identity key is the same on every network; only the prefix of its address differs.
+  `encodeSparkAddress(publicKey, network)` and `decodeSparkAddress(address, network)` take the network (default
+  mainnet; an address of the other network is refused). `WalletApiAuth` registers the Spark address of the config's
+  network and compares a stored or cached Spark address on the network its prefix names, as it does for Bitcoin; an
+  address of a network this environment may not use counts as another seed. `KeyRing.sparkIdentity().address`, the
+  DFX login (`AutoSigner`) and `seedPublicData` stay on mainnet. The known-answer fixture holds the regtest address of
+  every vector (`spark.regtest.address`), made by `scripts/kat` with the Spark SDK and the Breez SDK on regtest.
 
 ## Watch-only descriptor
 
@@ -225,6 +258,9 @@ and the networks follow from it and are compiled-in constants:
 | `dev`       | `dev-app.dfx.swiss` | `[dev]_`             | testnet4 | testnets   | mainnet |
 | `stg`       | `stg-app.dfx.swiss` | `[stg]_`             | testnet4 | testnets   | mainnet |
 | `loc`       | `localhost`         | `[loc]_`             | testnet4 | testnets   | mainnet |
+
+The Spark column is the network of a wallet-api that names none. Outside PRD wallet-api may name regtest in its
+config, and the device follows it (section [Spark network](#spark-network)); PRD is always mainnet.
 
 DEV and STG are not subdomains of the PRD RP ID `app.dfx.swiss`: a page may run a ceremony for any registrable
 parent of its own host, so code served below `app.dfx.swiss` could request the PRF output of a PRD passkey.

@@ -1,8 +1,9 @@
 import type { WalletSparkRefusalCode } from '@dfx.swiss/core';
 import { bytesToHex, isBytes } from '../../util/bytes';
 import type { SdkFrostJob } from '../sdk-types';
+import type { SparkNetwork } from '../../config/environment';
+import { DEFAULT_SPARK_NETWORK, isSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from './spark-device-signer';
-import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from './spark-ssp';
 
 /**
  * Policy of the device signer (wallet-api docs/spark-spike.md, section 6.2): decides per sign request, before
@@ -32,7 +33,12 @@ export interface SparkSignContext {
   receives: ReadonlyMap<string, StartedReceive>;
   /** Sends the user confirmed on this device (ids; a `Set` or the keys of a `Map`). */
   sends: { has(id: string): boolean };
-  /** Pinned identity of the Spark service provider; default {@link SPARK_SSP_IDENTITY_PUBLIC_KEY}. */
+  /**
+   * Spark network of the session (default mainnet): a leaf swap is signed only to the SSP pinned for this network
+   * (`SPARK_NETWORKS`), so never to the SSP of the other one. An unknown network refuses every transfer.
+   */
+  network?: SparkNetwork;
+  /** Another pinned identity of the Spark service provider than the one of {@link network}. */
   sspIdentityPublicKey?: string;
 }
 
@@ -185,7 +191,9 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
     case 'prepareTransfer': {
       // Only a leaf swap with the pinned SSP; a transfer to anyone else is signed only as a confirmed package (6.1).
       const receiver = bytesToHex(Uint8Array.from((args[0] as { receiverPublicKey: number[] }).receiverPublicKey));
-      const ssp = (context.sspIdentityPublicKey ?? SPARK_SSP_IDENTITY_PUBLIC_KEY).toLowerCase();
+      const network = context.network ?? DEFAULT_SPARK_NETWORK;
+      const pinned = isSparkNetwork(network) ? SPARK_NETWORKS[network].sspIdentityPublicKey : undefined;
+      const ssp = (context.sspIdentityPublicKey ?? pinned)?.toLowerCase();
       return receiver === ssp ? ALLOW : refuse('policy', 'receiver-not-ssp');
     }
     default:
