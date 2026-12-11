@@ -1,16 +1,20 @@
 /**
- * Proof with the REAL Breez SDK Spark 0.27.2 (its Node build, the same Rust signer code as the web build the app
+ * Proof with the REAL Breez SDK Spark 0.28.3 (its Node build, the same Rust signer code as the web build the app
  * loads): the device signer only computes and opens no connection. Every way out of the process (fetch, WebSocket,
  * XMLHttpRequest, EventSource and sockets, which TLS and HTTPS use too) is replaced by a failing spy BEFORE the SDK is
  * loaded; the signers are created for a known-answer mnemonic and sign fixed inputs; no spy may have been called.
+ *
+ * The wallet's SDK types are structural copies and the build cannot see a change of the SDK's API, so the tests here
+ * also compare the method lists of the device signer with the signers of the installed SDK.
  */
 import * as net from 'net';
 import { encodeSparkJson } from '../../spark/device/spark-codec';
-import { SparkDeviceSigner } from '../../spark/device/spark-device-signer';
+import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS, SparkDeviceSigner } from '../../spark/device/spark-device-signer';
+import { decideSignRequest } from '../../spark/device/spark-sign-policy';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { SparkSdkLoader } from '../../spark/loader';
-import { bytesToHex } from '../../util/bytes';
-import { KAT, katKeys } from './fake-signers';
+import { bytesToHex, hexToBytes } from '../../util/bytes';
+import { KAT, katKeys, KAT_MNEMONIC } from './fake-signers';
 
 const GLOBALS = ['fetch', 'WebSocket', 'XMLHttpRequest', 'EventSource'] as const;
 const calls: string[] = [];
@@ -21,17 +25,43 @@ let socketConnect: jest.SpyInstance;
 const INPUT = new Uint8Array(32).fill(7);
 /**
  * Known answer of the KAT vector `prf-00-1f` for {@link INPUT}: the compact ECDSA signature of its account-1 identity
- * key, produced by the SDK 0.27.2 (`signAuthenticationChallenge` and `signMessage` give the same signature).
+ * key, produced by the SDK 0.28.3 (`signAuthenticationChallenge` and `signMessage` give the same signature; SDK 0.27.2
+ * gave the same value).
  */
 const KNOWN_SIGNATURE =
   'e8bebd75678f75308dbd43c9070f1b4bc336094616217488a29e154518a51b8347dde699f4cf7ec19ae997b1b4fc678a1b8ef01860f65a1ce0ee6dbe84a0c2e3';
 
+/**
+ * The synchronous questions of the SDK's `ExternalSparkSigner` that are no sign requests: the proxy signer of
+ * wallet-api's sync service answers them itself (`supportsAdaptorV2` is new in SDK 0.28.3).
+ */
+const LOCAL_SPARK_METHODS = ['isRemote', 'supportsAdaptorV2'];
+/** Members every handle of the SDK's bindings has; they are no signer methods. */
+const BINDING_MEMBERS = ['constructor', 'free', '__destroy_into_raw'];
+
+type SignerHandle = Record<string, (...args: unknown[]) => unknown>;
 type NodeSdk = {
   defaultConfig(network: string): { sparkConfig: { sspConfig: { identityPublicKey: string } } };
-  defaultExternalSigners: unknown;
+  defaultExternalSigners(
+    mnemonic: string,
+    passphrase: null,
+    network: string,
+    accountNumber: number,
+  ): { sparkSigner: SignerHandle; breezSigner: SignerHandle; free(): void };
 };
 
 let sdk: NodeSdk;
+
+function methodsOf(handle: object): string[] {
+  return Object.getOwnPropertyNames(Object.getPrototypeOf(handle))
+    .filter((name) => !BINDING_MEMBERS.includes(name))
+    .sort();
+}
+
+function noConnection(): void {
+  expect(calls).toEqual([]);
+  expect(socketConnect).not.toHaveBeenCalled();
+}
 
 beforeAll(async () => {
   for (const name of GLOBALS) {
@@ -75,7 +105,68 @@ describe('device signer with the real Breez SDK Spark', () => {
     expect(encodeSparkJson(auth)).toEqual(auth);
 
     signer.close();
-    expect(calls).toEqual([]);
-    expect(socketConnect).not.toHaveBeenCalled();
+    noConnection();
+  });
+
+  it('lists exactly the signer methods of the installed SDK', () => {
+    const signers = sdk.defaultExternalSigners(KAT_MNEMONIC, null, 'mainnet', 1);
+    try {
+      expect(methodsOf(signers.sparkSigner)).toEqual([...SPARK_SIGNER_METHODS, ...LOCAL_SPARK_METHODS].sort());
+      expect(methodsOf(signers.breezSigner)).toEqual([...BREEZ_SIGNER_METHODS].sort());
+      // The SDK's own signer computes locally and knows version 2 adaptor signing.
+      expect(signers.sparkSigner.isRemote()).toBe(false);
+      expect(signers.sparkSigner.supportsAdaptorV2()).toBe(true);
+    } finally {
+      signers.free();
+    }
+    noConnection();
+  });
+
+  it('does not run the synchronous questions of the SDK signer as sign requests', async () => {
+    const loader = new SparkSdkLoader(async () => sdk);
+    const signer = await SparkDeviceSigner.open({ enabled: true, keys: katKeys(), loader });
+    for (const method of LOCAL_SPARK_METHODS) {
+      await expect(signer.call('spark', method, [])).rejects.toMatchObject({ code: 'spark-unknown-method' });
+      expect(decideSignRequest({ job: 'session', jobRef: null, signer: 'spark', method, args: [] }, context)).toEqual({
+        allow: false,
+        code: 'unknown-method',
+        reason: 'unknown-method',
+      });
+    }
+    signer.close();
+    noConnection();
+  });
+
+  it.each([
+    ['without an adaptor', {}],
+    ['with a version 1 adaptor', { adaptor: true, adaptorV2: false }],
+    ['with a version 2 adaptor', { adaptor: true, adaptorV2: true }],
+  ])('signs a FROST job in the form of SDK 0.28.3 %s and opens no connection', async (_label, options) => {
+    const loader = new SparkSdkLoader(async () => sdk);
+    const signer = await SparkDeviceSigner.open({ enabled: true, keys: katKeys(), loader });
+    const identity = Array.from(hexToBytes(KAT.spark.identityPublicKey));
+    const job = {
+      derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } },
+      sighash: Array.from(INPUT),
+      verifyingKey: identity,
+      operatorCommitments: [],
+      // Any valid public key serves as the adaptor point of this check.
+      ...('adaptor' in options ? { adaptorPublicKey: identity } : {}),
+      adaptorV2: 'adaptorV2' in options ? options.adaptorV2 : false,
+    };
+    // The same arguments pass the device's policy: `adaptorV2` is the field SDK 0.28.3 requires in every job.
+    expect(
+      decideSignRequest({ job: 'claim', jobRef: null, signer: 'spark', method: 'signFrost', args: [[job]] }, context),
+    ).toEqual({ allow: true });
+
+    const shares = (await signer.call('spark', 'signFrost', [[job]])) as Record<string, unknown>[];
+    expect(shares).toHaveLength(1);
+    expect(Object.keys(shares[0]).sort()).toEqual(['commitment', 'signatureShare']);
+    expect(encodeSparkJson(shares)).toEqual(shares);
+
+    signer.close();
+    noConnection();
   });
 });
+
+const context = { receives: new Map(), sends: new Set<string>() };

@@ -1,5 +1,6 @@
 import type { WalletSparkRefusalCode } from '@dfx.swiss/core';
 import { bytesToHex, isBytes } from '../../util/bytes';
+import type { SdkFrostJob } from '../sdk-types';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from './spark-device-signer';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from './spark-ssp';
 
@@ -84,6 +85,14 @@ function isNodeId(value: unknown): boolean {
   return isRecord(value) && typeof value.id === 'string';
 }
 
+/**
+ * An `ExternalFrostJob` the SDK's signer can read: SDK 0.28.3 requires the flag `adaptorV2` in every job and fails on
+ * a job without it, so such a job is refused here before it reaches the signer.
+ */
+function isFrostJob(value: unknown): value is SdkFrostJob {
+  return isRecord(value) && typeof value.adaptorV2 === 'boolean';
+}
+
 /** Methods that are never signed on the device (spike sections 3 and 6.2). */
 const NEVER: readonly string[] = [
   'getStaticDepositPublicKey',
@@ -102,7 +111,7 @@ const ARGS: Readonly<Record<string, (args: unknown[]) => boolean>> = {
   getPublicKeyForLeaf: (args) => args.length === 1 && isNodeId(args[0]),
   signAuthenticationChallenge: (args) => args.length === 1 && isBytes(args[0]),
   signLeafRefundSpend: (args) => args.length === 2 && isNodeId(args[0]) && isBytes(args[1]),
-  signFrost: (args) => args.length === 1 && Array.isArray(args[0]) && args[0].every(isRecord),
+  signFrost: (args) => args.length === 1 && Array.isArray(args[0]) && args[0].every(isFrostJob),
   prepareTransfer: (args) => args.length === 1 && isRecord(args[0]) && isByteArray(args[0].receiverPublicKey),
   prepareClaim: (args) => args.length === 1 && isRecord(args[0]),
   prepareLightningReceive: (args) => args.length === 1 && isRecord(args[0]),
