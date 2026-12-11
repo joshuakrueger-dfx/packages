@@ -27,7 +27,7 @@ import type {
   WalletSparkState,
 } from '@dfx.swiss/core';
 import type { SparkNetwork } from '../../config/environment';
-import { checkSparkNetwork } from '../../config/spark-network';
+import { checkSparkLocalSsp, checkSparkNetwork } from '../../config/spark-network';
 import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
 import { isPaymentConfirmationRequired } from '../../session/payment-confirmation';
@@ -123,6 +123,14 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
    * regtest: the constructor throws `network-not-allowed` otherwise, and `invalid-network` for an unknown value.
    */
   network?: SparkNetwork;
+  /**
+   * The SSP of a local Spark network, instead of the one pinned for {@link network}: pass
+   * `sparkLocalSspOf(config, { env })` of wallet-api's `GET /v1/wallet/config`, which is `undefined` for every
+   * deployed wallet-api. Accepted only with `env` `loc` and `network` `regtest`; the constructor throws
+   * `network-not-allowed` otherwise (`checkSparkLocalSsp`). The session then signs Lightning transfers and leaf swaps
+   * only to this key.
+   */
+  localSspIdentityPublicKey?: string;
   /**
    * The Spark switch; anything but `true` is off. Pass `families.spark` of wallet-api's `GET /v1/wallet/config`.
    * While it is off, `connect` stops at once with `disabled`: nothing is loaded, the mnemonic is not read and no
@@ -310,9 +318,15 @@ export class SparkDeviceSession implements SparkWalletSession {
 
   /** The Spark network of this session, checked against the environment of the build. */
   readonly network: SparkNetwork;
+  /** The SSP of a local Spark network (`localSspIdentityPublicKey`); undefined where the pin of the network applies. */
+  private readonly localSsp: string | undefined;
 
   constructor(private readonly options: SparkDeviceSessionOptions) {
     this.network = checkSparkNetwork(options.network, { env: options.env, regtestEnvs: options.regtestEnvs });
+    this.localSsp = checkSparkLocalSsp(options.localSspIdentityPublicKey, this.network, {
+      env: options.env,
+      regtestEnvs: options.regtestEnvs,
+    });
     this.environment = options.environment ?? browserEnvironment();
     this.now = options.now ?? (() => Date.now());
   }
@@ -327,6 +341,11 @@ export class SparkDeviceSession implements SparkWalletSession {
     listener: (payload: SparkDeviceSessionEvents[E]) => void,
   ): () => void {
     return this.emitter.on(event, listener);
+  }
+
+  /** The pinned SSP of the checks: the local network's when the session has one, else the network's own. */
+  private ssp(): { sspIdentityPublicKey?: string } {
+    return this.localSsp === undefined ? {} : { sspIdentityPublicKey: this.localSsp };
   }
 
   /** Starts the session for `keys`; the newest `connect`/`disconnect` call wins. Returns once the loop runs. */
@@ -471,7 +490,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     const { api, token } = this.options;
     const progress = (stage: SparkSendStage, sendId?: string) =>
       options.onProgress?.({ stage, clientRequestId: intent.clientRequestId, ...(sendId ? { sendId } : {}) });
-    const check = { network: this.network };
+    const check = { network: this.network, ...this.ssp() };
 
     progress('creating');
     let row = await this.creatingRequest(() => this.createSend(destination, intent));
@@ -887,7 +906,13 @@ export class SparkDeviceSession implements SparkWalletSession {
     }
     const decision = decideSignRequest(
       { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args },
-      { receives: this.receives, sends: this.confirmedSends, claims: this.claims, network: this.network },
+      {
+        receives: this.receives,
+        sends: this.confirmedSends,
+        claims: this.claims,
+        network: this.network,
+        ...this.ssp(),
+      },
     );
     if (!decision.allow) {
       if (decision.reason === 'unbound-job' && this.creating > 0) return true;

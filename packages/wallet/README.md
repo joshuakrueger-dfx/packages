@@ -357,6 +357,15 @@ The Spark network is not compiled into the app: the device follows wallet-api, w
   network)`), checks a prepared package against it (`checkSparkSend(..., { network })`: mismatch `network` for a
   confirmed destination of the other network, `receiver` for a Lightning transfer to the SSP of the other network)
   and signs a leaf swap only to the SSP of its network (`decideSignRequest` with `network` in its context).
+- **A local Spark network:** a full-stack test runs operators and an SSP of its own on regtest, so its SSP is not
+  the pinned one. wallet-api of such a run (`ENVIRONMENT` `loc` only) names it in `sparkLocalSsp` of
+  `GET /v1/wallet/config`. `sparkLocalSspOf(config, { env })` reads the field; pass the result to `SparkDeviceSession`
+  as `localSspIdentityPublicKey`, and the session signs Lightning transfers and leaf swaps only to that key. It is
+  accepted only in a local build (`env` `loc`) on regtest: in a DEV, STG or PRD build, on mainnet and without an
+  environment `sparkLocalSspOf`, `checkSparkLocalSsp` and the constructor of `SparkDeviceSession` throw
+  `network-not-allowed` as soon as a key is named, also when it is the pinned one, and `invalid-network` for anything
+  but a compressed public key in lower-case hex. A config without the field, which is every deployed wallet-api,
+  answers `undefined`, and the pin of `SPARK_NETWORKS` stands. So no server can move the SSP of a deployed build.
 - **Address:** the identity key is the same on every network; only the prefix of its address differs.
   `encodeSparkAddress(publicKey, network)` and `decodeSparkAddress(address, network)` take the network (default
   mainnet; an address of the other network is refused). `WalletApiAuth` registers the Spark address of the config's
