@@ -24,7 +24,7 @@ import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 import { BOLT11_250K, BOLT11_DONATION } from './bolt11-vectors';
-import { apiError, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -153,6 +153,7 @@ async function start(options: Partial<SparkDeviceSessionOptions> = {}) {
     loader: fakeLoader(fakeModule(signers)),
     environment: { visible: () => true, online: () => true, subscribe: () => () => undefined },
     token: 'tok',
+    accountId: FAKE_ACCOUNT_ID,
     uuid: () => MADE_ID,
     ...options,
   });

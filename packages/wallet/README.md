@@ -137,8 +137,28 @@ seed, and only as ciphertext (section "Imported seeds").
   signatures of a known-answer mnemonic. The SDK connect of the former on-device `SparkWallet` (#275) is removed.
   In the browser, starting the SDK's WebAssembly loads its `.wasm` file from the app's own build (the bundler's asset
   URL); no other request is made.
+- **Identity proof (spike 9):** wallet-api binds a Spark identity to an account only when the device proves that it
+  holds the identity key. Before its Spark address is stored (`PUT addresses`, purpose `address`, in `WalletApiAuth`)
+  and before every session start (`PUT spark/session`, purpose `session`) the device asks for a challenge
+  (`POST spark/identity-challenge`), builds the message itself, the title `DFX wallet: prove Spark identity` and the
+  lines `purpose`, `account`, `identity` and `challenge`, joined with line feeds, and signs only when wallet-api's
+  `message` is exactly that text for its own account, the purpose of the step it is in and its own identity key
+  (`spark-identity-challenge-invalid` otherwise, nothing is signed). The account is `accountId` of the device's own
+  login or registration answer, passed to the session as `accountId`; it is never taken from the challenge answer, and
+  without it nothing is asked (`spark-account-missing`). The signature is the Spark signer's `signMessage`: ECDSA
+  secp256k1 over SHA-256 of the UTF-8 text with the identity key, 64 bytes `r || s` as 128 hex characters (what SDK
+  0.28.3 answers; a DER signature would be converted), verified on the device before it is sent
+  (`sparkIdentitySignatureHex`; `spark-real-sdk.test.ts` checks the real signer against `@noble/curves`). `challenge`
+  and `signature` go with the request. A proof wallet-api refuses as invalid (403 `SparkIdentityProofInvalid`: the
+  challenge expired after 120 s, was replaced by another tab, or was used) is repeated once with a fresh challenge,
+  never in a loop. The session then stops with a reason the app can show: `identity-proof-invalid`,
+  `identity-proof-required` (400 `SparkIdentityProofRequired`), `identity-in-use` (409 `SparkIdentityInUse`: another
+  account holds a live session on the identity), `identity-challenge-invalid` or `account-missing`; for the address
+  the same codes are the `addressSyncError` of `login()` and `register()`. This flow is the only place where the
+  device signs that message: it is its own foreground flow and never comes through a sign request (see the policy
+  below). Mainnet and regtest behave the same: neither the key nor the message names a network.
 - **Session:** `SparkDeviceSession.connect(keys)` opens the signer, announces the session (`PUT session` with the
-  identity public key), then long-polls `GET sign-requests?waitSeconds=25` (the poll is also the heartbeat), decides
+  identity public key and the proof above), then long-polls `GET sign-requests?waitSeconds=25` (the poll is also the heartbeat), decides
   each request with `decideSignRequest`, signs or refuses, and answers (`POST sign-requests/:id/answer` or
   `/refusal`). It pauses while the page is hidden or offline and stops for good when the key ring is wiped (lock,
   pending requests are refused with `locked`), when wallet-api answers that Spark is off, the identity does not
@@ -154,7 +174,12 @@ seed, and only as ciphertext (section "Imported seeds").
   message format is allowed yet, so never a DFX login text), the static-deposit methods (`getStaticDepositPublicKey`,
   `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refunds: they would reveal the deposit secret),
   watchtower recovery and token methods, and every call of the Breez signer (its allow-list of derivation paths is
-  empty and never contains `m`, the identity key). Every `signFrost` job must carry the flag `adaptorV2` that SDK
+  empty and never contains `m`, the identity key). No sign request yields an identity proof: `signMessage`,
+  `signAuthenticationChallenge` and the `userStatement` of `prepareStaticDepositClaim`, `startStaticDepositRefund` and
+  `startWatchtowerExitRecovery` sign given bytes with the identity key in the proof's scheme, so each of them is
+  refused (`policy`) when its bytes contain the title `DFX wallet: prove Spark identity` anywhere, and when its bytes
+  are neither a `Uint8Array` nor an array of integers 0 to 255 and so cannot be checked; this is decided before
+  anything else about the method, also for the four that are refused anyway. Every `signFrost` job must carry the flag `adaptorV2` that SDK
   0.28.3 requires (`invalid-request` otherwise: the SDK's signer cannot read a job without it). The SDK signer's
   synchronous questions `isRemote` and `supportsAdaptorV2` are answered by the sync service itself and are no sign
   requests (`unknown-method`). Refusal codes: `policy`, `unknown-method`, `invalid-request`, `locked`. A refusal never
@@ -221,7 +246,8 @@ import { SparkDeviceSession, sparkNetworkOf } from '@dfx.swiss/wallet';
 const api = new DfxApiClient({ apiUrl }).wallet; // after WalletApiAuth login
 const config = await api.config();
 const network = sparkNetworkOf(config, { env }); // 'mainnet' | 'regtest'; throws for regtest on PRD
-const spark = new SparkDeviceSession({ enabled: config.families.spark, api, token, network, env });
+// `accountId` and `token` are those of the WalletApiAuth login: the session proves its Spark identity for that account.
+const spark = new SparkDeviceSession({ enabled: config.families.spark, api, token, accountId, network, env });
 await spark.connect(keys); // stays `stopped`/`disabled` while families.spark is false
 
 const { wallet } = await spark.state(); // balance from wallet-api's database
@@ -364,7 +390,10 @@ prepare and submit (broadcast) go through wallet-api (`/v1/wallet/bitcoin/:block
 `WalletApiAuth` runs register, login, unlock and revoke against wallet-api (`/v1/wallet/*` on the DFX API host).
 The WebAuthn options come from the server; the credential goes back with PRF results stripped; the seed is derived
 from the PRF output on the device. Only the families `GET /v1/wallet/config` turns on are registered (Bitcoin only
-at launch: no EVM or Spark address or proof is sent). On login, every stored address wallet-api holds is checked
+at launch: no EVM or Spark address or proof is sent). While the spark family is on, the Spark address is stored with
+the proof of its identity (section [Spark device signer](#spark-device-signer), "Identity proof"): the SDK's signer
+is loaded for that one signature (`sparkLoader`, default the shared loader) and closed again, and
+`syncAddresses(token, keys, families, accountId)` needs the account id of the session for it. On login, every stored address wallet-api holds is checked
 against the seed, whether or not its family is on: a stored address of another seed is a seed mismatch and
 nothing is registered, so the account's stored addresses (`passkey_address`) never belong to two seeds. Imported seeds
 add the descriptors and addresses of further seeds to the account, kept apart per import (`importId`); they never write

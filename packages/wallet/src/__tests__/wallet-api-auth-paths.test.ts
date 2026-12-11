@@ -4,6 +4,14 @@ import fixture from './fixtures/derivation-v1.json';
 import { CredentialCache, KeyRing, PasskeyCeremonies, PasskeyRefusedError, RP_IDS, WalletApiAuth } from '../index';
 import type { WalletEnv } from '../index';
 import type { CeremonyCredentials, CeremonyWindow } from '../passkey/ceremonies';
+import {
+  FAKE_CHALLENGE,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  identityChallenges,
+  serverProofMessage,
+} from './spark/fake-signers';
 
 // The paths of WalletApiAuth that wallet-api-auth.test.ts does not reach: failed config loads, register options
 // without a user handle, failed confirmations and recoveries, refusals, unlock without a usable cache entry,
@@ -110,7 +118,9 @@ function fakeApi(env: WalletEnv, families: WalletFamilies, stored: WalletAddress
     authenticateFinish: jest.fn(async () => ({ token: 'login-token', accountId: 'account-1' })),
     walletSeed: jest.fn(async () => ({ seedProtection: 'prf', walletSeed: null })),
     addresses: jest.fn(async (): Promise<unknown> => stored.slice()),
-    upsertAddress: jest.fn(async (request: WalletAddress): Promise<unknown> => ({ ...request })),
+    sparkIdentityChallenge: identityChallenges('account-1'),
+    // As wallet-api: the answer is the stored address; a proof is checked and not stored.
+    upsertAddress: jest.fn(async ({ chain, address }: WalletAddress): Promise<unknown> => ({ chain, address })),
     revokeBegin: jest.fn(
       async (): Promise<Record<string, unknown>> => ({
         challenge: 'C'.repeat(64),
@@ -142,13 +152,16 @@ function setup(
     PublicKeyCredential: { signalUnknownCredential: signalUnknown },
   } as unknown as CeremonyWindow;
   const cache = new CredentialCache(new MemoryStorage(), 'dfx.wallet.credentials.v1', RP_IDS[env]);
+  const sparkSigners = fakeSigners();
+  const sparkLoader = fakeLoader(fakeModule(sparkSigners));
   const flow = new WalletApiAuth({
     api: api as unknown as WalletApi,
     ceremonies: new PasskeyCeremonies(env, credentials, win),
     env,
     ...(options.withCache === false ? {} : { cache }),
+    sparkLoader,
   });
-  return { api, credentials, cache, flow, signalUnknown };
+  return { api, credentials, cache, flow, signalUnknown, sparkLoader, sparkSigners };
 }
 
 function createdOptions(credentials: FakeCredentials): PublicKeyCredentialCreationOptions {
@@ -547,6 +560,154 @@ describe('WalletApiAuth: the Spark network follows wallet-api', () => {
 
     expect(result.addressSyncError).toMatchObject({ code: 'network-not-allowed' });
     expect(cache.list()[0].seedCheckAddress).toBeUndefined();
+  });
+});
+
+describe('WalletApiAuth: a Spark address is stored with the proof of its identity', () => {
+  const SPARK = fixture.vectors[0].spark;
+
+  function sparkUpsert(api: ReturnType<typeof fakeApi>): Record<string, unknown> | undefined {
+    return api.upsertAddress.mock.calls
+      .map((call) => call[0] as unknown as Record<string, unknown>)
+      .find((request) => request.chain === 'spark');
+  }
+
+  it('fetches a challenge for its account and the purpose address, signs it and sends both with the address', async () => {
+    const { api, credentials, flow, sparkSigners, sparkLoader } = setup({ families: ALL });
+    credentials.nextGet = fakeCredential(PRF);
+
+    const result = await flow.login();
+
+    expect(result.addressSyncError).toBeUndefined();
+    expect(api.sparkIdentityChallenge).toHaveBeenCalledTimes(1);
+    expect(api.sparkIdentityChallenge).toHaveBeenCalledWith(
+      { identityPublicKey: SPARK.identityPublicKey, purpose: 'address' },
+      'login-token',
+    );
+    // Signed is exactly the message of this account: the account id of the login answer, never one of the challenge.
+    const signed = new TextDecoder().decode(sparkSigners.sparkSigner.signMessage.mock.calls[0][0] as Uint8Array);
+    expect(signed).toBe(serverProofMessage('address', 'account-1', SPARK.identityPublicKey, FAKE_CHALLENGE));
+    expect(sparkUpsert(api)).toEqual({
+      chain: 'spark',
+      address: SPARK.address,
+      challenge: FAKE_CHALLENGE,
+      signature: expect.stringMatching(/^[0-9a-f]{128}$/),
+    });
+    // Bitcoin and EVM addresses carry no proof.
+    expect(api.upsertAddress.mock.calls[0][0]).toEqual({ chain: 'bitcoin', address: OWN_BITCOIN });
+    // The signer was opened for the proof only and is closed again.
+    expect(sparkLoader.load).toHaveBeenCalledTimes(1);
+    expect(sparkSigners.sparkSigner.free).toHaveBeenCalledTimes(1);
+  });
+
+  it('neither loads the SDK nor asks for a challenge while the spark family is off or the address is stored', async () => {
+    const off = setup({ families: BITCOIN_ONLY });
+    off.credentials.nextGet = fakeCredential(PRF);
+    await off.flow.login();
+    expect(off.sparkLoader.load).not.toHaveBeenCalled();
+    expect(off.api.sparkIdentityChallenge).not.toHaveBeenCalled();
+
+    const held = setup({ families: ALL, stored: [{ chain: 'spark', address: SPARK.address }] });
+    held.credentials.nextGet = fakeCredential(PRF);
+    await held.flow.login();
+    expect(held.sparkLoader.load).not.toHaveBeenCalled();
+    expect(held.api.sparkIdentityChallenge).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another account', (message: string) => message.replace('account: account-1', 'account: account-2')],
+    ['another purpose', (message: string) => message.replace('purpose: address', 'purpose: session')],
+    [
+      'another identity',
+      (message: string) => message.replace(SPARK.identityPublicKey, fixture.vectors[1].spark.identityPublicKey),
+    ],
+    ['a further line', (message: string) => `${message}\naccount: account-2`],
+    ['another title', (message: string) => message.replace('DFX wallet', 'DFX Wallet')],
+  ])('signs nothing and stores no Spark address when the message names %s', async (_label, change) => {
+    const { api, credentials, flow, sparkSigners } = setup({ families: ALL });
+    credentials.nextGet = fakeCredential(PRF);
+    const honest = identityChallenges('account-1');
+    api.sparkIdentityChallenge.mockImplementation(async (request: { identityPublicKey: string; purpose: string }) => {
+      const answer = await honest(request);
+      return { ...answer, message: change(answer.message) };
+    });
+
+    const result = await flow.login();
+
+    expect(result.state).toBe('unlocked');
+    expect(result.addressSyncError).toMatchObject({ code: 'spark-identity-challenge-invalid' });
+    expect(sparkSigners.sparkSigner.signMessage).not.toHaveBeenCalled();
+    expect(sparkUpsert(api)).toBeUndefined();
+    expect(sparkSigners.sparkSigner.free).toHaveBeenCalledTimes(1);
+  });
+
+  it('repeats the proof once with a fresh challenge when wallet-api refuses it as invalid', async () => {
+    const { api, credentials, flow } = setup({ families: ALL });
+    credentials.nextGet = fakeCredential(PRF);
+    const second = 'ab'.repeat(32);
+    api.sparkIdentityChallenge
+      .mockImplementationOnce(identityChallenges('account-1'))
+      .mockImplementationOnce(identityChallenges('account-1', second));
+    const upsert = api.upsertAddress.getMockImplementation() as (request: WalletAddress) => Promise<unknown>;
+    let refusals = 0;
+    api.upsertAddress.mockImplementation(async (request: WalletAddress) => {
+      if (request.chain === 'spark' && refusals++ === 0) throw new ApiException(403, 'x', 'SparkIdentityProofInvalid');
+      return upsert(request);
+    });
+
+    const result = await flow.login();
+
+    expect(result.addressSyncError).toBeUndefined();
+    expect(api.sparkIdentityChallenge).toHaveBeenCalledTimes(2);
+    expect(sparkUpsert(api)).toMatchObject({ challenge: FAKE_CHALLENGE });
+    const last = api.upsertAddress.mock.calls[api.upsertAddress.mock.calls.length - 1][0];
+    expect(last).toMatchObject({ chain: 'spark', challenge: second });
+  });
+
+  it.each([
+    ['refuses the proof a second time', 'SparkIdentityProofInvalid', 403, 2],
+    ['asks for a proof although one was sent', 'SparkIdentityProofRequired', 400, 1],
+  ])('reports the refusal when wallet-api %s, without a loop', async (_label, code, status, challenges) => {
+    const { api, credentials, flow, sparkSigners } = setup({ families: ALL });
+    credentials.nextGet = fakeCredential(PRF);
+    const upsert = api.upsertAddress.getMockImplementation() as (request: WalletAddress) => Promise<unknown>;
+    api.upsertAddress.mockImplementation(async (request: WalletAddress) => {
+      if (request.chain === 'spark') throw new ApiException(status, 'x', code);
+      return upsert(request);
+    });
+
+    const result = await flow.login();
+
+    expect(result.state).toBe('unlocked');
+    expect(result.addressSyncError).toMatchObject({ code });
+    expect(api.sparkIdentityChallenge).toHaveBeenCalledTimes(challenges);
+    expect(sparkSigners.sparkSigner.free).toHaveBeenCalledTimes(1);
+  });
+
+  it('stores no Spark address through syncAddresses without the account id of the session', async () => {
+    const { api, flow, sparkSigners } = setup({ families: ALL });
+
+    await expect(flow.syncAddresses('wallet-token', OWN)).rejects.toMatchObject({ code: 'spark-account-missing' });
+    expect(api.sparkIdentityChallenge).not.toHaveBeenCalled();
+    expect(sparkSigners.sparkSigner.signMessage).not.toHaveBeenCalled();
+    expect(sparkUpsert(api)).toBeUndefined();
+
+    await expect(flow.syncAddresses('wallet-token', OWN, undefined, 'account-1')).resolves.toEqual(
+      expect.arrayContaining([{ chain: 'spark', address: SPARK.address }]),
+    );
+  });
+
+  it('proves the same identity for a regtest address', async () => {
+    const { api, credentials, flow } = setup({ families: ALL, sparkNetwork: 'regtest' });
+    credentials.nextGet = fakeCredential(PRF);
+
+    await flow.login();
+
+    expect(api.sparkIdentityChallenge).toHaveBeenCalledWith(
+      { identityPublicKey: SPARK.identityPublicKey, purpose: 'address' },
+      'login-token',
+    );
+    expect(sparkUpsert(api)).toMatchObject({ address: SPARK.regtest.address, challenge: FAKE_CHALLENGE });
   });
 });
 

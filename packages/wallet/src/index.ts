@@ -306,6 +306,16 @@ export type {
   SparkSdkLoaderLike,
   SparkDeviceSignerOptions,
 } from './spark/device/spark-device-signer';
+export {
+  SPARK_IDENTITY_PROOF_TITLE,
+  sparkIdentityProofMessage,
+  sparkProofBytes,
+  containsSparkIdentityProofTitle,
+  sparkIdentitySignatureHex,
+  proveSparkIdentity,
+  withSparkIdentityProof,
+} from './spark/device/spark-identity-proof';
+export type { SparkIdentityProofRequest } from './spark/device/spark-identity-proof';
 export { SPARK_SIGN_JOBS, BREEZ_PATH_ALLOW_LIST, decideSignRequest } from './spark/device/spark-sign-policy';
 export type {
   SparkSignJob,

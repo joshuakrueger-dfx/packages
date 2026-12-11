@@ -4,6 +4,7 @@ import type { SdkFrostJob } from '../sdk-types';
 import type { SparkNetwork } from '../../config/environment';
 import { DEFAULT_SPARK_NETWORK, isSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from './spark-device-signer';
+import { containsSparkIdentityProofTitle, sparkProofBytes } from './spark-identity-proof';
 
 /**
  * Policy of the device signer (wallet-api docs/spark-spike.md, section 6.2): decides per sign request, before
@@ -67,7 +68,11 @@ export type SparkRefusalReason =
   | 'wrong-receive'
   | 'receiver-not-ssp'
   | 'token-invoice'
-  | 'breez-path';
+  | 'breez-path'
+  /** The bytes to sign contain the title of the identity proof. */
+  | 'identity-proof'
+  /** The bytes to sign are neither a `Uint8Array` nor an array of integers 0 to 255, so they cannot be checked. */
+  | 'not-bytes';
 
 export type SparkSignDecision =
   | { allow: true }
@@ -110,6 +115,24 @@ const NEVER: readonly string[] = [
   'signWatchtowerExitRecovery',
   'prepareTokenTransaction',
 ];
+
+/** The `userStatement` of a request object (the first argument). */
+function userStatement(args: unknown[]): unknown {
+  return isRecord(args[0]) ? args[0].userStatement : undefined;
+}
+
+/**
+ * The Spark signer calls that sign bytes chosen by the caller with the identity key, ECDSA over SHA-256 of the bytes,
+ * which is the scheme of the identity proof (SDK 0.28.3; the same list as the proxy signer of wallet-api's sync
+ * service): the bytes of each, by its arguments.
+ */
+const IDENTITY_ECDSA_BYTES: Readonly<Partial<Record<string, (args: unknown[]) => unknown>>> = {
+  signMessage: (args) => args[0],
+  signAuthenticationChallenge: (args) => args[0],
+  prepareStaticDepositClaim: userStatement,
+  startStaticDepositRefund: userStatement,
+  startWatchtowerExitRecovery: userStatement,
+};
 
 /** Argument shapes of the methods the policy can allow; anything else is `invalid-request`. */
 const ARGS: Readonly<Record<string, (args: unknown[]) => boolean>> = {
@@ -160,6 +183,16 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
   if (request.signer !== 'spark') return refuse('invalid-request', 'invalid-signer');
   if (!(SPARK_SIGNER_METHODS as readonly string[]).includes(method)) {
     return refuse('unknown-method', 'unknown-method');
+  }
+  // Domain separation (spike 6.2 and 9): the five methods that sign given bytes with the identity key in the scheme of
+  // the identity proof. Whatever else is decided about them, here or later, none ever signs bytes that contain the
+  // proof title or that cannot be checked for it. The proof is signed only in the device's own flow
+  // (`proveSparkIdentity`), which does not come through here.
+  const signedBytes = IDENTITY_ECDSA_BYTES[method];
+  if (signedBytes) {
+    const bytes = sparkProofBytes(signedBytes(args));
+    if (!bytes) return refuse('policy', 'not-bytes');
+    if (containsSparkIdentityProofTitle(bytes)) return refuse('policy', 'identity-proof');
   }
   if (NEVER.includes(method)) return refuse('policy', 'method-not-allowed');
   if (method === 'signMessage') {

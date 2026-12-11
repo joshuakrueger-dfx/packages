@@ -14,6 +14,8 @@ import { SparkSdkUnavailableError } from '../../spark/loader';
 import { WalletError } from '../../util/errors';
 import {
   apiError,
+  FAKE_ACCOUNT_ID,
+  FAKE_CHALLENGE,
   fakeLoader,
   fakeModule,
   fakeSigners,
@@ -118,6 +120,7 @@ async function start(options: Partial<SparkDeviceSessionOptions> = {}, connect =
     loader,
     environment: env,
     token: 'tok',
+    accountId: FAKE_ACCOUNT_ID,
     random: () => 0.5,
     ...options,
   });
@@ -129,6 +132,9 @@ async function start(options: Partial<SparkDeviceSessionOptions> = {}, connect =
   if (connect) {
     await session.connect(keys);
     await flush();
+    // The session start signed its identity proof (spark-device-session-proof.test.ts); the tests here look at
+    // what is signed afterwards.
+    signers.sparkSigner.signMessage.mockClear();
   }
   return { api, signers, loader, env, poll, session, keys, states, outcomes };
 }
@@ -152,7 +158,14 @@ describe('SparkDeviceSession: loop', () => {
   it('opens the signer, announces the session and long-polls with the wallet token', async () => {
     const { api, loader, session, states, env } = await start();
     expect(loader.load).toHaveBeenCalledTimes(1);
-    expect(api.sparkStartSession).toHaveBeenCalledWith({ identityPublicKey: KAT_IDENTITY }, 'tok');
+    expect(api.sparkStartSession).toHaveBeenCalledWith(
+      {
+        identityPublicKey: KAT_IDENTITY,
+        challenge: FAKE_CHALLENGE,
+        signature: expect.stringMatching(/^[0-9a-f]{128}$/),
+      },
+      'tok',
+    );
     expect(api.sparkSignRequests).toHaveBeenCalledWith(SPARK_POLL_WAIT_SECONDS, 'tok');
     expect(session.sessionState).toEqual({ status: 'running', attempt: 0 });
     expect(states).toEqual([
@@ -479,7 +492,7 @@ describe('SparkDeviceSession: connect and disconnect', () => {
   it('runs with the browser environment and the clock by default', async () => {
     const api = fakeWalletApi();
     polls(api);
-    const session = new SparkDeviceSession({ enabled: true, api, loader: fakeLoader() });
+    const session = new SparkDeviceSession({ enabled: true, api, loader: fakeLoader(), accountId: FAKE_ACCOUNT_ID });
     await session.connect(katKeys());
     await flush();
     expect(session.sessionState.status).toBe('running');
