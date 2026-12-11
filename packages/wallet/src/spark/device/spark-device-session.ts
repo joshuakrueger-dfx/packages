@@ -144,7 +144,8 @@ export type SparkPreparedSend = SparkWalletPreparedSend;
 /**
  * One payment (`SparkWalletSendRequest` of `@dfx.swiss/core`): `destination` as pasted or scanned (read on the device
  * with `parseSparkDestination`), the amount as `amountSats` or `amountFiat` (neither for an invoice with its own
- * amount), `maxTotalSats` (required unless the amount is in fiat) and the `clientRequestId` of the payment intent.
+ * amount), an optional upper bound `maxTotalSats` and the `clientRequestId` of the payment intent. The total is
+ * fixed by what the user confirms: the device signs only the package whose amount and fee `confirm` showed.
  */
 export type SparkSendRequest = SparkWalletSendRequest;
 export type SparkSendDecision = SparkWalletSendDecision;
@@ -592,8 +593,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       amountSats === undefined ||
       !Number.isSafeInteger(amountSats) ||
       amountSats <= 0 ||
-      !Number.isSafeInteger(maxTotalSats) ||
-      (maxTotalSats as number) < amountSats
+      (maxTotalSats !== undefined && (!Number.isSafeInteger(maxTotalSats) || maxTotalSats < amountSats))
     ) {
       throw invalid('Amount and maximum must be whole sats, the maximum not below');
     }
@@ -637,10 +637,11 @@ export class SparkDeviceSession implements SparkWalletSession {
   }
 
   /**
-   * What the device binds the prepared package to. For an amount in sats: the amount and the maximum the user gave
-   * before the send was created. For an amount in fiat the sats exist only now: the quote of the send is checked
-   * (`checkSparkFiatQuote`), and the package may cost exactly what the user is shown and confirms, never more (and
-   * not more than a maximum the user gave).
+   * What the device binds the prepared package to. The amount: the sats the user entered or the invoice carries; for
+   * an amount in fiat the sats exist only now, and the quote of the send is checked (`checkSparkFiatQuote`). The
+   * total: exactly the amount plus the fee of this package, which is what the user is shown and confirms, never more,
+   * and not more than a maximum the caller gave. Without such a maximum nothing bounds the fee before the user sees
+   * it: the fee is whatever wallet-api prepared, and the user's confirmation of the shown sats is its only guard.
    */
   private confirmationOf(
     intent: SendIntent,
@@ -648,10 +649,8 @@ export class SparkDeviceSession implements SparkWalletSession {
     prepared: WalletSparkSend,
   ): () => SparkSendConfirmation {
     const { amountFiat, maxTotalSats } = intent;
-    if (!amountFiat)
-      return () => ({ destination, amountSats: intent.amountSats, maxTotalSats: maxTotalSats as number });
     return () => {
-      const amountSats = checkSparkFiatQuote(prepared, amountFiat);
+      const amountSats = amountFiat ? checkSparkFiatQuote(prepared, amountFiat) : (intent.amountSats as number);
       const shown = amountSats + (prepared.feeSat as number);
       return { destination, amountSats, maxTotalSats: Math.min(shown, maxTotalSats ?? shown) };
     };

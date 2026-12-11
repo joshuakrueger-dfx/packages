@@ -310,7 +310,7 @@ describe('SparkDeviceSession.send: request id and amount', () => {
     ['no amount for a Spark address', { amountSats: undefined }],
     ['a fractional amount', { amountSats: 1.5 }],
     ['a zero amount', { amountSats: 0 }],
-    ['no maximum for an amount in sats', { maxTotalSats: undefined }],
+    ['a maximum that is no number', { maxTotalSats: null }],
     ['a fractional maximum', { maxTotalSats: 1000.5 }],
     ['a maximum below the amount', { maxTotalSats: 999 }],
     ['an amount in sats and in fiat at once', { amountFiat: FIAT }],

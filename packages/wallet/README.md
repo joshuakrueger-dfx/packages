@@ -197,9 +197,17 @@ seed, and only as ciphertext (section "Imported seeds").
   of the transfer is the identity inside the confirmed Spark address, or for Lightning the SSP identity pinned in the
   client for the session's network
   (`SPARK_NETWORKS[network].sspIdentityPublicKey`, from `defaultConfig(network)` of SDK 0.28.3); a BOLT11 amount is read from the
-  invoice on the device (`decodeBolt11`), an amount-less invoice takes the amount the user entered; amount plus fee
-  stay within `maxTotalSats`; the package has not expired. Then `confirm` shows amount and fee, the device signs
+  invoice on the device (`decodeBolt11`), an amount-less invoice takes the amount the user entered, a Spark address
+  exactly the requested `amountSats`; amount plus fee stay within `maxTotalSats` when the caller gave one; the package
+  has not expired. Then `confirm` shows amount, fee and total, the device signs
   `package.prepareTransfer` and posts the signature. A mismatch throws `SparkSendMismatchError`; nothing is signed.
+- **What binds the total:** `maxTotalSats` is optional on every send. Without it the bound is what the user confirms:
+  `confirm` gets `amountSat`, `feeSat` and `totalSat` of the prepared package, and the device signs only that package;
+  a renewed package with another amount or fee is shown and confirmed again. The amount is checked on the device as
+  above. The fee is not: without `maxTotalSats` the fee is whatever wallet-api prepared, the package applies no limit
+  of its own, and the user's confirmation of the shown fee is its only guard. So the screen must show the fee and the
+  total before `confirm` answers `true`. With `maxTotalSats` a total above it is refused (`total`) before the user is
+  asked.
   A prepared send the device does not sign (mismatch, declined, signing failed) is closed at once with
   `POST send/:id/refusal` (`policy`, `user-declined` or `invalid-request`), so it no longer counts as open.
   What the device cannot check is the value of each leaf (the package names leaves by id only): a dishonest server
@@ -216,7 +224,7 @@ seed, and only as ciphertext (section "Imported seeds").
   and sats that are this amount at this price, rounded up; mismatch `fiat` or `rate`) and `confirm` gets
   `amountSat`, `feeSat`, `totalSat`, `amountFiat` and `rate`. The user confirms the sats: the device signs only a
   package with exactly the amount and fee it showed, never a total above it, and not above `maxTotalSats` when one
-  was given. For an amount in sats `maxTotalSats` stays required. An invoice with its own amount takes no fiat amount.
+  was given. An invoice with its own amount takes no fiat amount.
 - **Confirmation:** `confirm(prepared)` is the confirmation of a send. It answers `true` (sign), `false`
   (decline) or `'renew'` (ask wallet-api for a current package and confirm that one). With the option
   `paymentConfirmation` and the account's setting "passkey before every payment" on, the passkey is asked after it and
@@ -256,7 +264,7 @@ await spark.connect(keys); // stays `stopped`/`disabled` while families.spark is
 const { wallet } = await spark.state(); // balance from wallet-api's database
 const invoice = await spark.receive({ method: 'bolt11', amountSats: 1000 });
 const result = await spark.send(
-  { destination, amountFiat: { amount: '10.50', currency: 'chf' }, clientRequestId }, // or amountSats + maxTotalSats
+  { destination, amountFiat: { amount: '10.50', currency: 'chf' }, clientRequestId }, // or amountSats; maxTotalSats is an optional bound
   (prepared) => confirmOnScreen(prepared.amountSat, prepared.feeSat, prepared.amountFiat, prepared.rate),
   { onProgress: ({ stage, sendId }) => showStage(stage, sendId) },
 );
