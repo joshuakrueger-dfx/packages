@@ -87,6 +87,8 @@ import {
   WalletSparkRefusalRequest,
   WalletSparkSend,
   WalletSparkSendSignatureRequest,
+  WalletSparkSends,
+  WalletSparkSendsQuery,
   WalletSparkSignRequests,
   WalletSparkStartSessionRequest,
   WalletSparkState,
@@ -574,6 +576,18 @@ export class WalletApi {
 
   async sparkCreateSend(request: WalletSparkCreateSendRequest, token?: string): Promise<WalletSparkSend> {
     return this.sessionCall({ url: WalletApiUrl.sparkSends, method: 'POST', data: request }, token);
+  }
+
+  /**
+   * The sends of the account that are not final and, unless `open` is true, those that became final in the last 24
+   * hours, newest first. What a reloaded app resumes from: it stores no unfinished payment itself.
+   */
+  async sparkSends(query: WalletSparkSendsQuery = {}, token?: string): Promise<WalletSparkSends> {
+    const { open } = query;
+    return this.sessionCall(
+      { url: `${WalletApiUrl.sparkSendList}${Utils.buildQuery({ open })}`, method: 'GET' },
+      token,
+    );
   }
 
   async sparkSend(id: string, token?: string): Promise<WalletSparkSend> {

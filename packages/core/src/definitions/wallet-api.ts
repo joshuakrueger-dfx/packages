@@ -98,6 +98,8 @@ export const WalletApiUrl = {
   sparkSendSignature: (id: string) => `wallet/spark/send/${walletSegment(id)}/signature`,
   sparkSendRefusal: (id: string) => `wallet/spark/send/${walletSegment(id)}/refusal`,
   sparkSendRenew: (id: string) => `wallet/spark/send/${walletSegment(id)}/renew`,
+  /** `GET`: the sends that are not final, and those that became final in the last 24 hours. */
+  sparkSendList: 'wallet/spark/sends',
   // What a scanned, pasted or typed text is and which family pays it (`destinationCheck`).
   destination: 'wallet/destination',
   // "Passkey before every payment" (`paymentConfirmation`).
@@ -564,6 +566,9 @@ export interface WalletDestinationRequest {
 
 export type WalletDestinationKind = 'bolt11' | 'sparkAddress' | 'bitcoinAddress';
 
+/** Where the amount of a destination answer comes from: the BOLT11 invoice, or the `amount` of a BIP-21 URI. */
+export type WalletDestinationAmountSource = 'invoice' | 'uri';
+
 /** The wallet family that pays a destination: `spark` for `bolt11` and `sparkAddress`, `bitcoin` else. */
 export type WalletDestinationFamily = 'spark' | 'bitcoin';
 
@@ -583,6 +588,19 @@ export interface WalletDestination {
   blockchain?: string;
   /** The amount the destination asks for, in sats: of the invoice, or of a BIP-21 URI. */
   amountSats?: number;
+  /**
+   * Where `amountSats` comes from; present exactly when `amountSats` is. `invoice`: the amount the BOLT11 invoice
+   * carries, which Lightning pays whatever is sent with it, so the Spark send goes without an amount. `uri`: the
+   * `amount` of a BIP-21 URI (always for `bitcoinAddress`); for `bolt11` and `sparkAddress` the destination fixes no
+   * amount itself, so the client shows it for confirmation and sends it with the Spark send as `amountSats`
+   * ({@link sparkSendRequestOfDestination}). Absent on a wallet-api before the field.
+   */
+  amountSource?: WalletDestinationAmountSource | string;
+  /**
+   * Only for `bolt11` from a BIP-21 URI whose `amount` differs from the invoice's: the URI's amount, in sats.
+   * `amountSats` stays the invoice's, which is what is paid; this one is only shown.
+   */
+  uriAmountSats?: number;
   /** Only for `bolt11`: when the invoice expires, ISO 8601. */
   expiresAt?: string;
 }
@@ -1721,7 +1739,31 @@ export interface WalletSparkSessionView {
 /** Answer of `PUT /wallet/spark/session` and `GET /wallet/spark/state` (bearer). */
 export interface WalletSparkState {
   session: WalletSparkSessionView | null;
-  wallet: { status: string; errorCode: string | null; balanceSats: number | null; syncedAt: string | null };
+  wallet: {
+    status: string;
+    errorCode: string | null;
+    balanceSats: number | null;
+    /**
+     * The value of `balanceSats` at wallet-api's current prices; `null` while no balance is synced, absent on a
+     * wallet-api before the field. The client converts nothing itself.
+     */
+    balanceFiat?: WalletSparkBalanceFiat | null;
+    syncedAt: string | null;
+  };
+}
+
+/**
+ * `wallet.balanceFiat` of {@link WalletSparkState}: each value a decimal string with two places, or `null` when the
+ * price of that currency is missing or older than 60 seconds (a balance is never valued at an old price).
+ */
+export interface WalletSparkBalanceFiat {
+  chf: string | null;
+  eur: string | null;
+  usd: string | null;
+  /** The oldest source time of the prices the values were computed with, ISO 8601; `null` when no currency has a value. */
+  priceTime: string | null;
+  /** True when at least one of the three currencies has no value. */
+  stale: boolean;
 }
 
 /** The job of the sync service that caused a sign request. */
@@ -1808,6 +1850,21 @@ export interface WalletSparkReceive {
   status: 'requested' | 'ready' | 'failed' | string;
   paymentRequest: string | null;
   errorCode: string | null;
+  /**
+   * For `bolt11` once `paymentRequest` is there: when the invoice expires, ISO 8601; `null` before, and for
+   * `sparkAddress`. This and the three fields below are absent on a wallet-api before them.
+   */
+  invoiceExpiresAt?: string | null;
+  /**
+   * For `bolt11`: `true` once wallet-api's sync service has stored a completed incoming payment of this invoice, else
+   * `false` (`status` stays `ready`). `null` for `sparkAddress`: an address is not paid once, its payments are in
+   * `GET /wallet/spark/payments`.
+   */
+  paid?: boolean | null;
+  /** The time of that payment, ISO 8601; `null` while not paid. */
+  paidAt?: string | null;
+  /** The id of that payment in `GET /wallet/spark/payments`; `null` while not paid. */
+  paymentId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1907,6 +1964,23 @@ export interface WalletSparkSend {
   publishedAt: string | null;
   expiresAt: string | null;
   updatedAt: string;
+}
+
+/** `GET /wallet/spark/sends?open=` (bearer). */
+export interface WalletSparkSendsQuery {
+  /** `true`: only the sends that are not final. Absent or `false`: also those that became final in the last 24 hours. */
+  open?: boolean;
+}
+
+/**
+ * Answer of `GET /wallet/spark/sends` (bearer, 200; read from wallet-api's database only): the sends that are not
+ * final (`requested`, `prepared`, `signed`, `publishing`, `unknown`; at most 50) and, unless `open=true`, those that
+ * became final within the last 24 hours (`published`, `failed`, `refused`, `expired`; at most 20), newest first, each
+ * exactly as `GET /wallet/spark/send/:id` answers it. No paging. 400 `BadRequest` for another `open` value. The
+ * device keeps no storage of its own for an unfinished payment: after a reload it reads this list.
+ */
+export interface WalletSparkSends {
+  sends: WalletSparkSend[];
 }
 
 /**
