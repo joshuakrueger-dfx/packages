@@ -586,12 +586,15 @@ describe('SparkDeviceSession on a network', () => {
     const { api, signers, session } = await start(network);
     const target = { type: 'spark', address: ADDRESS[network] };
     api.sparkCreateSend.mockResolvedValue(sendRow(network, 'prepared', target, RECEIVER_KEY));
-    api.sparkSignSend.mockResolvedValue(sendRow(network, 'signed', target, RECEIVER_KEY));
+    api.sparkSignSend.mockResolvedValue(sendRow(network, 'published', target, RECEIVER_KEY));
 
     const request = { destination: ADDRESS[network], amountSats: 1000, maxTotalSats: 1005 };
-    await expect(session.send(request, () => true)).resolves.toMatchObject({ status: 'signed' });
+    await expect(session.send(request, () => true)).resolves.toMatchObject({ outcome: 'published' });
 
-    expect(api.sparkCreateSend).toHaveBeenCalledWith({ destination: ADDRESS[network], amountSats: 1000 }, 'tok');
+    expect(api.sparkCreateSend).toHaveBeenCalledWith(
+      expect.objectContaining({ destination: ADDRESS[network], amountSats: 1000 }),
+      'tok',
+    );
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await session.disconnect();
   });
@@ -620,10 +623,10 @@ describe('SparkDeviceSession on a network', () => {
     const { api, signers, session } = await start(network);
     const target = { type: 'lightning', bolt11: INVOICE[network] };
     api.sparkCreateSend.mockResolvedValue(sendRow(network, 'prepared', target, SSP_OF[network], 250_000));
-    api.sparkSignSend.mockResolvedValue(sendRow(network, 'signed', target, SSP_OF[network], 250_000));
+    api.sparkSignSend.mockResolvedValue(sendRow(network, 'published', target, SSP_OF[network], 250_000));
 
     const request = { destination: INVOICE[network], maxTotalSats: 250_005 };
-    await expect(session.send(request, () => true)).resolves.toMatchObject({ status: 'signed' });
+    await expect(session.send(request, () => true)).resolves.toMatchObject({ outcome: 'published' });
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledWith(
       expect.objectContaining({ receiverPublicKey: SSP_OF[network] }),
     );

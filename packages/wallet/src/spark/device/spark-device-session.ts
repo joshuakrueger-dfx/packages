@@ -1,6 +1,17 @@
 import type {
+  SparkWalletPreparedSend,
+  SparkWalletSendDecision,
+  SparkWalletSendOptions,
+  SparkWalletSendOutcome,
+  SparkWalletSendProgress,
+  SparkWalletSendRequest,
+  SparkWalletSendResult,
+  SparkWalletSendStage,
+  SparkWalletSession,
   WalletApi,
+  WalletSparkAmountFiat,
   WalletSparkCreateReceiveRequest,
+  WalletSparkCreateSendRequest,
   WalletSparkPayments,
   WalletSparkPaymentsQuery,
   WalletSparkReceive,
@@ -16,12 +27,14 @@ import type { KeyRing } from '../../derivation/keyring';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
 import { browserEnvironment, SparkEnvironment, sparkRetryDelay } from '../environment';
-import type { SdkUnsignedTransferPackage } from '../sdk-types';
+import type { SdkPrepareTransferRequest, SdkUnsignedTransferPackage } from '../sdk-types';
 import { decodeSparkJson, encodeSparkJson } from './spark-codec';
 import { SparkDeviceSigner, SparkSdkLoaderLike, SparkSignerKind } from './spark-device-signer';
 import {
+  checkSparkFiatQuote,
   checkSparkSend,
   confirmedAmountSats,
+  fiatAmountCents,
   parseSparkDestination,
   SparkDestination,
   SparkSendConfirmation,
@@ -98,24 +111,83 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
   environment?: SparkEnvironment;
   random?: () => number;
   now?: () => number;
+  /** Makes the request id of a send that is given none; default `crypto.randomUUID()`. */
+  uuid?: () => string;
 }
 
-/** What `send` shows the user before it signs. */
-export interface SparkPreparedSend {
-  id: string;
-  destination: SparkDestination;
-  amountSat: number;
-  feeSat: number;
-  totalSat: number;
+/** How long `send` and `followSend` follow a signed payment to its end. */
+export const SPARK_SEND_FOLLOW_TIMEOUT_MS = 120_000;
+/** How often one `send` call renews its package (run out, or asked for by the user) before it gives up. */
+export const SPARK_SEND_MAX_RENEWALS = 3;
+/** How often one `send` call posts its request when the answer is lost on the way (same request id each time). */
+export const SPARK_SEND_CREATE_ATTEMPTS = 3;
+
+/**
+ * What `send` shows the user before it signs (`SparkWalletPreparedSend` of `@dfx.swiss/core`): the sats, the fee and
+ * the total of the prepared package, and for an amount entered in fiat the fiat amount and the price it was
+ * converted with.
+ */
+export type SparkPreparedSend = SparkWalletPreparedSend;
+
+/**
+ * One payment (`SparkWalletSendRequest` of `@dfx.swiss/core`): `destination` as pasted or scanned (read on the device
+ * with `parseSparkDestination`), the amount as `amountSats` or `amountFiat` (neither for an invoice with its own
+ * amount), `maxTotalSats` (required unless the amount is in fiat) and the `clientRequestId` of the payment intent.
+ */
+export type SparkSendRequest = SparkWalletSendRequest;
+export type SparkSendDecision = SparkWalletSendDecision;
+export type SparkSendStage = SparkWalletSendStage;
+export type SparkSendProgress = SparkWalletSendProgress;
+export type SparkSendOutcome = SparkWalletSendOutcome;
+export type SparkSendResult = SparkWalletSendResult;
+export type SparkSendOptions = SparkWalletSendOptions;
+
+/**
+ * The invoice has a send of this account that is already signed and on its way (`sendId`). Nothing was created,
+ * renewed or signed; follow that send with `followSend(sendId)` instead of paying again.
+ */
+export class SparkSendOpenError extends WalletError {
+  constructor(readonly sendId: string) {
+    super('spark-send-open', 'A payment to this invoice is already on its way');
+  }
 }
 
-export interface SparkSendRequest {
-  /** What the user pasted or scanned, read on the device (`parseSparkDestination`). */
-  destination: string;
-  /** Required unless the destination is a BOLT11 invoice with its own amount. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A send the device has signed or wallet-api holds a signature of: it is never renewed, declined or signed again. */
+function isSigned(send: WalletSparkSend): boolean {
+  return send.signedAt !== null || ['signed', 'publishing', 'published', 'unknown'].includes(send.status);
+}
+
+const OUTCOMES: Readonly<Record<string, SparkSendOutcome>> = {
+  requested: 'open',
+  prepared: 'open',
+  signed: 'pending',
+  publishing: 'pending',
+  published: 'published',
+  unknown: 'unknown',
+  failed: 'failed',
+  refused: 'refused',
+  expired: 'expired',
+};
+
+/**
+ * Where a send stands (`SparkWalletSendResult`). `unknown` is not `failed`: wallet-api could not tell whether the
+ * payment went out and settles it later, so it must not be paid again; only `failed`, `refused` and `expired` may. A
+ * status this client does not know counts as `pending`: not final, and not to be paid again.
+ */
+export function sparkSendResult(send: WalletSparkSend): SparkSendResult {
+  const outcome = Object.prototype.hasOwnProperty.call(OUTCOMES, send.status) ? OUTCOMES[send.status] : 'pending';
+  const mayPayAgain = outcome === 'failed' || outcome === 'refused' || outcome === 'expired';
+  return { send, outcome, final: mayPayAgain || outcome === 'published', mayPayAgain };
+}
+
+/** What a `send` call fixed before it asked wallet-api: the amount as entered and the request id of the intent. */
+interface SendIntent {
   amountSats?: number;
-  /** Most the user agreed to pay in total (amount plus fee). */
-  maxTotalSats: number;
+  amountFiat?: WalletSparkAmountFiat;
+  maxTotalSats?: number;
+  clientRequestId: string;
 }
 
 const STOP_CODES: Readonly<Record<string, SparkDeviceStopReason>> = {
@@ -154,6 +226,11 @@ function destinationText(destination: SparkDestination): string {
   return destination.kind === 'bolt11' ? destination.invoice : destination.address;
 }
 
+/** The answer never arrived (`ApiException` with status 0): wallet-api may or may not have done what was asked. */
+function isLostAnswer(error: unknown): boolean {
+  return (error as { statusCode?: unknown } | null)?.statusCode === 0;
+}
+
 /**
  * The device's Spark session (wallet-api docs/spark-spike.md, step S3). The Breez SDK runs in the sync service of
  * wallet-api; this device only signs, and talks only to wallet-api. The session works on one Spark network
@@ -164,7 +241,7 @@ function destinationText(destination: SparkDestination): string {
  * hidden or offline; a stop or pause ends the session (`DELETE session`) and frees the signer. Errors back off from
  * 2 s to 60 s.
  */
-export class SparkDeviceSession {
+export class SparkDeviceSession implements SparkWalletSession {
   private readonly emitter = new Emitter<SparkDeviceSessionEvents>();
   private readonly environment: SparkEnvironment;
   private readonly now: () => number;
@@ -260,73 +337,141 @@ export class SparkDeviceSession {
   }
 
   /**
-   * Sends to a destination the user confirmed on this device: creates the send, waits until the sync service has
-   * prepared it, checks the package against the confirmation (`checkSparkSend`), lets the user confirm amount and
-   * fee, signs the transfer and posts the signature. Nothing is signed when a check fails or the user declines; a
-   * prepared send that is not signed is refused at wallet-api (`POST send/:id/refusal`), so it is closed at once.
+   * Sends to a destination the user confirmed on this device: creates the send (or takes up the send of this
+   * `clientRequestId`), waits until the sync service has prepared it, checks the package (`checkSparkSend`, and for an
+   * amount in fiat `checkSparkFiatQuote`), lets the user confirm amount and fee, signs the transfer, posts the
+   * signature and follows the payment to its end. `confirm` is the only confirmation; it gets the sats, the fee and,
+   * for an amount in fiat, the fiat amount and the price, and the device signs exactly the amount and fee it showed.
+   *
+   * A package that has run out before the signature, also while the user decided or on the way to wallet-api (410
+   * `SparkRequestExpired`), is renewed (`POST send/:id/renew`) and prepared, checked and confirmed again, at most
+   * `SPARK_SEND_MAX_RENEWALS` times (`spark-send-expired` then); `confirm` may ask for that itself with `'renew'`.
+   * Rule for a renewed package: the user is asked again when its amount or its fee differs from what they confirmed;
+   * a package with exactly the confirmed amount and fee is signed without a second question. Once wallet-api holds a
+   * signature, or may hold one (the answer was lost), the send is never renewed or signed again, only followed.
+   *
+   * The result names where the payment ended (`sparkSendResult`): `unknown` and `pending` must not be paid again.
+   * Nothing is signed when a check fails or the user declines; a prepared send that is not signed is refused at
+   * wallet-api (`POST send/:id/refusal`), so it is closed at once.
    */
   async send(
     request: SparkSendRequest,
-    confirm: (prepared: SparkPreparedSend) => boolean | Promise<boolean>,
-    options: { timeoutMs?: number } = {},
-  ): Promise<WalletSparkSend> {
+    confirm: (prepared: SparkPreparedSend) => SparkSendDecision | Promise<SparkSendDecision>,
+    options: SparkSendOptions = {},
+  ): Promise<SparkSendResult> {
     this.requireRunning();
     const destination = parseSparkDestination(request.destination, this.network);
-    const confirmation: SparkSendConfirmation = {
-      destination,
-      amountSats: request.amountSats,
-      maxTotalSats: request.maxTotalSats,
-    };
-    const amountSats = confirmedAmountSats(confirmation);
-    if (
-      amountSats === undefined ||
-      !Number.isSafeInteger(amountSats) ||
-      amountSats <= 0 ||
-      !Number.isSafeInteger(request.maxTotalSats) ||
-      request.maxTotalSats < amountSats
-    ) {
-      throw new WalletError('spark-amount-invalid', 'Amount and maximum must be whole sats, the maximum not below');
-    }
-    const ownAmount = destination.kind === 'bolt11' && destination.amountSats !== undefined;
-    const deadline = this.now() + (options.timeoutMs ?? SPARK_SEND_PREPARE_TIMEOUT_MS);
+    const intent = this.sendIntent(request, destination);
+    const { api, token } = this.options;
+    const progress = (stage: SparkSendStage, sendId?: string) =>
+      options.onProgress?.({ stage, clientRequestId: intent.clientRequestId, ...(sendId ? { sendId } : {}) });
+    const check = { network: this.network };
 
-    let row = await this.creatingRequest(async () => {
-      const created = await this.options.api.sparkCreateSend(
-        { destination: destinationText(destination), ...(ownAmount ? {} : { amountSats }) },
-        this.options.token,
-      );
-      remember(this.sends, created.id, true);
-      return created;
-    });
+    progress('creating');
+    let row = await this.creatingRequest(() => this.createSend(destination, intent));
     let signedTransfer = false;
-    try {
-      while (row.status === 'requested') {
-        if (this.now() >= deadline) throw new WalletError('spark-timeout', 'The send was not prepared in time');
-        await wait(SPARK_REQUEST_POLL_MS);
-        row = await this.options.api.sparkSend(row.id, this.options.token);
+    let renewals = 0;
+    /** The amount and fee the user said yes to; only a package with exactly these is signed. */
+    let confirmed: { amountSat: number; feeSat: number } | undefined;
+    const renew = async (): Promise<WalletSparkSend> => {
+      if (renewals >= SPARK_SEND_MAX_RENEWALS) {
+        throw new WalletError('spark-send-expired', 'The send ran out before it was confirmed and signed');
       }
-      if (row.status !== 'prepared') throw new WalletError('spark-send-failed', 'The send could not be prepared');
+      renewals++;
+      return api.sparkRenewSend(row.id, token);
+    };
 
-      const prepared = { ...row, package: decodeSparkJson(row.package) };
-      checkSparkSend(prepared, confirmation, { now: this.now(), network: this.network });
-      const pkg = prepared.package as Extract<SdkUnsignedTransferPackage, { type: 'transfer' }>;
-      const accepted = await confirm({
-        id: row.id,
-        destination,
-        amountSat: pkg.amountSat,
-        feeSat: pkg.feeSat,
-        totalSat: pkg.amountSat + pkg.feeSat,
-      });
-      if (accepted !== true) throw new WalletError('spark-send-declined', 'The user declined the send');
-      // Checked again: the user may have taken long enough for the package to expire.
-      const transfer = checkSparkSend(prepared, confirmation, { now: this.now(), network: this.network });
-      const signed = await this.requireRunning().prepareTransfer(transfer);
-      signedTransfer = true;
-      return await this.options.api.sparkSignSend(
-        row.id,
-        { signature: { type: 'transfer', signed: encodeSparkJson(signed) } },
-        this.options.token,
-      );
+    try {
+      for (;;) {
+        progress('preparing', row.id);
+        const deadline = this.now() + (options.timeoutMs ?? SPARK_SEND_PREPARE_TIMEOUT_MS);
+        while (row.status === 'requested') {
+          if (this.now() >= deadline) throw new WalletError('spark-timeout', 'The send was not prepared in time');
+          await wait(SPARK_REQUEST_POLL_MS);
+          row = await api.sparkSend(row.id, token);
+        }
+        if (row.status !== 'prepared') {
+          // Signed before (this request id was taken up again): never signed twice, only followed.
+          if (isSigned(row))
+            return await this.follow(row, options.followTimeoutMs, () => progress('following', row.id));
+          // Expired before any signature: wallet-api prepares it again.
+          if (row.status === 'expired') {
+            row = await renew();
+            continue;
+          }
+          // Failed or refused before any signature: closed; a new payment needs a new request id.
+          this.sends.delete(row.id);
+          return sparkSendResult(row);
+        }
+
+        const prepared = { ...row, package: decodeSparkJson(row.package) };
+        const confirmation = this.confirmationOf(intent, destination, prepared);
+        const pkg = prepared.package as Extract<SdkUnsignedTransferPackage, { type: 'transfer' }>;
+        /** The transfer to sign, or `undefined` when only the time of the package has run out. */
+        const checked = (): SdkPrepareTransferRequest | undefined => {
+          try {
+            return checkSparkSend(prepared, confirmation(), { now: this.now(), ...check });
+          } catch (error) {
+            if (error instanceof SparkSendMismatchError && error.mismatch === 'expired') return undefined;
+            throw error;
+          }
+        };
+        if (!checked()) {
+          row = await renew();
+          continue;
+        }
+
+        // A renewed package is confirmed again only when its amount or fee differs from what the user confirmed.
+        if (confirmed?.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat) {
+          progress('confirming', row.id);
+          const decision = await confirm({
+            id: row.id,
+            clientRequestId: intent.clientRequestId,
+            destination,
+            amountSat: pkg.amountSat,
+            feeSat: pkg.feeSat,
+            totalSat: pkg.amountSat + pkg.feeSat,
+            amountFiat: intent.amountFiat ? row.amountFiat : null,
+            rate: intent.amountFiat ? row.rate : null,
+            invoiceExpiresAt: row.invoiceExpiresAt ?? null,
+            expiresAt: row.expiresAt as string,
+            renewals,
+          });
+          if (decision === 'renew') {
+            row = await renew();
+            continue;
+          }
+          if (decision !== true) throw new WalletError('spark-send-declined', 'The user declined the send');
+          confirmed = { amountSat: pkg.amountSat, feeSat: pkg.feeSat };
+        }
+
+        // Checked again: the user may have taken long enough for the package to run out.
+        const transfer = checked();
+        if (!transfer) {
+          row = await renew();
+          continue;
+        }
+        progress('signing', row.id);
+        const signed = await this.requireRunning().prepareTransfer(transfer);
+        signedTransfer = true;
+        try {
+          row = await api.sparkSignSend(
+            row.id,
+            { signature: { type: 'transfer', signed: encodeSparkJson(signed) } },
+            token,
+          );
+        } catch (error) {
+          if (codeOf(error) === 'SparkRequestExpired') {
+            // wallet-api did not take the signature: the package ran out on the way. Nothing is signed there.
+            signedTransfer = false;
+            row = await renew();
+            continue;
+          }
+          // A lost answer: wallet-api may hold the signature. The send is never renewed now, only followed.
+          if (!isLostAnswer(error)) throw error;
+        }
+        return await this.follow(row, options.followTimeoutMs, () => progress('following', row.id), true);
+      }
     } catch (error) {
       // Nothing more is signed for a send that failed its check, was declined or could not be signed. A send whose
       // transfer is signed stays bound even if posting the signature failed: wallet-api may have stored it.
@@ -336,6 +481,146 @@ export class SparkDeviceSession {
         if (row.status === 'prepared') await this.refuseSend(row.id, error);
       }
       throw error;
+    }
+  }
+
+  /** Reads a send by its id, for example after a reload; signs and changes nothing. */
+  async readSend(id: string): Promise<SparkSendResult> {
+    return sparkSendResult(await this.options.api.sparkSend(id, this.options.token));
+  }
+
+  /**
+   * Follows a send by its id until it ends (`published`, `failed`, `refused`, `expired`), its outcome is `unknown`,
+   * or the wait is over (`pending`); a send that is not signed yet answers `open` at once. It only reads: a send of
+   * an earlier page load is not bound to this session, so sign requests of it stay refused.
+   */
+  async followSend(id: string, options: { timeoutMs?: number } = {}): Promise<SparkSendResult> {
+    return this.follow(await this.options.api.sparkSend(id, this.options.token), options.timeoutMs);
+  }
+
+  /**
+   * Sends an unsigned send back to be prepared again (`POST send/:id/renew`) and answers it. Take it up again with
+   * `send` and the request id of its payment intent; the new package is checked and confirmed there.
+   */
+  async renewSend(id: string): Promise<WalletSparkSend> {
+    return this.options.api.sparkRenewSend(id, this.options.token);
+  }
+
+  /** Reads what the user asked for and fixes the request id of this payment intent. Throws before anything is sent. */
+  private sendIntent(request: SparkSendRequest, destination: SparkDestination): SendIntent {
+    const invalid = (message: string) => new WalletError('spark-amount-invalid', message);
+    const clientRequestId = request.clientRequestId ?? (this.options.uuid ?? (() => globalThis.crypto.randomUUID()))();
+    if (typeof clientRequestId !== 'string' || !UUID.test(clientRequestId)) {
+      throw new WalletError('spark-request-id-invalid', 'The request id of a send must be a UUID');
+    }
+    const { maxTotalSats } = request;
+    if (request.amountFiat !== undefined) {
+      if (request.amountSats !== undefined) throw invalid('Give the amount in sats or in fiat, not both');
+      if (destination.kind === 'bolt11' && destination.amountSats !== undefined) {
+        throw invalid('The invoice fixes its amount');
+      }
+      fiatAmountCents(request.amountFiat);
+      if (maxTotalSats !== undefined && (!Number.isSafeInteger(maxTotalSats) || maxTotalSats <= 0)) {
+        throw invalid('The maximum must be whole sats');
+      }
+      const { amount, currency } = request.amountFiat;
+      return { amountFiat: { amount, currency }, maxTotalSats, clientRequestId };
+    }
+    const amountSats = confirmedAmountSats({ destination, amountSats: request.amountSats, maxTotalSats: 0 });
+    if (
+      amountSats === undefined ||
+      !Number.isSafeInteger(amountSats) ||
+      amountSats <= 0 ||
+      !Number.isSafeInteger(maxTotalSats) ||
+      (maxTotalSats as number) < amountSats
+    ) {
+      throw invalid('Amount and maximum must be whole sats, the maximum not below');
+    }
+    return { amountSats, maxTotalSats, clientRequestId };
+  }
+
+  /**
+   * Posts the send with the request id of the intent. A lost answer is asked again with the same id, which answers the
+   * same send and never stores a second one. When another send of the account holds the invoice
+   * (`SparkInvoiceSendOpen` with `sendId`), that send is taken up instead: renewed when it is not signed yet, so it
+   * is prepared, checked and confirmed like a new one; refused with {@link SparkSendOpenError} when it is signed.
+   */
+  private async createSend(destination: SparkDestination, intent: SendIntent): Promise<WalletSparkSend> {
+    const { api, token } = this.options;
+    const text = destinationText(destination);
+    const ownAmount = destination.kind === 'bolt11' && destination.amountSats !== undefined;
+    const body: WalletSparkCreateSendRequest = {
+      destination: text,
+      ...(intent.amountFiat ? { amountFiat: intent.amountFiat } : ownAmount ? {} : { amountSats: intent.amountSats }),
+      clientRequestId: intent.clientRequestId,
+    };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const created = await api.sparkCreateSend(body, token);
+        remember(this.sends, created.id, true);
+        return created;
+      } catch (error) {
+        const sendId = (error as { sendId?: unknown } | null)?.sendId;
+        if (codeOf(error) === 'SparkInvoiceSendOpen' && typeof sendId === 'string') {
+          const open = await api.sparkSend(sendId, token);
+          // Another destination cannot hold this invoice; such an answer is not taken up.
+          if (open.destination !== text) throw error;
+          if (isSigned(open)) throw new SparkSendOpenError(open.id);
+          remember(this.sends, open.id, true);
+          return open.status === 'requested' ? open : await api.sparkRenewSend(open.id, token);
+        }
+        if (!isLostAnswer(error) || attempt >= SPARK_SEND_CREATE_ATTEMPTS) throw error;
+        await wait(SPARK_REQUEST_POLL_MS);
+      }
+    }
+  }
+
+  /**
+   * What the device binds the prepared package to. For an amount in sats: the amount and the maximum the user gave
+   * before the send was created. For an amount in fiat the sats exist only now: the quote of the send is checked
+   * (`checkSparkFiatQuote`), and the package may cost exactly what the user is shown and confirms, never more (and
+   * not more than a maximum the user gave).
+   */
+  private confirmationOf(
+    intent: SendIntent,
+    destination: SparkDestination,
+    prepared: WalletSparkSend,
+  ): () => SparkSendConfirmation {
+    const { amountFiat, maxTotalSats } = intent;
+    if (!amountFiat)
+      return () => ({ destination, amountSats: intent.amountSats, maxTotalSats: maxTotalSats as number });
+    return () => {
+      const amountSats = checkSparkFiatQuote(prepared, amountFiat);
+      const shown = amountSats + (prepared.feeSat as number);
+      return { destination, amountSats, maxTotalSats: Math.min(shown, maxTotalSats ?? shown) };
+    };
+  }
+
+  /**
+   * Reads a send until it ends, its outcome is unknown, or `timeoutMs` is over. `signedHere`: this call just signed
+   * it, so a row that still reads `prepared` (the answer of the signature was lost) is on its way, not open.
+   */
+  private async follow(
+    first: WalletSparkSend,
+    timeoutMs = SPARK_SEND_FOLLOW_TIMEOUT_MS,
+    started?: () => void,
+    signedHere = false,
+  ): Promise<SparkSendResult> {
+    started?.();
+    const deadline = this.now() + timeoutMs;
+    let row = first;
+    for (;;) {
+      const result = sparkSendResult(row);
+      const waiting = result.outcome === 'pending' || (signedHere && result.outcome === 'open');
+      if (!waiting) return result;
+      if (this.now() >= deadline) return { ...result, outcome: 'pending' };
+      await wait(SPARK_REQUEST_POLL_MS);
+      try {
+        row = await this.options.api.sparkSend(row.id, this.options.token);
+      } catch (error) {
+        // A read that did not arrive is asked again; any other answer ends the follow.
+        if (!isLostAnswer(error)) throw error;
+      }
     }
   }
 

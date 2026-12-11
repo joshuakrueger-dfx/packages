@@ -163,7 +163,8 @@ seed, and only as ciphertext (section "Imported seeds").
   `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`).
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
   waits (up to 60 s) for its payment request. Only receives started this way get their signatures.
-- **Sending (spike 6.1):** `send({ destination, amountSats?, maxTotalSats }, confirm)` reads the destination on the
+- **Sending (spike 6.1):** `send({ destination, amountSats? | amountFiat?, maxTotalSats?, clientRequestId? }, confirm,
+  { onProgress? })` reads the destination on the
   device (`parseSparkDestination`: plain Spark address or BOLT11 invoice of the session's network, the two
   destinations wallet-api accepts; a destination of the other network, Lightning addresses, LNURL strings, Bitcoin
   addresses, Spark invoices and BIP-21 URIs are refused, as wallet-api refuses them), creates the send, waits until the sync service has prepared it, and checks the
@@ -178,6 +179,38 @@ seed, and only as ciphertext (section "Imported seeds").
   `POST send/:id/refusal` (`policy`, `user-declined` or `invalid-request`), so it no longer counts as open.
   What the device cannot check is the value of each leaf (the package names leaves by id only): a dishonest server
   could move more value than confirmed, but only to the confirmed receiver or the SSP.
+- **One payment intent, one send:** every send carries a `clientRequestId` (a UUID). The caller makes it once per
+  payment intent, or the session does and reports it with the first `onProgress`; wallet-api answers the same id with
+  the same destination and amount with the same send, in whatever state it is. So a lost answer is asked again with
+  the same id (the session does that itself, `SPARK_SEND_CREATE_ATTEMPTS` times), and a `send` repeated with the id
+  after a failure or a reload takes the send up where it stands: prepared again, checked and confirmed while it is
+  unsigned, only followed once it is signed. It is never signed twice.
+- **Amount in fiat:** with `amountFiat: { amount: '10.50', currency: 'chf' | 'eur' | 'usd' }` instead of `amountSats`
+  wallet-api converts once at its current price. The sats exist only when the send is prepared, so the device checks
+  the quote then (`checkSparkFiatQuote`: the send carries the fiat amount the user entered, a price of that currency,
+  and sats that are this amount at this price, rounded up; mismatch `fiat` or `rate`) and `confirm` gets
+  `amountSat`, `feeSat`, `totalSat`, `amountFiat` and `rate`. The user confirms the sats: the device signs only a
+  package with exactly the amount and fee it showed, never a total above it, and not above `maxTotalSats` when one
+  was given. For an amount in sats `maxTotalSats` stays required. An invoice with its own amount takes no fiat amount.
+- **Confirmation:** `confirm(prepared)` is the only confirmation of a send. It answers `true` (sign), `false`
+  (decline) or `'renew'` (ask wallet-api for a current package and confirm that one).
+- **Renewal:** a package that ran out before the signature (before or while the user decided, or on the way: 410
+  `SparkRequestExpired`), a send that expired unsigned, and an unsigned send that already holds the invoice (409
+  `SparkInvoiceSendOpen` with `sendId`) are renewed with `POST send/:id/renew` and go through prepare, check and
+  confirm again, at most `SPARK_SEND_MAX_RENEWALS` times (`spark-send-expired` then). Rule: the user is asked again
+  when the renewed package has another amount or fee than they confirmed; a package with exactly the confirmed amount
+  and fee is signed without a second question. Nothing is renewed once wallet-api holds a signature or may hold one
+  (the answer of the signature was lost): such a send is only followed. An invoice whose send is already signed
+  throws `SparkSendOpenError` with its `sendId`.
+- **Following:** after the signature `send` reads the send (`GET send/:id`, every second, up to
+  `SPARK_SEND_FOLLOW_TIMEOUT_MS`) and answers `{ send, outcome, final, mayPayAgain }`: `published`; `failed`,
+  `refused`, `expired` (not paid, a new payment may be made); `unknown` (wallet-api could not tell whether the payment
+  went out and settles it later: it must not be paid again); `pending` (signed, still on its way when the wait
+  ended). `readSend(id)` reads a send, `followSend(id)` follows one to its end, both for example after a reload;
+  `renewSend(id)` renews one by id. They only read or renew: a send of an earlier page load is not bound to the new
+  session, so the device still refuses sign requests of it.
+- **For a screen:** `SparkDeviceSession` implements `SparkWalletSession` of `@dfx.swiss/core`, the shape
+  `useSparkWallet` of `@dfx.swiss/react` takes; neither package imports the other.
 - **Reports:** a failed SDK load throws `SparkSdkUnavailableError` with only the kind of the cause (`causeKind`), never
   the original error. Sign request outcomes (`signRequest` event) carry id, job, method and refusal code only.
 
@@ -193,9 +226,12 @@ await spark.connect(keys); // stays `stopped`/`disabled` while families.spark is
 
 const { wallet } = await spark.state(); // balance from wallet-api's database
 const invoice = await spark.receive({ method: 'bolt11', amountSats: 1000 });
-await spark.send({ destination, amountSats: 1000, maxTotalSats: 1010 }, (prepared) =>
-  confirmOnScreen(prepared.amountSat, prepared.feeSat),
+const result = await spark.send(
+  { destination, amountFiat: { amount: '10.50', currency: 'chf' }, clientRequestId }, // or amountSats + maxTotalSats
+  (prepared) => confirmOnScreen(prepared.amountSat, prepared.feeSat, prepared.amountFiat, prepared.rate),
+  { onProgress: ({ stage, sendId }) => showStage(stage, sendId) },
 );
+if (!result.final) await spark.followSend(result.send.id); // `unknown` and `pending` are never paid again
 await spark.disconnect();
 ```
 

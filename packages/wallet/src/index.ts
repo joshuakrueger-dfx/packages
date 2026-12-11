@@ -320,8 +320,11 @@ export { BOLT11_MAX_LENGTH, BOLT11_MIN_DATA_WORDS, decodeBolt11, msatToSats } fr
 export type { Bolt11Info } from './spark/device/bolt11';
 export {
   SparkSendMismatchError,
+  SPARK_FIAT_CURRENCIES,
   parseSparkDestination,
   confirmedAmountSats,
+  fiatAmountCents,
+  checkSparkFiatQuote,
   checkSparkSend,
   byteArrayHex,
 } from './spark/device/spark-send-check';
@@ -333,7 +336,12 @@ export {
   SPARK_RECEIVE_TIMEOUT_MS,
   SPARK_SEND_PREPARE_TIMEOUT_MS,
   SPARK_MAX_STARTED,
+  SPARK_SEND_FOLLOW_TIMEOUT_MS,
+  SPARK_SEND_MAX_RENEWALS,
+  SPARK_SEND_CREATE_ATTEMPTS,
   SparkDeviceSession,
+  SparkSendOpenError,
+  sparkSendResult,
 } from './spark/device/spark-device-session';
 export type {
   SparkDeviceStatus,
@@ -344,6 +352,12 @@ export type {
   SparkDeviceSessionOptions,
   SparkPreparedSend,
   SparkSendRequest,
+  SparkSendDecision,
+  SparkSendStage,
+  SparkSendProgress,
+  SparkSendOutcome,
+  SparkSendResult,
+  SparkSendOptions,
 } from './spark/device/spark-device-session';
 export type {
   BreezSdkModule,

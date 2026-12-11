@@ -1,4 +1,9 @@
-import type { WalletSparkSend } from '@dfx.swiss/core';
+import type {
+  SparkWalletDestination,
+  WalletFiatCurrency,
+  WalletSparkAmountFiat,
+  WalletSparkSend,
+} from '@dfx.swiss/core';
 import type { SparkNetwork } from '../../config/environment';
 import { knownSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
 import { decodeSparkAddress } from '../../derivation/spark-keys';
@@ -17,9 +22,7 @@ import { decodeBolt11, msatToSats } from './bolt11';
  * A destination as the device read it from what the user pasted or scanned. These are the two kinds wallet-api accepts
  * for a send (`POST /wallet/spark/send`); it refuses everything else with `SparkDestinationUnsupported`.
  */
-export type SparkDestination =
-  | { kind: 'spark'; address: string; identityPublicKey: string }
-  | { kind: 'bolt11'; invoice: string; amountSats?: number };
+export type SparkDestination = SparkWalletDestination;
 
 function unsupported(): WalletError {
   return new WalletError('spark-destination-unsupported', 'This destination cannot be paid from Spark');
@@ -84,7 +87,9 @@ export type SparkSendMismatch =
   | 'amount'
   | 'total'
   | 'receiver'
-  | 'network';
+  | 'network'
+  | 'fiat'
+  | 'rate';
 
 /** The prepared send does not match what the user confirmed; nothing was signed. */
 export class SparkSendMismatchError extends WalletError {
@@ -111,6 +116,64 @@ export function confirmedAmountSats(confirmation: SparkSendConfirmation): number
     return destination.amountSats;
   }
   return amountSats;
+}
+
+/** The currencies wallet-api converts a send amount from. */
+export const SPARK_FIAT_CURRENCIES: readonly WalletFiatCurrency[] = Object.freeze(['chf', 'eur', 'usd'] as const);
+
+/** At most nine digits before the point and two after it, no sign, no leading zero (as wallet-api reads it). */
+const FIAT_AMOUNT = /^(0|[1-9][0-9]{0,8})(?:\.([0-9]{1,2}))?$/;
+
+/**
+ * The cents of a fiat amount the user entered (`"10.5"` and `"10.50"` are 1050). Throws `spark-amount-invalid` for
+ * anything wallet-api would refuse as `SparkAmountInvalid`: another shape, an unknown currency, or zero.
+ */
+export function fiatAmountCents(amountFiat: unknown): number {
+  const invalid = () => new WalletError('spark-amount-invalid', 'Not a fiat amount wallet-api converts');
+  if (!isRecord(amountFiat) || typeof amountFiat.amount !== 'string') throw invalid();
+  if (!(SPARK_FIAT_CURRENCIES as readonly unknown[]).includes(amountFiat.currency)) throw invalid();
+  const match = FIAT_AMOUNT.exec(amountFiat.amount);
+  if (!match) throw invalid();
+  const cents = Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
+  if (cents === 0) throw invalid();
+  return cents;
+}
+
+/** Sats per bitcoin. */
+const SATS_PER_BTC = 100_000_000;
+
+/**
+ * Checks the quote of a send whose amount the user entered in fiat, before the user is asked to confirm its sats:
+ * the send must carry the fiat amount the user entered (`fiat` otherwise), a price of that currency (`rate`), and an
+ * amount in sats that is this fiat amount at this price, rounded up as wallet-api does, the same in the stored
+ * request and in the package (`rate`). The device cannot know the market price; it checks that what the user is
+ * shown (fiat amount, price, sats) fits together, and the user confirms the sats. Returns the sats.
+ */
+export function checkSparkFiatQuote(
+  send: Pick<WalletSparkSend, 'amountSats' | 'amountFiat' | 'rate' | 'amountSat'>,
+  entered: WalletSparkAmountFiat,
+): number {
+  const cents = fiatAmountCents(entered);
+  const stored = tryDecode(() => fiatAmountCents(send.amountFiat));
+  if (stored !== cents || send.amountFiat?.currency !== entered.currency) throw new SparkSendMismatchError('fiat');
+
+  const { rate, amountSat } = send;
+  if (
+    !isRecord(rate) ||
+    rate.currency !== entered.currency ||
+    typeof rate.price !== 'number' ||
+    !Number.isFinite(rate.price) ||
+    rate.price <= 0 ||
+    typeof rate.time !== 'string'
+  ) {
+    throw new SparkSendMismatchError('rate');
+  }
+  if (!isSats(amountSat) || amountSat === 0 || send.amountSats !== amountSat) throw new SparkSendMismatchError('rate');
+  // The exact conversion is wallet-api's (decimal arithmetic, rounded up to the next sat). Here: the same value in
+  // floating point, so the sats may differ by the rounding step and by the error of a double.
+  const expected = (cents / 100 / rate.price) * SATS_PER_BTC;
+  if (Math.abs(amountSat - expected) > 1 + expected * 1e-9) throw new SparkSendMismatchError('rate');
+  return amountSat;
 }
 
 /** Whether `target` is the destination the user confirmed. */
