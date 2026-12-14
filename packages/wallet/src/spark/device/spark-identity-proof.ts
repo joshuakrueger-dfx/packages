@@ -6,6 +6,8 @@ import type {
 } from '@dfx.swiss/core';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { sha256 } from '@noble/hashes/sha2';
+import type { KeyRing } from '../../derivation/keyring';
+import { withPrivateKey } from '../../derivation/keyring';
 import { bytesToHex, hexToBytes, isBytes, utf8ToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 
@@ -13,8 +15,8 @@ import { WalletError } from '../../util/errors';
  * The device proves that it holds the key of its Spark identity (wallet-api docs/spark-spike.md, section 9). Before
  * its Spark address is stored (`PUT /v1/wallet/addresses`, purpose `address`) and before every device session
  * (`PUT /v1/wallet/spark/session`, purpose `session`) it fetches a challenge for its own account, checks that the
- * message is exactly the one of that account, purpose and identity, signs it with the Spark signer's `signMessage`
- * and sends challenge and signature with the request.
+ * message is exactly the one of that account, purpose and identity, signs it with the identity key of its key ring
+ * ({@link signSparkIdentityProof}) and sends challenge and signature with the request.
  *
  * This is the only place where the device signs this format: its own foreground flow, for a challenge it fetched
  * itself. It never signs it as the answer to a sign request; `decideSignRequest` refuses every request whose bytes
@@ -77,6 +79,26 @@ export function containsSparkIdentityProofTitle(bytes: Uint8Array): boolean {
 }
 
 /**
+ * Signs a proof message with the Spark identity key of `keys`: ECDSA secp256k1 over SHA-256 of the bytes, 64 bytes
+ * `r || s` (low S, deterministic). These are exactly the bytes `signMessage` of the Breez SDK's Spark signer answers
+ * for the same key and message (`spark-real-sdk.test.ts` pins the equality with the real SDK 0.28.3), so the proof
+ * needs neither the SDK's WebAssembly nor any network access. Login, registration and the device session all sign
+ * with this one function. It signs nothing but a proof: bytes that do not begin with the title line are refused
+ * (`spark-identity-message-invalid`).
+ */
+export function signSparkIdentityProof(keys: KeyRing, message: Uint8Array): Uint8Array {
+  const titled =
+    isBytes(message) &&
+    message.length > TITLE_BYTES.length &&
+    message[TITLE_BYTES.length] === 0x0a &&
+    TITLE_BYTES.every((byte, index) => message[index] === byte);
+  if (!titled) throw proofError('spark-identity-message-invalid', 'Not a message of the Spark identity proof');
+  return withPrivateKey(keys, { family: 'spark' }, (privateKey) =>
+    secp256k1.sign(sha256(message), privateKey).toBytes('compact'),
+  );
+}
+
+/**
  * The signature of a proof as wallet-api takes it: 64 bytes `r || s`, 128 hex characters. The SDK's Spark signer
  * (0.28.3) answers `signMessage` with `{ bytes: number[] }` of exactly these 64 bytes; a DER signature is converted,
  * should a signer ever answer one. The result must verify against the identity key (ECDSA secp256k1 over SHA-256 of
@@ -111,8 +133,11 @@ export interface SparkIdentityProofRequest {
   /** The compressed identity public key of this device's Spark signer, hex. */
   identityPublicKey: string;
   purpose: WalletSparkIdentityPurpose;
-  /** `signMessage` of this device's Spark signer: signs the bytes with the identity key. */
-  sign: (message: Uint8Array) => Promise<unknown>;
+  /**
+   * Signs the bytes with the identity key: `(message) => signSparkIdentityProof(keys, message)` of the device's key
+   * ring. The answer is verified against `identityPublicKey` before it is sent.
+   */
+  sign: (message: Uint8Array) => unknown;
 }
 
 /**

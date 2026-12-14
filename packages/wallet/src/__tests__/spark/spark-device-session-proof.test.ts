@@ -9,6 +9,7 @@ import {
   SparkDeviceSessionOptions,
   SparkDeviceState,
 } from '../../spark/device/spark-device-session';
+import * as identityProof from '../../spark/device/spark-identity-proof';
 import { SPARK_IDENTITY_PROOF_TITLE } from '../../spark/device/spark-identity-proof';
 import { bytesToHex, utf8ToBytes } from '../../util/bytes';
 import {
@@ -81,15 +82,20 @@ async function start(
   return { api, signers, session, states, signRequests };
 }
 
-function signedTexts(signers: ReturnType<typeof fakeSigners>): string[] {
-  return signers.sparkSigner.signMessage.mock.calls.map((call) => new TextDecoder().decode(call[0] as Uint8Array));
+/** The key ring signs the proof (`signSparkIdentityProof`); the spy shows what it was asked to sign. */
+let signProof: jest.SpiedFunction<typeof identityProof.signSparkIdentityProof>;
+
+function signedTexts(): string[] {
+  return signProof.mock.calls.map((call) => new TextDecoder().decode(call[1]));
 }
 
 beforeEach(() => {
   jest.useFakeTimers({ now: NOW });
+  signProof = jest.spyOn(identityProof, 'signSparkIdentityProof');
 });
 
 afterEach(() => {
+  signProof.mockRestore();
   jest.useRealTimers();
 });
 
@@ -102,7 +108,9 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
       { identityPublicKey: KAT_IDENTITY, purpose: 'session' },
       'tok',
     );
-    expect(signedTexts(signers)).toEqual([SESSION_MESSAGE]);
+    expect(signedTexts()).toEqual([SESSION_MESSAGE]);
+    // The key ring signs it: the SDK's signer is not asked.
+    expect(signers.sparkSigner.signMessage).not.toHaveBeenCalled();
     expect(api.sparkStartSession).toHaveBeenCalledTimes(1);
     expect(api.sparkStartSession).toHaveBeenCalledWith(
       {
@@ -115,7 +123,7 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
     // The challenge comes before the start, and the signature in between.
     const order = [
       api.sparkIdentityChallenge.mock.invocationCallOrder[0],
-      signers.sparkSigner.signMessage.mock.invocationCallOrder[0],
+      signProof.mock.invocationCallOrder[0],
       api.sparkStartSession.mock.invocationCallOrder[0],
     ];
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -125,7 +133,7 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
 
   it('proves again before every session start, with a fresh challenge', async () => {
     const second = 'ab'.repeat(32);
-    const { api, signers, session, signRequests } = await start({}, (fake) => {
+    const { api, session, signRequests } = await start({}, (fake) => {
       fake.sparkIdentityChallenge
         .mockImplementationOnce(identityChallenges())
         .mockImplementationOnce(identityChallenges(FAKE_ACCOUNT_ID, second));
@@ -141,7 +149,7 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
       FAKE_CHALLENGE,
       second,
     ]);
-    expect(signedTexts(signers)[1]).toBe(serverProofMessage('session', FAKE_ACCOUNT_ID, KAT_IDENTITY, second));
+    expect(signedTexts()[1]).toBe(serverProofMessage('session', FAKE_ACCOUNT_ID, KAT_IDENTITY, second));
     await session.disconnect();
   });
 
@@ -178,7 +186,7 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
     ['another purpose', (message: string) => message.replace('purpose: session', 'purpose: address')],
     ['a further line', (message: string) => `${message}\npurpose: address`],
   ])('signs nothing and stops when the challenge names %s', async (_label, change) => {
-    const { api, signers, session } = await start({}, (fake) => {
+    const { api, session } = await start({}, (fake) => {
       const honest = identityChallenges();
       fake.sparkIdentityChallenge.mockImplementation(
         async (request: { identityPublicKey: string; purpose: string }) => {
@@ -189,23 +197,23 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
     });
 
     expect(session.sessionState).toEqual({ status: 'stopped', attempt: 0, error: 'identity-challenge-invalid' });
-    expect(signers.sparkSigner.signMessage).not.toHaveBeenCalled();
+    expect(signProof).not.toHaveBeenCalled();
     expect(api.sparkStartSession).not.toHaveBeenCalled();
   });
 
   it('stops without asking anything when it was given no account id', async () => {
-    const { api, signers, session } = await start({ accountId: undefined });
+    const { api, session } = await start({ accountId: undefined });
 
     expect(session.sessionState).toEqual({ status: 'stopped', attempt: 0, error: 'account-missing' });
     expect(api.sparkIdentityChallenge).not.toHaveBeenCalled();
-    expect(signers.sparkSigner.signMessage).not.toHaveBeenCalled();
+    expect(signProof).not.toHaveBeenCalled();
     expect(api.sparkStartSession).not.toHaveBeenCalled();
   });
 
-  it('stops when the signer answers no signature of the message, and sends nothing', async () => {
+  it('stops when the signature does not verify against the identity key, and sends nothing', async () => {
     const api = fakeWalletApi();
     const signers = fakeSigners();
-    signers.sparkSigner.signMessage.mockResolvedValue({ bytes: [1, 2, 3] });
+    signProof.mockReturnValue(Uint8Array.from([1, 2, 3]));
     const session = new SparkDeviceSession({
       enabled: true,
       api,
@@ -217,6 +225,32 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
     await flush();
 
     expect(session.sessionState).toEqual({ status: 'stopped', attempt: 0, error: 'identity-proof-invalid' });
+    expect(api.sparkStartSession).not.toHaveBeenCalled();
+  });
+
+  it('stops as locked when the key ring was wiped before the proof could be signed', async () => {
+    const api = fakeWalletApi();
+    const keys = katKeys();
+    let release!: () => void;
+    const honest = identityChallenges();
+    api.sparkIdentityChallenge.mockImplementation(async (request: { identityPublicKey: string; purpose: string }) => {
+      await new Promise<void>((resolve) => (release = resolve));
+      return honest(request);
+    });
+    const session = new SparkDeviceSession({
+      enabled: true,
+      api,
+      loader: fakeLoader(fakeModule(fakeSigners())),
+      environment: { visible: () => true, online: () => true, subscribe: () => () => undefined },
+      accountId: FAKE_ACCOUNT_ID,
+    });
+    await session.connect(keys);
+    await flush();
+    keys.wipe();
+    release();
+    await flush();
+
+    expect(session.sessionState).toEqual({ status: 'stopped', attempt: 0, error: 'locked' });
     expect(api.sparkStartSession).not.toHaveBeenCalled();
   });
 
@@ -281,7 +315,7 @@ describe('SparkDeviceSession: the foreground flow is the only path to a proof si
     ],
   ])('refuses the sign request %s and signs nothing', async (_label, change) => {
     const { api, signers, session, signRequests } = await start();
-    signers.sparkSigner.signMessage.mockClear();
+    signProof.mockClear();
     const request = signRequest(change);
 
     await signRequests([request]);
@@ -291,6 +325,7 @@ describe('SparkDeviceSession: the foreground flow is the only path to a proof si
     for (const method of ['signMessage', 'signAuthenticationChallenge', 'prepareStaticDepositClaim']) {
       expect(signers.sparkSigner[method]).not.toHaveBeenCalled();
     }
+    expect(signProof).not.toHaveBeenCalled();
     await session.disconnect();
   });
 
@@ -303,7 +338,7 @@ describe('SparkDeviceSession: the foreground flow is the only path to a proof si
     expect(signers.sparkSigner.signAuthenticationChallenge).toHaveBeenCalledTimes(1);
     expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(request.id, expect.anything(), 'tok');
     // The only proof signature of this session is the one of its own start.
-    expect(signedTexts(signers)).toEqual([SESSION_MESSAGE]);
+    expect(signedTexts()).toEqual([SESSION_MESSAGE]);
     await session.disconnect();
   });
 });

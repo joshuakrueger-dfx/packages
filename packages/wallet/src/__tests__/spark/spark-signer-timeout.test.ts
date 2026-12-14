@@ -50,10 +50,9 @@ function never<T>(): Promise<T> {
   return new Promise<T>(() => undefined);
 }
 
-async function start(prepare: (signers: ReturnType<typeof fakeSigners>) => void = () => undefined) {
+async function start() {
   const api = fakeWalletApi();
   const signers = fakeSigners();
-  prepare(signers);
   const waiting: ((value: { requests: WalletSparkSignRequest[] }) => void)[] = [];
   api.sparkSignRequests.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
   const session = new SparkDeviceSession({
@@ -259,24 +258,5 @@ describe('SparkDeviceSession: a signer call that hangs', () => {
     await flush();
     await jest.advanceTimersByTimeAsync(SPARK_REQUEST_POLL_MS);
     expect(api.sparkSignSend).not.toHaveBeenCalled();
-  });
-
-  it('does not hang on the identity proof: the session start is given up and tried again', async () => {
-    const { api, signers, session } = await start((prepared) => {
-      prepared.sparkSigner.signMessage.mockReturnValueOnce(never());
-    });
-    expect(session.sessionState.status).toBe('starting');
-    expect(api.sparkStartSession).not.toHaveBeenCalled();
-
-    await jest.advanceTimersByTimeAsync(SPARK_SIGNER_CALL_TIMEOUT_MS);
-    await flush();
-    expect(session.sessionState).toEqual({ status: 'retrying', attempt: 1 });
-
-    // The next attempt signs the proof and runs.
-    await jest.advanceTimersByTimeAsync(60_000);
-    await flush();
-    expect(signers.sparkSigner.signMessage).toHaveBeenCalledTimes(2);
-    expect(api.sparkStartSession).toHaveBeenCalledTimes(1);
-    expect(session.sessionState.status).toBe('running');
   });
 });

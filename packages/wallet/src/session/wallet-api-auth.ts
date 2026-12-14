@@ -29,10 +29,12 @@ import type {
 } from '../passkey/ceremonies';
 import { normalizeWalletName } from '../passkey/wallet-name';
 import { SlotKey, deriveSlotKey } from '../encrypted-secret/encrypted-secret';
-import { SparkDeviceSigner } from '../spark/device/spark-device-signer';
-import type { SparkSdkLoaderLike } from '../spark/device/spark-device-signer';
-import { proveSparkIdentity, withSparkIdentityProof } from '../spark/device/spark-identity-proof';
-import { base64UrlDecode, base64UrlEncode, equalBytes, wipeBytes } from '../util/bytes';
+import {
+  proveSparkIdentity,
+  signSparkIdentityProof,
+  withSparkIdentityProof,
+} from '../spark/device/spark-identity-proof';
+import { base64UrlDecode, base64UrlEncode, bytesToHex, equalBytes, wipeBytes } from '../util/bytes';
 import { WalletError } from '../util/errors';
 import type { WalletState } from './passkey-auth';
 import { PasskeyRefusedError } from './passkey-auth';
@@ -47,11 +49,6 @@ export interface WalletApiAuthDeps {
   bitcoinNetwork?: BitcoinNetwork;
   /** Environments that may use regtest; default `DEFAULT_REGTEST_ENVS`. */
   regtestEnvs?: readonly WalletEnv[];
-  /**
-   * Loads the Breez SDK's signer module for the proof of the Spark identity, which a Spark address is stored with;
-   * default the shared loader. Used only while the spark family is on and a Spark address has to be stored.
-   */
-  sparkLoader?: SparkSdkLoaderLike;
 }
 
 /**
@@ -137,6 +134,16 @@ export class WalletApiAuth {
     return this.configRequest;
   }
 
+  /**
+   * The config of a sign-in: the families and the Spark network, checked. A sign-in fails closed on a Spark network
+   * this device refuses (`invalid-network` for an unknown value, `network-not-allowed` for regtest where the
+   * environment does not allow it), also while the spark family is off: it never goes on without Spark instead.
+   */
+  private async signInConfig(): Promise<{ families: WalletFamilies; sparkNetwork: SparkNetwork }> {
+    const { families, sparkNetwork } = await this.config(false);
+    return { families, sparkNetwork: this.checkedSparkNetwork(sparkNetwork) };
+  }
+
   private checkedSparkNetwork(network: unknown): SparkNetwork {
     return checkSparkNetwork(network, { env: this.deps.env, regtestEnvs: this.deps.regtestEnvs });
   }
@@ -181,7 +188,10 @@ export class WalletApiAuth {
   async register(params?: { walletName?: string; allowPassword?: boolean }): Promise<WalletApiAuthResult> {
     const walletName = params?.walletName === undefined ? undefined : normalizeWalletName(params.walletName);
     // In parallel: the WebAuthn call must still run inside the user gesture's activation window.
-    const [families, options] = await Promise.all([this.families(), this.deps.api.registerBegin()]);
+    const [{ families, sparkNetwork }, options] = await Promise.all([
+      this.signInConfig(),
+      this.deps.api.registerBegin(),
+    ]);
     this.checkRpId(options.rpId);
     if (options.rp?.id !== undefined) this.checkRpId(options.rp.id);
 
@@ -221,7 +231,7 @@ export class WalletApiAuth {
     // A password account: no seed on this device yet; the caller sets it up with PasswordWallet.create.
     if (created.prfOutput === undefined) return { ...session, families, state: 'locked', addresses: [] };
 
-    const keys = this.keysFromPrf(created.prfOutput);
+    const keys = this.keysFromPrf(created.prfOutput, sparkNetwork);
     const slotKey = await this.slotKeyOf(created.prfSecond, session.accountId, created.credentialId);
     // A recovered registration may be a session of an existing account: read what it holds first and, as in
     // login(), refuse to register anything when it holds an address of another seed.
@@ -250,12 +260,13 @@ export class WalletApiAuth {
    * or cached. 403 `WalletFeatureDisabled` or 404 from that route means a `prf` account.
    */
   async login(credentialId?: Uint8Array): Promise<WalletApiAuthResult> {
-    const familiesRequest = this.families();
-    familiesRequest.catch(() => undefined);
+    const configRequest = this.signInConfig();
+    configRequest.catch(() => undefined);
     const { session, assertion } = await this.authenticate(credentialId, false, true);
     let families: WalletFamilies;
+    let sparkNetwork: SparkNetwork;
     try {
-      families = await familiesRequest;
+      ({ families, sparkNetwork } = await configRequest);
     } catch (error) {
       wipeBytes(assertion.prfOutput, assertion.prfSecond);
       throw error;
@@ -278,7 +289,7 @@ export class WalletApiAuth {
       return { ...session, families, state: 'locked', addresses: [] };
     }
 
-    const keys = this.keysFromPrf(assertion.prfOutput);
+    const keys = this.keysFromPrf(assertion.prfOutput, sparkNetwork);
     const slotKey = await this.slotKeyOf(assertion.prfSecond, session.accountId, assertion.credentialId);
     const stored = await this.deps.api.addresses(session.token);
     if (this.foreignAddress(stored, keys)) {
@@ -307,7 +318,16 @@ export class WalletApiAuth {
       return { state: 'locked' };
     }
 
-    const keys = this.keysFromPrf(assertion.prfOutput);
+    // The ring carries the Spark network of wallet-api's config (loaded once per page load): without a network this
+    // device accepts, nothing is derived.
+    let sparkNetwork: SparkNetwork;
+    try {
+      sparkNetwork = await this.sparkNetwork();
+    } catch (error) {
+      wipeBytes(assertion.prfOutput, assertion.prfSecond);
+      throw error;
+    }
+    const keys = this.keysFromPrf(assertion.prfOutput, sparkNetwork);
     const state = this.matchesSeedCheck(keys, entry.seedCheckAddress) ? 'unlocked' : 'seed-mismatch';
     const slotKey =
       state === 'unlocked' && walletAccountId
@@ -611,8 +631,8 @@ export class WalletApiAuth {
 
   /**
    * Stores the Spark address with the proof that this device holds its identity key (wallet-api docs/spark-spike.md,
-   * section 9): a challenge for this account and the purpose `address`, signed by the Spark signer's `signMessage`.
-   * The signer is opened only for this (the spark family is on, or nothing is registered) and closed right after. A
+   * section 9): a challenge for this account and the purpose `address`, signed with the identity key of the key ring
+   * (`signSparkIdentityProof`). Nothing of the Breez SDK is loaded for it and nothing but wallet-api is called. A
    * proof wallet-api refuses as invalid is repeated once with a fresh challenge. Every failure, also a missing
    * account id (`spark-account-missing`) or a challenge that is not this device's
    * (`spark-identity-challenge-invalid`), is the `addressSyncError` of the flow; the session stays valid.
@@ -623,31 +643,20 @@ export class WalletApiAuth {
     keys: KeyRing,
     accountId: string | undefined,
   ): Promise<WalletAddress> {
-    const { api, env, regtestEnvs } = this.deps;
-    const signer = await SparkDeviceSigner.open({
-      enabled: true,
-      keys,
-      loader: this.deps.sparkLoader,
-      network: this.checkedSparkNetwork(this.configuredSparkNetwork),
-      env,
-      regtestEnvs,
-    });
-    try {
-      return await withSparkIdentityProof(
-        () =>
-          proveSparkIdentity({
-            api,
-            token,
-            accountId,
-            identityPublicKey: signer.identityPublicKey,
-            purpose: 'address',
-            sign: (message) => signer.call('spark', 'signMessage', [message]),
-          }),
-        (proof) => api.upsertAddress({ ...wanted, ...proof }, token),
-      );
-    } finally {
-      signer.close();
-    }
+    const { api } = this.deps;
+    const identityPublicKey = bytesToHex(keys.sparkIdentity().publicKey);
+    return withSparkIdentityProof(
+      () =>
+        proveSparkIdentity({
+          api,
+          token,
+          accountId,
+          identityPublicKey,
+          purpose: 'address',
+          sign: (message) => signSparkIdentityProof(keys, message),
+        }),
+      (proof) => api.upsertAddress({ ...wanted, ...proof }, token),
+    );
   }
 
   private localAddresses(keys: KeyRing, families: WalletFamilies): WalletUpsertAddressRequest[] {
@@ -716,20 +725,12 @@ export class WalletApiAuth {
 
   /**
    * The seed check address of an enabled family, preferring Bitcoin receive index 0, then EVM account 0, then the
-   * Spark identity on the network of the config. Undefined when no family is enabled, or only Spark on a network this
-   * environment may not use; nothing is derived then.
+   * Spark identity on the network of the config. Undefined when no family is enabled.
    */
   private seedCheckAddress(keys: KeyRing, families: WalletFamilies): string | undefined {
     if (families.bitcoin) return keys.bitcoinAddress(0, 0).address;
     if (families.evm) return keys.evm(0).address;
-    if (families.spark) {
-      try {
-        return this.sparkAddress(keys);
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
+    return families.spark ? this.sparkAddress(keys) : undefined;
   }
 
   /**
@@ -788,9 +789,11 @@ export class WalletApiAuth {
     }
   }
 
-  private keysFromPrf(prfOutput: Uint8Array): KeyRing {
+  /** The ring of a PRF output, on the wallet's Bitcoin network and `sparkNetwork` (already checked; default mainnet). */
+  private keysFromPrf(prfOutput: Uint8Array, sparkNetwork?: SparkNetwork): KeyRing {
     return KeyRing.fromMnemonic(mnemonicFromPrfV1(prfOutput), {
       bitcoinNetwork: this.bitcoinNetwork,
+      sparkNetwork,
       env: this.deps.env,
       regtestEnvs: this.deps.regtestEnvs,
     });

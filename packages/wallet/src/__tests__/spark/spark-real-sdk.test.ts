@@ -18,7 +18,11 @@ import { decideSignRequest } from '../../spark/device/spark-sign-policy';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { SparkSdkLoader } from '../../spark/loader';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '../../util/bytes';
-import { proveSparkIdentity, sparkIdentitySignatureHex } from '../../spark/device/spark-identity-proof';
+import {
+  proveSparkIdentity,
+  signSparkIdentityProof,
+  sparkIdentitySignatureHex,
+} from '../../spark/device/spark-identity-proof';
 import {
   FAKE_ACCOUNT_ID,
   FAKE_CHALLENGE,
@@ -183,8 +187,18 @@ describe('device signer with the real Breez SDK Spark', () => {
     expect(secp256k1.verify(hexToBytes(hex), sha256(bytes), identity, { lowS: true })).toBe(true);
     expect(secp256k1.verify(hexToBytes(hex), sha256(utf8ToBytes(`${message}\n`)), identity)).toBe(false);
     expect(katSignMessage(bytes)).toEqual(answer);
+    // What login and the session sign with, the key ring alone, are the very bytes of the real SDK signer.
+    expect(Array.from(signSparkIdentityProof(katKeys(), bytes))).toEqual(answer.bytes);
+    const viaKeyRing = await proveSparkIdentity({
+      api: { sparkIdentityChallenge: identityChallenges() },
+      accountId: FAKE_ACCOUNT_ID,
+      identityPublicKey: KAT.spark.identityPublicKey,
+      purpose: 'session',
+      sign: (text) => signSparkIdentityProof(katKeys(), text),
+    });
+    expect(viaKeyRing).toEqual({ challenge: FAKE_CHALLENGE, signature: KNOWN_PROOF_SIGNATURE });
 
-    // The whole foreground flow with the real signer gives the proof wallet-api would accept.
+    // The whole foreground flow with the real signer gives the same proof.
     const proof = await proveSparkIdentity({
       api: { sparkIdentityChallenge: identityChallenges() },
       accountId: FAKE_ACCOUNT_ID,
