@@ -69,6 +69,10 @@ export type SparkRefusalReason =
   | 'receiver-not-ssp'
   | 'token-invoice'
   | 'breez-path'
+  /** A FROST job asks for a version 2 adaptor signature; no flow of this stage makes one. */
+  | 'adaptor-v2'
+  /** A FROST job signs with another key than a leaf signing key (static deposit, HTLC preimage, identity, unknown). */
+  | 'frost-derivation'
   /** The bytes to sign contain the title of the identity proof. */
   | 'identity-proof'
   /** The bytes to sign are neither a `Uint8Array` nor an array of integers 0 to 255, so they cannot be checked. */
@@ -97,11 +101,35 @@ function isNodeId(value: unknown): boolean {
 }
 
 /**
- * An `ExternalFrostJob` the SDK's signer can read: SDK 0.28.3 requires the flag `adaptorV2` in every job and fails on
- * a job without it, so such a job is refused here before it reaches the signer.
+ * An `ExternalFrostJob` the SDK's signer can read: SDK 0.28.3 requires the flag `adaptorV2` and the key to sign with
+ * (`derivation`, an object with a `type`) in every job and fails on a job without them, so such a job is refused
+ * here before it reaches the signer.
  */
 function isFrostJob(value: unknown): value is SdkFrostJob {
-  return isRecord(value) && typeof value.adaptorV2 === 'boolean';
+  return (
+    isRecord(value) &&
+    typeof value.adaptorV2 === 'boolean' &&
+    isRecord(value.derivation) &&
+    typeof value.derivation.type === 'string'
+  );
+}
+
+/**
+ * What a FROST job may be (deny by default; anything not needed is refused):
+ *
+ * - `adaptorV2` false. The proxy signer of wallet-api's sync service answers `supportsAdaptorV2()` with false, and
+ *   the SDK sets the flag only for a signer that answers true (`services/swap.rs`), so no legitimate job carries it.
+ * - The derivation `signingLeaf` with the id of a leaf. In the SDK source of 0.28.3 every FROST job a flow builds
+ *   (deposit claim, transfer and claim, leaf swap, Lightning send and receive, renewal) signs with a leaf signing
+ *   key. `staticDeposit` belongs to static deposits, which are never signed here; no flow builds a job with
+ *   `htlcPreimage` or `identity`, and the SDK's own local signer refuses both. A derivation the client does not know
+ *   is refused as well.
+ */
+function frostJobRefusal(job: SdkFrostJob): SparkRefusalReason | undefined {
+  if (job.adaptorV2) return 'adaptor-v2';
+  const derivation = job.derivation as Record<string, unknown>;
+  if (derivation.type !== 'signingLeaf' || !isNodeId(derivation.leafId)) return 'frost-derivation';
+  return undefined;
 }
 
 /** Methods that are never signed on the device (spike sections 3 and 6.2). */
@@ -229,8 +257,13 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
       const ssp = (context.sspIdentityPublicKey ?? pinned)?.toLowerCase();
       return receiver === ssp ? ALLOW : refuse('policy', 'receiver-not-ssp');
     }
+    case 'signFrost': {
+      // Inside one of the bound jobs above (spike 6.2), and only what a flow of this stage needs.
+      const reason = (args[0] as SdkFrostJob[]).map(frostJobRefusal).find((found) => found !== undefined);
+      return reason ? refuse('policy', reason) : ALLOW;
+    }
     default:
-      // signFrost and signLeafRefundSpend: inside one of the bound jobs above (spike 6.2).
+      // signLeafRefundSpend: inside one of the bound jobs above (spike 6.2).
       return ALLOW;
   }
 }

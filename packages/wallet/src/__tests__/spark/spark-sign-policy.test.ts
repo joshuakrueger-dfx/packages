@@ -33,6 +33,9 @@ const JOBS = {
 type JobName = keyof typeof JOBS;
 const ALL_JOBS = Object.keys(JOBS) as JobName[];
 
+/** The only key a FROST job of this stage signs with: the signing key of a leaf. */
+const LEAF_KEY = { derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } } };
+
 /** Well-formed arguments of every Spark signer method. */
 const ARGS: Record<string, unknown[]> = {
   getIdentityPublicKey: [],
@@ -41,7 +44,7 @@ const ARGS: Record<string, unknown[]> = {
   signAuthenticationChallenge: [BYTES],
   signMessage: [BYTES],
   signLeafRefundSpend: [{ id: 'leaf' }, BYTES],
-  signFrost: [[{ sighash: [1], verifyingKey: [2], adaptorV2: false }]],
+  signFrost: [[{ ...LEAF_KEY, sighash: [1], verifyingKey: [2], adaptorV2: false }]],
   prepareTransfer: [{ transferId: 't', receiverPublicKey: SSP, leaves: [], operatorRecipients: [], threshold: 2 }],
   prepareClaim: [{ transferId: 't', leaves: [] }],
   prepareLightningReceive: [{ operatorRecipients: [], threshold: 2 }],
@@ -138,13 +141,48 @@ describe('Spark sign policy: details', () => {
   });
 
   it.each([
-    ['without an adaptor', [{ sighash: [1], adaptorV2: false }]],
-    ['with a version 1 adaptor', [{ sighash: [1], adaptorPublicKey: [2], adaptorV2: false }]],
-    ['with a version 2 adaptor', [{ sighash: [1], adaptorPublicKey: [2], adaptorV2: true }]],
+    ['without an adaptor', [{ ...LEAF_KEY, sighash: [1], adaptorV2: false }]],
+    ['with a version 1 adaptor', [{ ...LEAF_KEY, sighash: [1], adaptorPublicKey: [2], adaptorV2: false }]],
     ['in an empty list', []],
   ])('signs FROST jobs of SDK 0.28.3 %s inside a job of this device', (_label, jobs) => {
     for (const job of ALL_JOBS)
       expect(decideSignRequest(request(job, 'signFrost', [jobs]), context)).toEqual({ allow: true });
+  });
+
+  // Deny by default: what no flow of this stage needs is refused, in every job.
+  it.each([
+    ['a version 2 adaptor signature', { ...LEAF_KEY, adaptorPublicKey: [2], adaptorV2: true }, 'adaptor-v2'],
+    ['adaptorV2 without an adaptor key', { ...LEAF_KEY, adaptorV2: true }, 'adaptor-v2'],
+    [
+      'the static-deposit key',
+      { derivation: { type: 'staticDeposit', index: 0 }, adaptorV2: false },
+      'frost-derivation',
+    ],
+    ['the identity key', { derivation: { type: 'identity' }, adaptorV2: false }, 'frost-derivation'],
+    ['the HTLC preimage key', { derivation: { type: 'htlcPreimage' }, adaptorV2: false }, 'frost-derivation'],
+    ['a key this client does not know', { derivation: { type: 'recovery' }, adaptorV2: false }, 'frost-derivation'],
+    [
+      'another spelling of the leaf key',
+      { derivation: { type: 'SigningLeaf', leafId: { id: 'l' } }, adaptorV2: false },
+      'frost-derivation',
+    ],
+    ['a leaf key without a leaf', { derivation: { type: 'signingLeaf' }, adaptorV2: false }, 'frost-derivation'],
+    [
+      'a leaf key whose leaf is no id',
+      { derivation: { type: 'signingLeaf', leafId: 'leaf' }, adaptorV2: false },
+      'frost-derivation',
+    ],
+  ])('refuses a FROST job with %s, also next to a job that would be signed', (_label, job, reason) => {
+    const good = { ...LEAF_KEY, sighash: [1], adaptorV2: false };
+    for (const name of ALL_JOBS) {
+      for (const jobs of [[job], [good, job], [job, good]]) {
+        expect(decideSignRequest(request(name, 'signFrost', [jobs]), context)).toEqual({
+          allow: false,
+          code: 'policy',
+          reason,
+        });
+      }
+    }
   });
 
   it.each([
@@ -187,11 +225,28 @@ describe('Spark sign policy: details', () => {
     ['a refund spend without leaf', request('claim', 'signLeafRefundSpend', [BYTES, BYTES])],
     ['FROST jobs that are not objects', request('claim', 'signFrost', [[1]])],
     ['FROST jobs that are not a list', request('claim', 'signFrost', [{ adaptorV2: false }])],
-    ['a FROST job without adaptorV2 (SDK 0.27 form)', request('claim', 'signFrost', [[{ sighash: [1] }]])],
-    ['a FROST job whose adaptorV2 is no boolean', request('claim', 'signFrost', [[{ adaptorV2: 'false' }]])],
+    ['a FROST job without adaptorV2 (SDK 0.27 form)', request('claim', 'signFrost', [[{ ...LEAF_KEY, sighash: [1] }]])],
+    [
+      'a FROST job whose adaptorV2 is no boolean',
+      request('claim', 'signFrost', [[{ ...LEAF_KEY, adaptorV2: 'false' }]]),
+    ],
     [
       'FROST jobs of which one lacks adaptorV2',
-      request('send', 'signFrost', [[{ adaptorV2: false }, { adaptorPublicKey: [2] }]]),
+      request('send', 'signFrost', [
+        [
+          { ...LEAF_KEY, adaptorV2: false },
+          { ...LEAF_KEY, adaptorPublicKey: [2] },
+        ],
+      ]),
+    ],
+    ['a FROST job that names no key', request('claim', 'signFrost', [[{ sighash: [1], adaptorV2: false }]])],
+    [
+      'a FROST job whose key is a text',
+      request('claim', 'signFrost', [[{ derivation: 'signingLeaf', adaptorV2: false }]]),
+    ],
+    [
+      'a FROST job whose key has no type',
+      request('claim', 'signFrost', [[{ derivation: { leafId: { id: 'l' } }, adaptorV2: false }]]),
     ],
     ['a transfer without receiver', request('send', 'prepareTransfer', [{ transferId: 't' }])],
     ['a transfer with a non-byte receiver', request('send', 'prepareTransfer', [{ receiverPublicKey: [256] }])],

@@ -60,6 +60,14 @@ export const BREEZ_SIGNER_METHODS = [
   'hmacSha256',
 ] as const;
 
+/**
+ * How long one call of the SDK's signer may take. A signer call only computes, in milliseconds; a call that has not
+ * answered after this time hangs (for example on an argument the SDK cannot read) and is given up. The time is far
+ * below what wallet-api's sync service waits for an answer (60 s, 30 s for the operator login), so the device
+ * answers or refuses before the server gives up.
+ */
+export const SPARK_SIGNER_CALL_TIMEOUT_MS = 10_000;
+
 export type SparkSignerMethod = (typeof SPARK_SIGNER_METHODS)[number];
 export type BreezSignerMethod = (typeof BREEZ_SIGNER_METHODS)[number];
 export type SparkSignerKind = 'spark' | 'breez';
@@ -146,8 +154,17 @@ export class SparkDeviceSigner {
     return this.signers === undefined;
   }
 
-  /** Runs `method` of the `kind` signer with `args`. Only the SDK's signer methods are reachable. */
-  async call(kind: SparkSignerKind, method: string, args: readonly unknown[]): Promise<unknown> {
+  /**
+   * Runs `method` of the `kind` signer with `args`. Only the SDK's signer methods are reachable. A call that has not
+   * answered after `timeoutMs` (default {@link SPARK_SIGNER_CALL_TIMEOUT_MS}) throws `spark-signer-timeout`; whatever
+   * it answers later is dropped and reaches no caller.
+   */
+  async call(
+    kind: SparkSignerKind,
+    method: string,
+    args: readonly unknown[],
+    timeoutMs = SPARK_SIGNER_CALL_TIMEOUT_MS,
+  ): Promise<unknown> {
     const signers = this.signers;
     if (!signers) throw signerError('spark-signer-closed', 'The Spark signer is closed');
     if (!Object.prototype.hasOwnProperty.call(METHODS, kind) || !METHODS[kind].includes(method)) {
@@ -156,7 +173,23 @@ export class SparkDeviceSigner {
     const handle = signers[kind];
     const fn = handle[method];
     if (typeof fn !== 'function') throw signerError('spark-unknown-method', 'The SDK signer lacks this method');
-    return (fn as (...rest: unknown[]) => Promise<unknown>).apply(handle, [...args]);
+    return new Promise<unknown>((resolve, reject) => {
+      // Once the timer has fired, the promise is settled: a late answer or error of the call changes nothing.
+      const timer = setTimeout(
+        () => reject(signerError('spark-signer-timeout', 'The Spark signer did not answer in time')),
+        timeoutMs,
+      );
+      const settle = (done: () => void) => {
+        clearTimeout(timer);
+        done();
+      };
+      Promise.resolve()
+        .then(() => (fn as (...rest: unknown[]) => unknown).apply(handle, [...args]))
+        .then(
+          (value) => settle(() => resolve(value)),
+          (error: unknown) => settle(() => reject(error)),
+        );
+    });
   }
 
   /** Signs a transfer the device checked before (`checkSparkSend`). */
