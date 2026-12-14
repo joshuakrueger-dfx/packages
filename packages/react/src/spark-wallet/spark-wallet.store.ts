@@ -248,6 +248,9 @@ function sessionView(state: SparkWalletSessionState): SparkWalletSessionView {
   return { status: state.status, attempt: state.attempt, ...(state.error ? { stopReason: state.error } : {}) };
 }
 
+/** The errors whose `sendId` is a send that is on its way and can be followed. */
+const OPEN_SEND_CODES: readonly string[] = ['spark-send-open', 'SparkInvoiceSendOpen'];
+
 /** What the app can show of an error: its code and, where wallet-api or the device names them, the details. */
 function failureOf(error: unknown): SparkWalletFailure {
   const fields = (typeof error === 'object' && error !== null ? error : {}) as Record<string, unknown>;
@@ -257,7 +260,8 @@ function failureOf(error: unknown): SparkWalletFailure {
     ...(typeof mismatch === 'string' ? { detail: mismatch } : {}),
     ...(typeof userMessage === 'string' ? { userMessage } : {}),
     ...(typeof retryable === 'boolean' ? { retryable } : {}),
-    ...(typeof sendId === 'string' ? { openSendId: sendId } : {}),
+    // Only the two errors that name a send on its way; other errors carry the id of their own, closed send.
+    ...(typeof sendId === 'string' && OPEN_SEND_CODES.includes(code as string) ? { openSendId: sendId } : {}),
   };
 }
 

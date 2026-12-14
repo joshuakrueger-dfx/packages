@@ -386,6 +386,8 @@ export {
   SparkSendOpenError,
   SparkSendTooLargeError,
   SparkFeeIncreasedError,
+  SparkSendRateLimitedError,
+  SparkSendGoneError,
   isSparkAnswerTooLarge,
   sparkSendResult,
 } from './spark/device/spark-device-session';

@@ -293,6 +293,19 @@ seed, and only as ciphertext (section "Imported seeds").
   the same id (the session does that itself, `SPARK_SEND_CREATE_ATTEMPTS` times), and a `send` repeated with the id
   after a failure or a reload takes the send up where it stands: prepared again, checked and confirmed while it is
   unsigned, only followed once it is signed. It is never signed twice.
+- **Two ends wallet-api defines, each with its own code:**
+  - **429 on `POST send`:** creating a send takes from the budget of the destination check (60 requests per account
+    and minute for both together). The request after the last one answers 429 `DestinationRateLimited`, and `send`
+    throws `SparkSendRateLimitedError` (code `spark-send-rate-limited`, `retryable` true, wallet-api's `userMessage`
+    when it sends one, and the `clientRequestId` of the intent). wallet-api stored nothing and nothing was signed;
+    the session does not repeat the request. The same intent can be sent again a little later with the same id.
+  - **A send that is no longer stored:** wallet-api removes a send 30 days after it became final (`published`,
+    `failed`, `refused`, `expired`); a send that is not final is never removed. After that `GET send/:id` and the
+    other routes of the send answer 404 `SparkRequestNotFound`, and `readSend`, `followSend`, `renewSend` and
+    `declineSend` throw `SparkSendGoneError` (code `spark-send-gone`, `gone` the id). It is never an open payment;
+    the payment of a published send stays in `payments()`. Its `clientRequestId` is free again from then on: a
+    request with it stores a new send. So repeat a payment intent only while its send is known (an answer of this
+    session, or a row of `sends()`), never an id kept for more than 30 days.
 - **Amount in fiat:** with `amountFiat: { amount: '10.50', currency: 'chf' | 'eur' | 'usd' }` instead of `amountSats`
   wallet-api converts once at its current price. The sats exist only when the send is prepared, so the device checks
   the quote then (`checkSparkFiatQuote`: the send carries the fiat amount the user entered, a price of that currency,

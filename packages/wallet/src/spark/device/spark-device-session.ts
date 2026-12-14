@@ -229,6 +229,41 @@ export class SparkFeeIncreasedError extends WalletError {
   }
 }
 
+/**
+ * `POST send` answered 429 `DestinationRateLimited`: the account used its requests of the last minute (60, shared
+ * between creating a send and the destination check). wallet-api stored nothing and nothing was signed. The same
+ * payment intent can be sent again a little later, with the same `clientRequestId`; `send` does not repeat it by
+ * itself. `cause` is wallet-api's refusal, `userMessage` its sentence for the user when it sends one.
+ */
+export class SparkSendRateLimitedError extends WalletError {
+  readonly retryable = true;
+  readonly userMessage?: string;
+
+  constructor(
+    readonly clientRequestId: string,
+    cause: unknown,
+  ) {
+    super('spark-send-rate-limited', 'Too many payment requests in the last minute; try again shortly', { cause });
+    const userMessage = (cause as { userMessage?: unknown } | null)?.userMessage;
+    if (typeof userMessage === 'string') this.userMessage = userMessage;
+  }
+}
+
+/**
+ * wallet-api no longer stores this send (404 `SparkRequestNotFound`): it removes a send 30 days after it became
+ * final (`published`, `failed`, `refused`, `expired`), and an id it never stored answers the same. There is nothing
+ * to read, follow, renew or decline. A send that is not final is never removed, so this is never an open payment;
+ * the payment of a published send stays in the history list (`payments()`). `gone` is the id that was asked for.
+ */
+export class SparkSendGoneError extends WalletError {
+  constructor(
+    readonly gone: string,
+    cause: unknown,
+  ) {
+    super('spark-send-gone', 'This send is no longer stored; a published payment is in the history list', { cause });
+  }
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A send the device has signed or wallet-api holds a signature of: it is never renewed, declined or signed again. */
@@ -513,7 +548,20 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   async declineSend(id: string): Promise<WalletSparkSend> {
     this.confirmedSends.delete(id);
-    return this.options.api.sparkRefuseSend(id, { code: 'user-declined' }, this.options.token);
+    return this.stored(id, () => this.options.api.sparkRefuseSend(id, { code: 'user-declined' }, this.options.token));
+  }
+
+  /**
+   * A call on a send by its id. wallet-api removes a send 30 days after it became final; from then on its routes
+   * answer 404 `SparkRequestNotFound`, which ends here with {@link SparkSendGoneError}.
+   */
+  private async stored<T>(id: string, call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (error) {
+      if (codeOf(error) === 'SparkRequestNotFound') throw new SparkSendGoneError(id, error);
+      throw error;
+    }
   }
 
   /**
@@ -732,7 +780,7 @@ export class SparkDeviceSession implements SparkWalletSession {
 
   /** Reads a send by its id, for example after a reload; signs and changes nothing. */
   async readSend(id: string): Promise<SparkSendResult> {
-    return sparkSendResult(await this.options.api.sparkSend(id, this.options.token));
+    return sparkSendResult(await this.stored(id, () => this.options.api.sparkSend(id, this.options.token)));
   }
 
   /**
@@ -741,7 +789,8 @@ export class SparkDeviceSession implements SparkWalletSession {
    * an earlier page load is not bound to this session, so sign requests of it stay refused.
    */
   async followSend(id: string, options: { timeoutMs?: number } = {}): Promise<SparkSendResult> {
-    return this.follow(await this.options.api.sparkSend(id, this.options.token), options.timeoutMs);
+    const first = await this.stored(id, () => this.options.api.sparkSend(id, this.options.token));
+    return this.stored(id, () => this.follow(first, options.timeoutMs));
   }
 
   /**
@@ -749,7 +798,7 @@ export class SparkDeviceSession implements SparkWalletSession {
    * `send` and the request id of its payment intent; the new package is checked and confirmed there.
    */
   async renewSend(id: string): Promise<WalletSparkSend> {
-    return this.options.api.sparkRenewSend(id, this.options.token);
+    return this.stored(id, () => this.options.api.sparkRenewSend(id, this.options.token));
   }
 
   /** Reads what the user asked for and fixes the request id of this payment intent. Throws before anything is sent. */
@@ -813,6 +862,11 @@ export class SparkDeviceSession implements SparkWalletSession {
           if (isSigned(open)) throw new SparkSendOpenError(open.id);
           remember(this.confirmedSends, open.id, true);
           return open.status === 'requested' ? open : await api.sparkRenewSend(open.id, token);
+        }
+        // 429: the account used the requests of this minute (the budget `POST send` shares with the destination
+        // check). wallet-api stored nothing; the request is not repeated here.
+        if (codeOf(error) === 'DestinationRateLimited') {
+          throw new SparkSendRateLimitedError(intent.clientRequestId, error);
         }
         if (!isLostAnswer(error) || attempt >= SPARK_SEND_CREATE_ATTEMPTS) throw error;
         await wait(SPARK_REQUEST_POLL_MS);

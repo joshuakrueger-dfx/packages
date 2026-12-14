@@ -93,6 +93,13 @@ switchElement.onclick = () => void wallet.setPasskeyBeforePayment(true);
     nothing is signed, and `retrySend()` starts the same payment again. `payment-confirmation-restart` means the
     account asks for the passkey and the send was closed without it (the setting was switched on meanwhile): nothing
     was sent, and `retrySend()` starts the payment again as a new intent, which asks the passkey first.
+- **Codes of a send that ended `failed`, next to those above:** `spark-send-rate-limited` (wallet-api answered 429:
+  the account used its requests of this minute; `retryable` is true, `userMessage` is wallet-api's sentence, and
+  `retrySend()` sends the same intent again later); `spark-send-gone` (`followSend(sendId)` for a send wallet-api no
+  longer stores: it removes a send 30 days after it became final; nothing is open, a published payment is in
+  `payments`); `spark-send-not-open` (`resumeSend(sendId)` for a send that is not in `sends.open`).
+  `openSendId` is set only for `spark-send-open` and `SparkInvoiceSendOpen`, the two errors that name a send on its
+  way.
 - **Paying a checked destination:** `sendDestination(entered?)` pays `destination.destination` with the amount its
   answer fixes (`amountSource`, owner decision of 2026-12-11): `invoice` sends no amount (the invoice fixes it; a
   differing `uriAmountSats` is only shown), `uri` sends the amount of the BIP-21 URI for an invoice without an amount
