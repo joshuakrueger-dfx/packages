@@ -179,6 +179,7 @@ export type {
   BitcoinFeeRateBound,
   BitcoinSendOptions,
   BitcoinSendKeyOptions,
+  BitcoinSendPasskeyPrompt,
   BitcoinSendSignerOptions,
   BitcoinSendParams,
   BitcoinSendResult,
@@ -355,6 +356,8 @@ export type { SparkDestination, SparkSendConfirmation, SparkSendMismatch } from 
 export {
   SPARK_POLL_WAIT_SECONDS,
   SPARK_DEFER_MS,
+  SPARK_RECEIVE_FOLLOW_MS,
+  SPARK_RECEIVE_FOLLOW_GRACE_MS,
   SPARK_SIGN_ANSWER_MARGIN_MS,
   SPARK_REQUEST_POLL_MS,
   SPARK_RECEIVE_TIMEOUT_MS,

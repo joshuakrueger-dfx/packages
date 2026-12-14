@@ -1,5 +1,7 @@
 import type {
+  SparkWalletFollowReceiveOptions,
   SparkWalletPreparedSend,
+  SparkWalletReceiveResult,
   SparkWalletSendDecision,
   SparkWalletSendOptions,
   SparkWalletSendOutcome,
@@ -19,6 +21,8 @@ import type {
   WalletSparkReceive,
   WalletSparkRefusalCode,
   WalletSparkSend,
+  WalletSparkSends,
+  WalletSparkSendsQuery,
   WalletSparkSignRequest,
   WalletSparkState,
 } from '@dfx.swiss/core';
@@ -56,6 +60,16 @@ import { decideSignRequest, StartedReceive } from './spark-sign-policy';
 export const SPARK_POLL_WAIT_SECONDS = 25;
 /** Pause before a request held back while this device is still creating its receive or send is read again. */
 export const SPARK_DEFER_MS = 250;
+/**
+ * How often a receive that waits for its payment is read. wallet-api's sync service stores an incoming payment with
+ * its next sync (every 30 s while the session is live), so a shorter interval shows nothing sooner.
+ */
+export const SPARK_RECEIVE_FOLLOW_MS = 5_000;
+/**
+ * How long after the expiry of its invoice a receive is still read: a payment that arrived just before the expiry is
+ * stored with the next sync.
+ */
+export const SPARK_RECEIVE_FOLLOW_GRACE_MS = 60_000;
 /** Time kept free before a sign request expires, for its answer to reach wallet-api. */
 export const SPARK_SIGN_ANSWER_MARGIN_MS = 2_000;
 /** Interval at which a receive or send request is read again while the sync service works on it. */
@@ -282,7 +296,8 @@ export class SparkDeviceSession implements SparkWalletSession {
   private wake?: () => void;
   private creating = 0;
   private readonly receives = new Map<string, StartedReceive>();
-  private readonly sends = new Map<string, true>();
+  /** Sends the user confirmed in this session; only their sign requests are answered. */
+  private readonly confirmedSends = new Map<string, true>();
 
   /** The Spark network of this session, checked against the environment of the build. */
   readonly network: SparkNetwork;
@@ -365,6 +380,60 @@ export class SparkDeviceSession implements SparkWalletSession {
   }
 
   /**
+   * Follows a BOLT11 receive until it is paid: reads `GET receive/:id` every `intervalMs` (default
+   * {@link SPARK_RECEIVE_FOLLOW_MS}) and answers `paid` once wallet-api reports the payment, `expired` once the
+   * invoice has run out and a read after {@link SPARK_RECEIVE_FOLLOW_GRACE_MS} still shows it unpaid, `stopped` when
+   * `options.stopped()` says so, and `none` at once for what cannot be followed (a Spark address, a receive that is
+   * not ready, a wallet-api that does not answer `paid`). Like the session it reads nothing while the page is hidden
+   * or offline. It only reads; a read that did not arrive is asked again.
+   */
+  async followReceive(id: string, options: SparkWalletFollowReceiveOptions = {}): Promise<SparkWalletReceiveResult> {
+    const { api, token } = this.options;
+    const interval = options.intervalMs ?? SPARK_RECEIVE_FOLLOW_MS;
+    let receive = await api.sparkReceive(id, token);
+    let readAt = this.now();
+    options.onUpdate?.(receive);
+    for (;;) {
+      if (receive.paid === true) return { receive, outcome: 'paid' };
+      const expiry = Date.parse(receive.invoiceExpiresAt ?? '');
+      if (receive.status !== 'ready' || receive.paid !== false || !Number.isFinite(expiry)) {
+        return { receive, outcome: 'none' };
+      }
+      if (readAt >= expiry + SPARK_RECEIVE_FOLLOW_GRACE_MS) return { receive, outcome: 'expired' };
+      await wait(interval);
+      if (options.stopped?.()) return { receive, outcome: 'stopped' };
+      if (!this.environment.visible() || !this.environment.online()) continue;
+      try {
+        receive = await api.sparkReceive(id, token);
+      } catch (error) {
+        if (!isLostAnswer(error)) throw error;
+        continue;
+      }
+      readAt = this.now();
+      options.onUpdate?.(receive);
+    }
+  }
+
+  /**
+   * The sends wallet-api lists for the account (`GET sends`): those that are not final and, unless `open` is true,
+   * those that became final in the last 24 hours. This list, not a storage of the device, says which payments are
+   * unfinished after a reload: `sparkSendResume(row)` of `@dfx.swiss/core` names what to do with each.
+   */
+  sends(query: WalletSparkSendsQuery = {}): Promise<WalletSparkSends> {
+    return this.options.api.sparkSends(query, this.options.token);
+  }
+
+  /**
+   * The user declines a prepared send that is not signed, for example one of {@link sends} after a reload: it is
+   * closed as refused with `user-declined` (`POST send/:id/refusal`) and nothing more is signed for it here.
+   * wallet-api refuses this for a send that is not `prepared` (409 `SparkRequestClosed`).
+   */
+  async declineSend(id: string): Promise<WalletSparkSend> {
+    this.confirmedSends.delete(id);
+    return this.options.api.sparkRefuseSend(id, { code: 'user-declined' }, this.options.token);
+  }
+
+  /**
    * Sends to a destination the user confirmed on this device: creates the send (or takes up the send of this
    * `clientRequestId`), waits until the sync service has prepared it, checks the package (`checkSparkSend`, and for an
    * amount in fiat `checkSparkFiatQuote`), lets the user confirm amount and fee, signs the transfer, posts the
@@ -432,7 +501,7 @@ export class SparkDeviceSession implements SparkWalletSession {
             continue;
           }
           // Failed or refused before any signature: closed; a new payment needs a new request id.
-          this.sends.delete(row.id);
+          this.confirmedSends.delete(row.id);
           return sparkSendResult(row);
         }
 
@@ -545,7 +614,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       // Nothing more is signed for a send that failed its check, was declined or could not be signed. A send whose
       // transfer is signed stays bound even if posting the signature failed: wallet-api may have stored it.
       if (!signedTransfer) {
-        this.sends.delete(row.id);
+        this.confirmedSends.delete(row.id);
         // A prepared send this device will not sign is closed at once, so it does not count as open until it expires.
         if (row.status === 'prepared') await this.refuseSend(row.id, error);
       }
@@ -625,7 +694,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     for (let attempt = 1; ; attempt++) {
       try {
         const created = await api.sparkCreateSend(body, token);
-        remember(this.sends, created.id, true);
+        remember(this.confirmedSends, created.id, true);
         return created;
       } catch (error) {
         const sendId = (error as { sendId?: unknown } | null)?.sendId;
@@ -634,7 +703,7 @@ export class SparkDeviceSession implements SparkWalletSession {
           // Another destination cannot hold this invoice; such an answer is not taken up.
           if (open.destination !== text) throw error;
           if (isSigned(open)) throw new SparkSendOpenError(open.id);
-          remember(this.sends, open.id, true);
+          remember(this.confirmedSends, open.id, true);
           return open.status === 'requested' ? open : await api.sparkRenewSend(open.id, token);
         }
         if (!isLostAnswer(error) || attempt >= SPARK_SEND_CREATE_ATTEMPTS) throw error;
@@ -809,7 +878,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     }
     const decision = decideSignRequest(
       { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args },
-      { receives: this.receives, sends: this.sends, network: this.network },
+      { receives: this.receives, sends: this.confirmedSends, network: this.network },
     );
     if (!decision.allow) {
       if (decision.reason === 'unbound-job' && this.creating > 0) return true;
