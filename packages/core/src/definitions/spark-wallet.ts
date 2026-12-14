@@ -96,7 +96,22 @@ export interface SparkWalletPreparedSend {
  */
 export type SparkWalletSendDecision = boolean | 'renew';
 
-export type SparkWalletSendStage = 'creating' | 'preparing' | 'confirming' | 'signing' | 'following';
+/**
+ * `verifying`: the user confirmed, and the account's setting "passkey before every payment" is on: the passkey prompt
+ * is open. The device signs only after the authenticator answered.
+ */
+export type SparkWalletSendStage = 'creating' | 'preparing' | 'confirming' | 'verifying' | 'signing' | 'following';
+
+/**
+ * "Passkey before every payment" as a screen uses it: reading the account's setting and changing it, which needs a
+ * passkey assertion in both directions. `PaymentConfirmation` of `@dfx.swiss/wallet` implements it.
+ */
+export interface WalletPaymentConfirmationControl {
+  /** The setting as wallet-api holds it now; `false` while the feature is off. */
+  setting(): Promise<boolean>;
+  /** Asks the passkey and stores the new value; answers the value wallet-api stored. */
+  change(passkeyBeforePayment: boolean): Promise<boolean>;
+}
 
 export interface SparkWalletSendProgress {
   stage: SparkWalletSendStage;
