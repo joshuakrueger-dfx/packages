@@ -17,6 +17,7 @@ import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { BOLT11_250K, BOLT11_DONATION } from './bolt11-vectors';
 import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -125,6 +126,7 @@ async function start() {
   const signers = fakeSigners();
   api.sparkSignRequests.mockImplementation(() => new Promise(() => undefined));
   const session = new SparkDeviceSession({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     enabled: true,
     api,
     loader: fakeLoader(fakeModule(signers)),

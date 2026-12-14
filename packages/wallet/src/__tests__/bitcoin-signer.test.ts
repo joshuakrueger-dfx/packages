@@ -24,6 +24,7 @@ import type { BitcoinPsbtSigner, PreparedBitcoinSend } from '../index';
 import { hash160 } from '../derivation/bitcoin-keys';
 import { bitcoinOutputScript } from '../signing/bitcoin-psbt';
 import { FOREIGN_SCRIPT, fundingTransaction } from './bitcoin-funding';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../session/payment-confirmation';
 
 const ABANDON = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const DESTINATION = 'bcrt1p8wpt9v4frpf3tkn0srd97pksgsxc5hs52lafxwru9kgeephvs7rqjeprhg';
@@ -467,7 +468,14 @@ describe('BitcoinSend with an account and a signer', () => {
         return partiallySigned(args[0]);
       },
     };
-    const send = new BitcoinSend({ api, account: ACCOUNT, signer, token: 't', now: NOW });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account: ACCOUNT,
+      signer,
+      token: 't',
+      now: NOW,
+    });
     expect(send.blockchain).toBe('BitcoinRegtest');
     const result = await send.send(PARAMS, () => true);
     expect(result.txid).toBe(prepare.txid);
@@ -492,7 +500,13 @@ describe('BitcoinSend with an account and a signer', () => {
     const own = RING.bitcoinAddress(0, 5).address;
     const prepare = prepareAnswer({ to: own });
     const { api, bitcoinSubmit, bitcoinPrepare } = fakeApi(prepare);
-    const send = new BitcoinSend({ api, account: ACCOUNT, signer: new KeyRingPsbtSigner(RING), now: NOW });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account: ACCOUNT,
+      signer: new KeyRingPsbtSigner(RING),
+      now: NOW,
+    });
     const result = await send.send({ ...PARAMS, destination: own, allowOwnDestination: true }, () => true);
     expect(result.txid).toBe(prepare.txid);
     expect(bitcoinSubmit).toHaveBeenCalled();
@@ -504,6 +518,7 @@ describe('BitcoinSend with an account and a signer', () => {
     const { api, bitcoinSubmit, bitcoinCancelPrepare } = fakeApi(prepare);
     const refused = new Error('The user rejected the payment on the device');
     const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       api,
       account: ACCOUNT,
       signer: { signPsbt: jest.fn().mockRejectedValue(refused) },
@@ -518,7 +533,13 @@ describe('BitcoinSend with an account and a signer', () => {
   it('signs through the key ring signer as one implementation of the interface', async () => {
     const prepare = prepareAnswer();
     const { api } = fakeApi(prepare);
-    const send = new BitcoinSend({ api, account: ACCOUNT, signer: new KeyRingPsbtSigner(RING), now: NOW });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account: ACCOUNT,
+      signer: new KeyRingPsbtSigner(RING),
+      now: NOW,
+    });
     const prepared = await send.prepare(PARAMS);
     const signed = await send.signAsync(prepared);
     expect(signed.hex).toBe(signBitcoinPsbt(RING, prepare.psbt).hex);
@@ -529,7 +550,13 @@ describe('BitcoinSend with an account and a signer', () => {
     const prepare = prepareAnswer({ edit: dropDerivations });
     const { api } = fakeApi(prepare);
     const signPsbt = jest.fn();
-    const send = new BitcoinSend({ api, account: ACCOUNT, signer: { signPsbt }, now: NOW });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account: ACCOUNT,
+      signer: { signPsbt },
+      now: NOW,
+    });
     await expect(send.send(PARAMS, () => true)).rejects.toMatchObject({ code: 'missing-derivation' });
     expect(signPsbt).not.toHaveBeenCalled();
   });
@@ -537,14 +564,25 @@ describe('BitcoinSend with an account and a signer', () => {
   it('refuses a signed transaction whose txid is not the prepared one', async () => {
     const prepare = { ...prepareAnswer(), txid: 'ab'.repeat(32) };
     const { api, bitcoinSubmit } = fakeApi(prepare);
-    const send = new BitcoinSend({ api, account: ACCOUNT, signer: new KeyRingPsbtSigner(RING), now: NOW });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account: ACCOUNT,
+      signer: new KeyRingPsbtSigner(RING),
+      now: NOW,
+    });
     await expect(send.send(PARAMS, () => true)).rejects.toMatchObject({ code: 'txid-mismatch' });
     expect(bitcoinSubmit).not.toHaveBeenCalled();
   });
 
   it('derives the receive addresses of the account', async () => {
     const { api, bitcoinAccount } = fakeApi(prepareAnswer());
-    const send = new BitcoinSend({ api, account: ACCOUNT, signer: new KeyRingPsbtSigner(RING) });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account: ACCOUNT,
+      signer: new KeyRingPsbtSigner(RING),
+    });
     await send.receiveAccount();
     const [, request] = bitcoinAccount.mock.calls[0];
     expect(request.receiveAddresses[1]).toBe(RECEIVE1);
@@ -553,7 +591,7 @@ describe('BitcoinSend with an account and a signer', () => {
   it('signAsync with keys signs as sign() does', async () => {
     const prepare = prepareAnswer();
     const { api } = fakeApi(prepare);
-    const send = new BitcoinSend({ api, keys: ring(), now: NOW });
+    const send = new BitcoinSend({ paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED, api, keys: ring(), now: NOW });
     const prepared: PreparedBitcoinSend = await send.prepare(PARAMS);
     expect((await send.signAsync(prepared)).hex).toBe(send.sign(prepared).hex);
   });
@@ -561,9 +599,21 @@ describe('BitcoinSend with an account and a signer', () => {
   it('needs keys, or an account and a signer', () => {
     const { api } = fakeApi(prepareAnswer());
     const invalid = expect.objectContaining({ code: 'invalid-options' });
-    expect(() => new BitcoinSend({ api } as never)).toThrow(invalid);
-    expect(() => new BitcoinSend({ api, account: ACCOUNT } as never)).toThrow(invalid);
-    expect(() => new BitcoinSend({ api, account: ACCOUNT, signer: {} } as never)).toThrow(invalid);
+    expect(() => new BitcoinSend({ paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED, api } as never)).toThrow(
+      invalid,
+    );
+    expect(
+      () => new BitcoinSend({ paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED, api, account: ACCOUNT } as never),
+    ).toThrow(invalid);
+    expect(
+      () =>
+        new BitcoinSend({
+          paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+          api,
+          account: ACCOUNT,
+          signer: {},
+        } as never),
+    ).toThrow(invalid);
   });
 });
 

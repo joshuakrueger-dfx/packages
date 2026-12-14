@@ -278,11 +278,11 @@ seed, and only as ciphertext (section "Imported seeds").
   `amountSat`, `feeSat`, `totalSat`, `amountFiat` and `rate`. The user confirms the sats: the device signs only a
   package with exactly the amount and fee it showed, never a total above it, and not above `maxTotalSats` when one
   was given. An invoice with its own amount takes no fiat amount.
-- **Confirmation:** `confirm(prepared)` is the confirmation of a send. It answers `true` (sign), `false`
-  (decline) or `'renew'` (ask wallet-api for a current package and confirm that one). With the option
-  `paymentConfirmation` and the account's setting "passkey before every payment" on, the passkey is asked after it and
-  before the device signs (stage `verifying`), see
-  [Passkey before every payment](#passkey-before-every-payment).
+- **Confirmation:** `confirm(prepared, approval)` is the confirmation of a send. It answers `true` (sign),
+  `false` (decline) or `'renew'` (ask wallet-api for a current package and confirm that one). The handler of the
+  confirming click calls `approval.approve()` first: while the account's setting "passkey before every payment" is on
+  (`approval.passkeyRequired`), that opens the passkey prompt inside the click, and the device signs only after the
+  authenticator answered (stage `verifying`), see [Passkey before every payment](#passkey-before-every-payment).
 - **Renewal:** a package that ran out before the signature (before or while the user decided, or on the way: 410
   `SparkRequestExpired`), a send that expired unsigned, and an unsigned send that already holds the invoice (409
   `SparkInvoiceSendOpen` with `sendId`) are renewed with `POST send/:id/renew` and go through prepare, check and
@@ -781,72 +781,114 @@ assertion made for exactly that payment, and this package asks for it before the
 screen.
 
 ```typescript
-import { BitcoinSend, PaymentConfirmation, SparkDeviceSession } from '@dfx.swiss/wallet';
+import {
+  BitcoinSend,
+  PAYMENT_CONFIRMATION_DISABLED,
+  PaymentConfirmation,
+  SparkDeviceSession,
+} from '@dfx.swiss/wallet';
 
+// The option is required. An app that offers the feature:
 const paymentConfirmation = new PaymentConfirmation({
   api: api.wallet,
   token,
   ceremonies, // the PasskeyCeremonies of the login
   enabled: config.features?.paymentConfirmation, // false: the setting is off, nothing is read
 });
-
-await paymentConfirmation.setting(); // false | true, read from wallet-api
-await paymentConfirmation.change(true); // asks the passkey (in both directions) and answers the stored value
+// An app whose feature is off says so explicitly:
+// const paymentConfirmation = PAYMENT_CONFIRMATION_DISABLED;
 
 const send = new BitcoinSend({ api: api.wallet, keys, token, paymentConfirmation });
 const spark = new SparkDeviceSession({ enabled, api: api.wallet, token, accountId, network, env, paymentConfirmation });
+
+// A payment: the confirm callback gets what to show and the approval of this payment.
+await send.send(params, (prepared, approval) => {
+  showReview(prepared.summary, { passkey: approval.passkeyRequired });
+  return new Promise<boolean>((resolve) => {
+    confirmButton.onclick = () => {
+      approval.approve(); // FIRST statement of the click handler, nothing awaited before it: opens the passkey prompt
+      resolve(true);
+    };
+    declineButton.onclick = () => resolve(false);
+  });
+});
+
+// The setting: read it, prepare a change when its row is shown, change it in the click.
+await paymentConfirmation.setting(); // false | true, read from wallet-api
+const change = await paymentConfirmation.prepareChange(); // fetches the challenge; lives until change.expiresAt
+switchElement.onclick = () => void change.change(true); // opens the passkey prompt at once, then stores the value
 ```
 
-- **Without the option nothing changes:** a `BitcoinSend` or `SparkDeviceSession` without `paymentConfirmation` reads
-  and asks nothing. If the account's setting is on, wallet-api then refuses the payment with 403
-  `PaymentConfirmationRequired` (`isPaymentConfirmationRequired(error)`), and nothing is sent. An app that offers the
-  setting gives every payment object the option.
+Three rules, owner decision E6 of 2026-12-14:
+
+- **The passkey prompt starts in the click.** Safari opens a passkey prompt only inside the user's gesture: between
+  the click and `navigator.credentials.get` there must be no `await`, no request and no timer. So everything
+  asynchronous is done before the confirm step is offered. After the payment is prepared and checked the package
+  reads the account's setting (`GET wallet/payment-confirmation`) and, while it is on, fetches the challenge for this
+  payment (`POST wallet/payment-confirmation/begin`, `kind` `bitcoin` with the `prepareId` or `spark` with the send
+  id) and builds the options; only then `confirm(prepared, approval)` is called. `approval.passkeyRequired` says
+  whether the click will open a prompt. The handler of the confirming click calls `approval.approve()`, which is
+  synchronous: when it returns, `navigator.credentials.get` has been called (`PasskeyCeremonies.assert` calls it
+  before it returns its promise). Then the callback answers `true`. A `true` without `approve()` while
+  `passkeyRequired` is refused with `passkey-not-started` and nothing is signed, because a prompt started later could
+  be outside the gesture. While the setting is off `approve()` does nothing and may be left out. The same holds for
+  `cancelPayment` of `BitcoinSend`, and for changing the setting: `prepareChange()` fetches the challenge of
+  `POST …/setting/begin` when the row of the setting is shown, and `change(value)` of its answer opens the prompt in
+  the click and then stores the value (`PUT …/setting`).
+- **Refresh rule.** A challenge lives 300 s (`PAYMENT_CHALLENGE_LIFETIME_MS`) and is used once. While a confirm step
+  is open, the package fetches a new challenge 240 s after the last one (`PAYMENT_CHALLENGE_REFRESH_MS`), 60 s before
+  it runs out, and the click opens the newest; a refresh that fails keeps the one at hand and is tried again. A
+  challenge that has run out at the click anyway opens no prompt (`passkey-challenge-expired`); the payment is
+  unsigned and is started again. A renewed Spark package always gets a fresh challenge before its confirm step. For
+  a change of the setting the app (or `useSparkWallet`) calls `prepareChange()` again before `expiresAt` and after
+  every change.
+- **Nothing is signed before the passkey confirmed.** The order is: prepared and checked -> setting and challenge ->
+  `confirm` with `approve()` in the click -> the authenticator answers -> the key signs -> the payment route with
+  `confirmation: { challengeId, response }`. There is no path that signs first and asks afterwards. When a payment
+  route answers 403 `PaymentConfirmationRequired` (the setting was switched on after the payment was confirmed, or
+  the assertion did not count), wallet-api stored nothing and the package discards what it prepared and signed: the
+  prepared Bitcoin payment is released (`cancelPrepare`) and its transaction is never submitted or handed back, the
+  Spark send is refused (`POST send/:id/refusal`). The payment ends with `PaymentConfirmationRestartError` (code
+  `payment-confirmation-restart`, `cause` wallet-api's refusal). The app starts the payment again from the
+  beginning (a new `send()`; for Spark a new `clientRequestId`), and it then asks the passkey first. `submit()` of a
+  kept signed payment that gets this refusal ends the same way.
+- **The option is required.** `paymentConfirmation` is not optional in the options of `BitcoinSend` and
+  `SparkDeviceSession`: leaving it out is a type error (`payment-confirmation-required.test.ts` runs the compiler on
+  it), and the constructors throw `invalid-options` for a caller without types. `PAYMENT_CONFIRMATION_DISABLED` is the
+  explicit "feature off": it reads nothing, asks nothing, and `approval.passkeyRequired` is false. wallet-api still
+  decides: for an account whose setting is on it refuses the signature, and the payment ends with
+  `PaymentConfirmationRestartError`.
+
+Details:
+
 - **The setting is read for each payment:** one `GET wallet/payment-confirmation` per payment, not with the config and
   not from a value the app passes, because the setting belongs to the account and may have been switched on on another
-  device since the config was loaded. It is read before `confirm` is asked, so that after the confirming click only
-  the challenge request stands between the click and the passkey prompt. While the feature is off (`enabled: false`)
-  no request is made at all. An answer that is not a clear `false` counts as on; a read that fails ends the payment
-  before anything is confirmed or signed.
-- **The order:** prepared and checked -> `confirm` -> `POST wallet/payment-confirmation/begin` for this payment
-  (`kind` `bitcoin` with the `prepareId`, or `spark` with the send id) -> passkey assertion -> the key signs -> the
-  payment route with `confirmation: { challengeId, response }`. The key signs only after the assertion came back from
-  the authenticator. `onProgress` of a Spark send reports the stage `verifying` between `confirming` and `signing`.
+  device since the config was loaded. While the feature is off (`enabled: false`) no request is made at all. An answer
+  that is not a clear `false` counts as on; a read or a challenge request that fails ends the payment before anything
+  is confirmed or signed.
 - **The assertion:** the existing ceremony (`PasskeyCeremonies.assert`) with user verification required and without
   the PRF extension (`withoutPrf`), because wallet-api refuses PRF results here; it is pinned to the credential when
-  wallet-api allows exactly one. The relying party of the challenge must be the one of this environment
-  (`wrong-origin` otherwise).
+  wallet-api allows exactly one. The ceremony checks the user activation of the page itself: outside of a gesture it
+  opens no prompt. The relying party of the challenge must be the one of this environment (`wrong-origin`, thrown
+  when the challenge is fetched, before any click).
 - **No assertion, no signature:** a prompt that is cancelled, times out or fails throws `PasskeyDeclinedError` (code
   `passkey-declined`, `cause` the original error). Nothing is signed. A prepared Bitcoin payment is released
   (`cancelPrepare`, its coins are free again), like a declined review. A Spark send is closed with
   `POST send/:id/refusal` and code `user-declined`, like a declined `confirm`; the same payment intent can be started
   again.
-- **Every signature of a Spark send has its own assertion:** wallet-api uses an assertion up with the signature it
-  came with, and a challenge can be begun again for the same send. So a package that was renewed after the passkey
-  was asked (it ran out during the prompt, or 410 `SparkRequestExpired` on the way) asks the passkey again before the
-  new package is signed, also when the user need not confirm the same sats again.
-- **Switched on meanwhile:** when a payment route answers 403 `PaymentConfirmationRequired` although the setting read
-  off (it was switched on in between), the passkey is asked once and the same request is repeated once with the
-  assertion: the same signature of the Spark package, the same signed Bitcoin transaction. It never loops and never
-  signs a second Bitcoin transaction for the payment; a second 403 ends the payment (`submit-refused` with `refusal`
-  for Bitcoin, the refusal itself for Spark, whose send is then closed). In this one case the signature already
-  existed when the passkey was asked; wallet-api stored and sent nothing without the assertion. A prompt that gives
-  nothing then throws `BitcoinSubmitError` `submit-refused` with `prepared` and `signed` (`cause` the
-  `PasskeyDeclinedError`): `submit(error.prepared, error.signed)` asks again.
+- **Every signature of a Spark send has its own assertion, started by its own click:** wallet-api uses an assertion
+  up with the signature it came with. While the setting is on, a renewed package (it ran out while the user decided,
+  410 `SparkRequestExpired` on the way, or `'renew'`) is therefore always confirmed again, also with the same amount
+  and fee: `confirm` is called again with a fresh challenge. While the setting is off, a renewed package with exactly
+  the confirmed amount and fee is signed without a second question, as before.
 - **Submitting a kept payment again:** `submit(prepared, signed)` of a payment wallet-api already holds needs no
-  assertion (wallet-api answers the stored outcome); for one it never received, wallet-api answers 403 and `submit`
-  asks the passkey once, as above. `submit` also takes `{ confirmation }` for an app that made the assertion itself
-  (`paymentConfirmation.confirm('bitcoin', prepareId)`).
-- **The user gesture:** some browsers show a passkey prompt only shortly after a click. The package cannot make that
-  click; it keeps the way from the click to the prompt as short as it can: the setting is read before `confirm`, the
-  prompt is the next thing after the challenge request, and no check of its own delays it. The app must resolve
-  `confirm` directly from the handler of the confirming click (not after an animation, a timer or another request),
-  and call `change()` directly from the click on the switch. Where a browser still refuses the prompt
-  (`passkey-declined`), the payment is unsigned and can be started again with a new click.
-- **Showing the prompt of a Bitcoin payment:** `new BitcoinSend({ …, onPasskeyPrompt })` reports `'open'` directly
-  before the passkey is asked (after `confirm`, or after a 403 `PaymentConfirmationRequired`) and `'closed'` once the
-  prompt has ended, with or without an assertion, so a screen needs no wrapper around `PaymentConfirmation`. It is
-  not called while the setting is off; without the option nothing changes; what the callback throws is ignored. A
-  Spark send reports the same step as the stage `verifying`.
+  assertion (wallet-api answers the stored outcome). `submit` takes `{ confirmation }` for the assertion `send()` made.
+- **Showing the prompt:** `new BitcoinSend({ …, onPasskeyPrompt })` reports `'open'` when the confirming click opens
+  the prompt and `'closed'` once it has ended, with or without an assertion. It is not called while the setting is
+  off; what the callback throws is ignored. A Spark send reports the same step as the stage `verifying`.
+- **Pieces for an app with a flow of its own:** `PaymentConfirmation.prepare(kind, paymentId)` answers
+  `{ expiresAt, confirm() }`, and `PaymentApproval.open(paymentConfirmation, kind, paymentId)` is the whole step
+  (setting, challenge, refresh, `approve()`, `confirmation()`), as `BitcoinSend` and `SparkDeviceSession` use it.
 - **DFX Ultra:** wallet-api asks for the same confirmation on `ultra/:blockchain/submit`
   (`WalletUltraSubmitRequest.confirmation` of `@dfx.swiss/core`). This package has no Ultra send and asks no passkey
   there.

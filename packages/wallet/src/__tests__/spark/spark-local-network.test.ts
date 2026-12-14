@@ -23,6 +23,7 @@ import {
   katKeys,
   OTHER_IDENTITY,
 } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 /** The SSP of the local network: any valid key that is none of the pinned ones. */
@@ -145,6 +146,7 @@ describe('SparkDeviceSession on a local Spark network', () => {
       return next ? Promise.resolve({ requests: next }) : new Promise(() => undefined);
     });
     const session = new SparkDeviceSession({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       enabled: true,
       api,
       loader: fakeLoader(fakeModule(signers)),
@@ -202,6 +204,7 @@ describe('SparkDeviceSession on a local Spark network', () => {
   ] as const)('does not start with a local SSP %s', (_label, options, code) => {
     const construct = (localSspIdentityPublicKey: unknown) =>
       new SparkDeviceSession({
+        paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
         enabled: true,
         api: fakeWalletApi(),
         loader: fakeLoader(),
@@ -216,6 +219,7 @@ describe('SparkDeviceSession on a local Spark network', () => {
   it('does not start with a malformed local SSP', () => {
     const construct = () =>
       new SparkDeviceSession({
+        paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
         enabled: true,
         api: fakeWalletApi(),
         loader: fakeLoader(),

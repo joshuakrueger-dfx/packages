@@ -1,16 +1,30 @@
 /**
- * "Passkey before every payment" in `SparkDeviceSession.send`: the setting is read from wallet-api for every payment,
- * the passkey is asked after the app's confirmation and before the device signs a package, every signature of a
- * package gets its own assertion, and a prompt that gives nothing leaves the send unsigned and refused.
+ * "Passkey before every payment" in `SparkDeviceSession.send` (owner decision E6):
+ *
+ * - everything asynchronous of the passkey (the account's setting, the challenge for this send) runs before the
+ *   confirm step is offered, and the confirming click opens the prompt itself: the prompt has been asked for when
+ *   `approval.approve()` returns, with no `await` and no microtask in between;
+ * - the device signs only after the authenticator answered, and every signature of a package has its own assertion,
+ *   so a renewed package is confirmed again with a fresh challenge;
+ * - a signature wallet-api refuses with 403 `PaymentConfirmationRequired` is discarded and the send refused: the app
+ *   starts the payment again, with the confirmation first;
+ * - the option `paymentConfirmation` is required.
  */
-import type { WalletPaymentConfirmation, WalletSparkSend, WalletSparkSignRequest } from '@dfx.swiss/core';
+import type { WalletPaymentApproval, WalletPaymentConfirmation, WalletSparkSend } from '@dfx.swiss/core';
+import type { WalletSparkSignRequest } from '@dfx.swiss/core';
 import { ApiException } from '@dfx.swiss/core';
 import fixture from '../fixtures/derivation-v1.json';
-import { PasskeyDeclinedError } from '../../session/payment-confirmation';
-import type { PaymentPasskey } from '../../session/payment-confirmation';
+import {
+  PasskeyDeclinedError,
+  PAYMENT_CHALLENGE_REFRESH_MS,
+  PAYMENT_CONFIRMATION_DISABLED,
+  PaymentConfirmationRestartError,
+} from '../../session/payment-confirmation';
+import type { PaymentPasskey, PreparedPasskeyConfirmation } from '../../session/payment-confirmation';
 import {
   SPARK_REQUEST_POLL_MS,
   SparkDeviceSession,
+  SparkDeviceSessionOptions,
   SparkPreparedSend,
   SparkSendDecision,
   SparkSendProgress,
@@ -18,6 +32,7 @@ import {
 } from '../../spark/device/spark-device-session';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
+import { WalletError } from '../../util/errors';
 import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -38,7 +53,8 @@ function assertion(challengeId: string): WalletPaymentConfirmation {
   };
 }
 
-function required(): ApiException {
+/** wallet-api's refusal of a signature that came without the assertion the account asks for. */
+function confirmationRequired(): ApiException {
   return new ApiException(
     403,
     'PaymentConfirmationRequired',
@@ -113,15 +129,32 @@ function swapRequest(): WalletSparkSignRequest {
   };
 }
 
-async function start(setting: boolean | 'none' = true) {
+/**
+ * A running session with a fake passkey: `setting` is the account's setting; every challenge the passkey prepares
+ * gets a prompt of its own (`prompts`), which answers the assertion `challenge-<n>` unless `promptFails`.
+ */
+async function start(
+  setting: boolean,
+  change: { promptFails?: unknown; options?: Partial<SparkDeviceSessionOptions> } = {},
+) {
   const api = fakeWalletApi();
   const signers = fakeSigners();
   const waiting: ((value: { requests: WalletSparkSignRequest[] }) => void)[] = [];
   api.sparkSignRequests.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
-  let challenges = 0;
+  const prompts: jest.Mock[] = [];
   const passkey = {
-    required: jest.fn(async () => setting === true),
-    confirm: jest.fn(async (): Promise<WalletPaymentConfirmation> => assertion(`challenge-${++challenges}`)),
+    required: jest.fn(async () => setting),
+    prepare: jest.fn(async (): Promise<PreparedPasskeyConfirmation> => {
+      const number = prompts.length + 1;
+      const prompt = jest.fn(
+        (): Promise<WalletPaymentConfirmation> =>
+          'promptFails' in change
+            ? Promise.reject(change.promptFails)
+            : Promise.resolve(assertion(`challenge-${number}`)),
+      );
+      prompts.push(prompt);
+      return { expiresAt: Date.now() + 300_000, confirm: prompt };
+    }),
   };
   const session = new SparkDeviceSession({
     enabled: true,
@@ -130,7 +163,8 @@ async function start(setting: boolean | 'none' = true) {
     environment: { visible: () => true, online: () => true, subscribe: () => () => undefined },
     token: 'tok',
     accountId: FAKE_ACCOUNT_ID,
-    ...(setting === 'none' ? {} : { paymentConfirmation: passkey as PaymentPasskey }),
+    paymentConfirmation: passkey as PaymentPasskey,
+    ...change.options,
   });
   await session.connect(katKeys());
   await flush();
@@ -141,26 +175,36 @@ async function start(setting: boolean | 'none' = true) {
   };
   api.sparkCreateSend.mockResolvedValue(sendRow('prepared'));
   api.sparkSignSend.mockResolvedValue(sendRow('published'));
-  return { api, signers, passkey, session, signRequests };
+  return { api, signers, passkey, prompts, session, signRequests };
 }
 
 type Context = Awaited<ReturnType<typeof start>>;
+type Decide = (
+  prepared: SparkPreparedSend,
+  approval: WalletPaymentApproval,
+  call: number,
+) => SparkSendDecision | Promise<SparkSendDecision>;
 
-function send(
-  context: Context,
-  decide: (prepared: SparkPreparedSend, call: number) => SparkSendDecision | Promise<SparkSendDecision> = () => true,
-) {
+/** The confirming click as an app writes it: `approve()` in the handler, then yes. */
+const CLICK: Decide = (_prepared, approval) => {
+  approval.approve();
+  return true;
+};
+
+function send(context: Context, decide: Decide = CLICK, request = REQUEST) {
   const shown: SparkPreparedSend[] = [];
+  const approvals: WalletPaymentApproval[] = [];
   const progress: SparkSendProgress[] = [];
-  const confirm = jest.fn((prepared: SparkPreparedSend) => {
+  const confirm = jest.fn((prepared: SparkPreparedSend, approval: WalletPaymentApproval) => {
     shown.push(prepared);
-    return decide(prepared, shown.length);
+    approvals.push(approval);
+    return decide(prepared, approval, shown.length);
   });
-  const outcome = context.session.send(REQUEST, confirm, { onProgress: (step) => progress.push(step) }).then(
+  const outcome = context.session.send(request, confirm, { onProgress: (step) => progress.push(step) }).then(
     (result): { result?: SparkSendResult; error?: unknown } => ({ result }),
     (error: unknown) => ({ error }),
   );
-  return { shown, progress, confirm, outcome };
+  return { shown, approvals, progress, confirm, outcome };
 }
 
 function codeOf(error: unknown): string | undefined {
@@ -172,6 +216,10 @@ function posts(api: Context['api']): { signature: unknown; confirmation?: Wallet
   return api.sparkSignSend.mock.calls.map((call) => call[1] as { signature: unknown });
 }
 
+function order(...mocks: jest.Mock[]): number[] {
+  return mocks.map((mock) => mock.mock.invocationCallOrder[0]);
+}
+
 beforeEach(() => {
   jest.useFakeTimers({ now: NOW });
 });
@@ -180,28 +228,48 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-describe('SparkDeviceSession.send with "passkey before every payment"', () => {
-  it('asks the passkey after the confirmation and before the device signs, and posts the signature with the assertion', async () => {
+describe('SparkDeviceSession.send: the passkey prompt starts in the confirming click', () => {
+  it('has opened the prompt when approve() returns: no await and no microtask between click and prompt', async () => {
     const context = await start(true);
-    const { api, signers, passkey } = context;
-    const { confirm, progress, outcome } = send(context);
+    let before = -1;
+    let after = -1;
+
+    const { outcome } = send(context, (_prepared, approval) => {
+      // This function is the click handler. Everything asynchronous is done: the challenge is fetched.
+      expect(context.passkey.prepare).toHaveBeenCalledTimes(1);
+      before = context.prompts[0].mock.calls.length;
+      approval.approve();
+      // Read on the very next line, in the same tick.
+      after = context.prompts[0].mock.calls.length;
+      return true;
+    });
 
     expect((await outcome).result?.outcome).toBe('published');
+    expect(before).toBe(0);
+    expect(after).toBe(1);
+  });
+
+  it('reads the setting and fetches the challenge of this send before the confirm step, and signs after the prompt', async () => {
+    const context = await start(true);
+    const { api, signers, passkey, prompts } = context;
+
+    const { confirm, approvals, progress, outcome } = send(context);
+    expect((await outcome).result?.outcome).toBe('published');
+
     expect(passkey.required).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).toHaveBeenCalledWith('spark', 's-1');
-    // setting -> app confirm -> passkey -> sign -> signature post
-    const calls = [
-      passkey.required.mock.invocationCallOrder[0],
-      confirm.mock.invocationCallOrder[0],
-      passkey.confirm.mock.invocationCallOrder[0],
-      signers.sparkSigner.prepareTransfer.mock.invocationCallOrder[0],
-      api.sparkSignSend.mock.invocationCallOrder[0],
-    ];
-    expect([...calls].sort((a, b) => a - b)).toEqual(calls);
-    expect(posts(api)).toEqual([
-      { signature: { type: 'transfer', signed: { bytes: [1, 2, 3] } }, confirmation: assertion('challenge-1') },
-    ]);
+    expect(passkey.prepare.mock.calls).toEqual([['spark', 's-1']]);
+    expect(approvals[0].passkeyRequired).toBe(true);
+    const steps = order(
+      api.sparkCreateSend,
+      passkey.required,
+      passkey.prepare,
+      confirm,
+      prompts[0],
+      signers.sparkSigner.prepareTransfer,
+      api.sparkSignSend,
+    );
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(posts(api)).toEqual([{ signature: expect.anything(), confirmation: assertion('challenge-1') }]);
     expect(progress.map((step) => step.stage)).toEqual([
       'creating',
       'preparing',
@@ -210,253 +278,279 @@ describe('SparkDeviceSession.send with "passkey before every payment"', () => {
       'signing',
       'following',
     ]);
-    expect(progress[3]).toEqual({ stage: 'verifying', clientRequestId: REQUEST.clientRequestId, sendId: 's-1' });
-    expect(api.sparkRefuseSend).not.toHaveBeenCalled();
   });
 
   it('does not sign while the passkey prompt is open', async () => {
     const context = await start(true);
-    const { api, signers, passkey } = context;
     let answer!: (confirmation: WalletPaymentConfirmation) => void;
-    passkey.confirm.mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    const { outcome } = send(context);
-    await flush();
+    context.passkey.prepare.mockResolvedValue({
+      expiresAt: Date.now() + 300_000,
+      confirm: () => new Promise<WalletPaymentConfirmation>((resolve) => (answer = resolve)),
+    });
 
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
-    expect(api.sparkSignSend).not.toHaveBeenCalled();
+    const { progress, outcome } = send(context);
+    await flush();
+    expect(progress.map((step) => step.stage)).toEqual(['creating', 'preparing', 'confirming', 'verifying']);
+    expect(context.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    expect(context.api.sparkSignSend).not.toHaveBeenCalled();
 
     answer(assertion('late'));
     expect((await outcome).result?.outcome).toBe('published');
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    expect(context.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
   });
 
   it('asks nothing while the setting is off, and reads it again for the next payment', async () => {
     const context = await start(false);
-    const { api, passkey } = context;
-    const first = send(context);
 
+    const first = send(context);
     expect((await first.outcome).result?.outcome).toBe('published');
-    expect(passkey.required).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).not.toHaveBeenCalled();
-    expect(posts(api)[0]).toEqual({ signature: { type: 'transfer', signed: { bytes: [1, 2, 3] } } });
+    expect(first.approvals[0].passkeyRequired).toBe(false);
+    expect(context.passkey.prepare).not.toHaveBeenCalled();
+    expect(posts(context.api)).toEqual([{ signature: expect.anything() }]);
     expect(first.progress.map((step) => step.stage)).not.toContain('verifying');
 
-    // Switched on from another device before the next payment: the fresh read sees it.
-    passkey.required.mockResolvedValue(true);
-    await send(context).outcome;
-    expect(passkey.required).toHaveBeenCalledTimes(2);
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(posts(api)[1].confirmation).toEqual(assertion('challenge-1'));
+    // A yes without approve() is enough while no passkey is asked.
+    expect((await send(context, () => true).outcome).result?.outcome).toBe('published');
+    expect(context.passkey.required).toHaveBeenCalledTimes(2);
   });
 
-  it('reads the setting before the user is asked, so only the challenge stands between the click and the prompt', async () => {
+  it('refuses a yes that did not start the prompt in the click: nothing is signed and the send is closed', async () => {
     const context = await start(true);
-    const { passkey } = context;
-    const { confirm, outcome } = send(context);
 
-    await outcome;
-    expect(passkey.required.mock.invocationCallOrder[0]).toBeLessThan(confirm.mock.invocationCallOrder[0]);
+    const { outcome } = send(context, () => true);
+
+    expect(codeOf((await outcome).error)).toBe('passkey-not-started');
+    expect(context.prompts[0]).not.toHaveBeenCalled();
+    expect(context.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    expect(context.api.sparkSignSend).not.toHaveBeenCalled();
+    expect(context.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'invalid-request' }, 'tok');
   });
+});
 
-  it('reads and asks nothing without the option, as before', async () => {
-    const context = await start('none');
-    const { api, passkey } = context;
-
-    expect((await send(context).outcome).result?.outcome).toBe('published');
-    expect(passkey.required).not.toHaveBeenCalled();
-    expect(passkey.confirm).not.toHaveBeenCalled();
-    expect(posts(api)[0]).not.toHaveProperty('confirmation');
-  });
-
+describe('SparkDeviceSession.send: nothing is signed without the passkey', () => {
   it('leaves the send unsigned and refuses it as declined when the prompt gives no assertion', async () => {
-    const context = await start(true);
-    const { api, signers, passkey } = context;
-    const declined = new PasskeyDeclinedError(new Error('cancelled'));
-    passkey.confirm.mockRejectedValue(declined);
+    const declined = new PasskeyDeclinedError(new Error('NotAllowedError'));
+    const context = await start(true, { promptFails: declined });
 
-    const { error } = await send(context).outcome;
+    const { outcome } = send(context);
 
-    expect(error).toBe(declined);
-    expect(codeOf(error)).toBe('passkey-declined');
-    expect(signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
-    expect(api.sparkSignSend).not.toHaveBeenCalled();
-    expect(api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'user-declined' }, 'tok');
+    expect((await outcome).error).toBe(declined);
+    expect(context.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    expect(context.api.sparkSignSend).not.toHaveBeenCalled();
+    expect(context.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'user-declined' }, 'tok');
     // Nothing more is signed for that send.
     const swap = swapRequest();
     await context.signRequests([swap]);
-    expect(api.sparkRefuseSignRequest).toHaveBeenCalledWith(swap.id, { code: 'policy' }, 'tok');
+    expect(context.api.sparkRefuseSignRequest).toHaveBeenCalledWith(swap.id, { code: 'policy' }, 'tok');
   });
 
-  it('does not ask the passkey when the user declines the payment', async () => {
+  it('opens no prompt when the user declines the payment', async () => {
     const context = await start(true);
-    const { error } = await send(context, () => false).outcome;
 
-    expect(codeOf(error)).toBe('spark-send-declined');
-    expect(context.passkey.confirm).not.toHaveBeenCalled();
+    const { outcome } = send(context, () => false);
+
+    expect(codeOf((await outcome).error)).toBe('spark-send-declined');
+    expect(context.prompts[0]).not.toHaveBeenCalled();
     expect(context.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'user-declined' }, 'tok');
   });
 
-  it('goes no further when the setting cannot be read: nothing is confirmed or signed', async () => {
+  it.each([
+    ['the setting cannot be read', 'required'],
+    ['the challenge cannot be fetched', 'prepare'],
+  ] as const)('goes no further when %s: nothing is confirmed or signed', async (_label, step) => {
     const context = await start(true);
-    const offline = apiError('Network error', 0);
-    context.passkey.required.mockRejectedValue(offline);
+    const down = apiError('ChallengeLockBusy', 503);
+    context.passkey[step].mockRejectedValue(down);
+
     const { confirm, outcome } = send(context);
 
-    expect((await outcome).error).toBe(offline);
+    expect((await outcome).error).toBe(down);
     expect(confirm).not.toHaveBeenCalled();
     expect(context.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
     expect(context.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'invalid-request' }, 'tok');
   });
+});
 
-  it('asks the passkey again for a renewed package, although the user need not confirm the same sats again', async () => {
+describe('SparkDeviceSession.send: every signature has its own assertion, started by its own click', () => {
+  it('confirms a renewed package again with a fresh challenge, although its sats are the same', async () => {
     const context = await start(true);
-    const { api, signers, passkey } = context;
-    // The first package runs out while the passkey prompt is open.
-    passkey.confirm.mockImplementationOnce(async () => {
-      jest.setSystemTime(Date.now() + 120_000);
-      return assertion('for-the-package-that-ran-out');
-    });
-    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
-    api.sparkSend.mockImplementation(async () => sendRow('prepared', {}, 't2'));
-    const { shown, outcome } = send(context);
-    await tick();
+    const { api, passkey, prompts } = context;
+    // The first signature arrives too late: wallet-api answers that the package ran out on the way.
+    api.sparkSignSend.mockRejectedValueOnce(apiError('SparkRequestExpired', 410));
+    api.sparkRenewSend.mockResolvedValue(sendRow('prepared', {}, 't2'));
+
+    const { confirm, shown, outcome } = send(context);
 
     expect((await outcome).result?.outcome).toBe('published');
-    expect(shown).toHaveLength(1);
-    expect(api.sparkRenewSend).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(shown.map((prepared) => [prepared.amountSat, prepared.feeSat, prepared.renewals])).toEqual([
+      [1000, 5, 0],
+      [1000, 5, 1],
+    ]);
     expect(passkey.required).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).toHaveBeenCalledTimes(2);
-    // Only the new package is signed, and with the assertion that was given for it.
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledWith(expect.objectContaining({ transferId: 't2' }));
-    expect(posts(api)).toHaveLength(1);
-    expect(posts(api)[0].confirmation).toEqual(assertion('challenge-1'));
+    expect(passkey.prepare).toHaveBeenCalledTimes(2);
+    expect(prompts.map((prompt) => prompt.mock.calls.length)).toEqual([1, 1]);
+    expect(posts(api).map((post) => post.confirmation?.challengeId)).toEqual(['challenge-1', 'challenge-2']);
   });
 
-  it('asks the passkey again when wallet-api answers that the package ran out on the way', async () => {
+  it('gets a fresh challenge for the package the user asked to renew, and never opens the old one', async () => {
     const context = await start(true);
-    const { api, signers, passkey } = context;
-    api.sparkSignSend
-      .mockRejectedValueOnce(apiError('SparkRequestExpired', 410))
-      .mockResolvedValue(sendRow('published'));
-    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
-    api.sparkSend.mockImplementation(async () => sendRow('prepared', {}, 't2'));
-    const { outcome } = send(context);
-    await tick();
+    context.api.sparkRenewSend.mockResolvedValue(sendRow('prepared', {}, 't2'));
+
+    const { outcome } = send(context, (prepared, approval, call) =>
+      call === 1 ? 'renew' : CLICK(prepared, approval, call),
+    );
 
     expect((await outcome).result?.outcome).toBe('published');
-    // wallet-api used the first assertion up with the refused signature: the new signature has its own.
-    expect(passkey.confirm).toHaveBeenCalledTimes(2);
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
-    expect(posts(api).map((body) => body.confirmation)).toEqual([assertion('challenge-1'), assertion('challenge-2')]);
+    expect(context.passkey.prepare).toHaveBeenCalledTimes(2);
+    expect(context.prompts.map((prompt) => prompt.mock.calls.length)).toEqual([0, 1]);
+    expect(posts(context.api).map((post) => post.confirmation?.challengeId)).toEqual(['challenge-2']);
   });
 
-  it('runs the prompt once and posts the same signature again when the setting was switched on meanwhile', async () => {
+  it('still signs a renewed package with the same sats without a second question while the setting is off', async () => {
     const context = await start(false);
-    const { api, signers, passkey } = context;
-    api.sparkSignSend.mockRejectedValueOnce(required()).mockResolvedValue(sendRow('published'));
-    const { progress, outcome } = send(context);
+    context.api.sparkSignSend.mockRejectedValueOnce(apiError('SparkRequestExpired', 410));
+    context.api.sparkRenewSend.mockResolvedValue(sendRow('prepared', {}, 't2'));
+
+    const { confirm, outcome } = send(context);
 
     expect((await outcome).result?.outcome).toBe('published');
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).toHaveBeenCalledWith('spark', 's-1');
-    // Nothing new is signed: the same signature goes again, now with the assertion.
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
-    const [first, second] = posts(api);
-    expect(first).toEqual({ signature: { type: 'transfer', signed: { bytes: [1, 2, 3] } } });
-    expect(second).toEqual({ signature: first.signature, confirmation: assertion('challenge-1') });
-    expect(progress.map((step) => step.stage)).toEqual([
-      'creating',
-      'preparing',
-      'confirming',
-      'signing',
-      'verifying',
-      'following',
-    ]);
+    expect(confirm).toHaveBeenCalledTimes(1);
   });
 
-  it('never loops when wallet-api still asks for the passkey after the assertion, and closes the send', async () => {
-    const context = await start(false);
-    const { api, passkey } = context;
-    const refusal = required();
-    api.sparkSignSend.mockRejectedValue(refusal);
+  it(`fetches a new challenge every ${PAYMENT_CHALLENGE_REFRESH_MS / 1000} s while the user decides, and opens the newest`, async () => {
+    const context = await start(true);
+    const longLived = { expiresAt: new Date(NOW + 3_600_000).toISOString() };
+    context.api.sparkCreateSend.mockResolvedValue(sendRow('prepared', longLived));
+    let click!: () => void;
 
-    const { error } = await send(context).outcome;
+    const { outcome } = send(
+      context,
+      (_prepared, approval) =>
+        new Promise<SparkSendDecision>((resolve) => {
+          click = () => {
+            approval.approve();
+            resolve(true);
+          };
+        }),
+    );
+    await flush();
+    expect(context.passkey.prepare).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(PAYMENT_CHALLENGE_REFRESH_MS);
+    expect(context.passkey.prepare).toHaveBeenCalledTimes(2);
 
-    expect(error).toBe(refusal);
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(api.sparkSignSend).toHaveBeenCalledTimes(2);
-    // wallet-api stored no signature: the send is unbound and refused.
-    expect(api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'invalid-request' }, 'tok');
-    const swap = swapRequest();
-    await context.signRequests([swap]);
-    expect(api.sparkRefuseSignRequest).toHaveBeenCalledWith(swap.id, { code: 'policy' }, 'tok');
-  });
-
-  it('refuses the send as declined when the late prompt gives no assertion', async () => {
-    const context = await start(false);
-    const { api, passkey } = context;
-    api.sparkSignSend.mockRejectedValue(required());
-    passkey.confirm.mockRejectedValue(new PasskeyDeclinedError(new Error('cancelled')));
-
-    const { error } = await send(context).outcome;
-
-    expect(codeOf(error)).toBe('passkey-declined');
-    expect(api.sparkSignSend).toHaveBeenCalledTimes(1);
-    expect(api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'user-declined' }, 'tok');
-  });
-
-  it('reports the refusal and closes the send when it was given no way to ask the passkey', async () => {
-    const context = await start('none');
-    const { api, signers } = context;
-    const refusal = required();
-    api.sparkSignSend.mockRejectedValue(refusal);
-
-    const { error } = await send(context).outcome;
-
-    expect(error).toBe(refusal);
-    expect(codeOf(error)).toBe('PaymentConfirmationRequired');
-    expect(api.sparkSignSend).toHaveBeenCalledTimes(1);
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
-    expect(api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'invalid-request' }, 'tok');
-  });
-
-  it('renews with a fresh assertion when the package ran out after the late prompt', async () => {
-    const context = await start(false);
-    const { api, signers, passkey } = context;
-    api.sparkSignSend
-      .mockRejectedValueOnce(required())
-      .mockRejectedValueOnce(apiError('SparkRequestExpired', 410))
-      .mockResolvedValue(sendRow('published'));
-    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
-    api.sparkSend.mockImplementation(async () => sendRow('prepared', {}, 't2'));
-    const { outcome } = send(context);
-    await tick();
-
+    click();
     expect((await outcome).result?.outcome).toBe('published');
-    // Once after the refusal, once for the renewed package: the setting is known to be on by then.
-    expect(passkey.confirm).toHaveBeenCalledTimes(2);
-    expect(passkey.required).toHaveBeenCalledTimes(1);
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
-    expect(posts(api).map((body) => body.confirmation)).toEqual([
-      undefined,
-      assertion('challenge-1'),
-      assertion('challenge-2'),
-    ]);
+    expect(context.prompts.map((prompt) => prompt.mock.calls.length)).toEqual([0, 1]);
+    expect(posts(context.api)[0].confirmation?.challengeId).toBe('challenge-2');
+    await jest.advanceTimersByTimeAsync(PAYMENT_CHALLENGE_REFRESH_MS * 2);
+    expect(context.passkey.prepare).toHaveBeenCalledTimes(2);
   });
 
   it('follows the send when the answer to the signature with the assertion is lost', async () => {
     const context = await start(true);
-    const { api, passkey } = context;
-    api.sparkSignSend.mockRejectedValue(apiError('Network error', 0));
-    api.sparkSend.mockResolvedValue(sendRow('published'));
+    context.api.sparkSignSend.mockRejectedValue(apiError('NetworkError', 0));
+    context.api.sparkSend.mockResolvedValue(sendRow('published'));
+
     const { outcome } = send(context);
-    await tick();
+    await tick(2);
 
     expect((await outcome).result?.outcome).toBe('published');
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(api.sparkSignSend).toHaveBeenCalledTimes(1);
-    expect(api.sparkRenewSend).not.toHaveBeenCalled();
+    expect(context.api.sparkSignSend).toHaveBeenCalledTimes(1);
+    expect(context.prompts).toHaveLength(1);
+  });
+});
+
+describe('SparkDeviceSession.send: a signature wallet-api refuses for want of the passkey is discarded', () => {
+  it('never asks after the signature: it refuses the send and tells the app to start anew', async () => {
+    // The setting was off when the send was confirmed, and is on when its signature arrives.
+    const context = await start(false);
+    const refusal = confirmationRequired();
+    context.api.sparkSignSend.mockRejectedValue(refusal);
+
+    const { confirm, outcome } = send(context);
+    const { error } = await outcome;
+
+    expect(error).toBeInstanceOf(PaymentConfirmationRestartError);
+    expect(error).toMatchObject({ code: 'payment-confirmation-restart', cause: refusal });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(context.api.sparkSignSend).toHaveBeenCalledTimes(1);
+    // No prompt and no challenge after the signature.
+    expect(context.passkey.prepare).not.toHaveBeenCalled();
+    expect(context.prompts).toEqual([]);
+    // The send is closed and never renewed; the device signs nothing more for it.
+    expect(context.api.sparkRefuseSend.mock.calls).toEqual([['s-1', { code: 'invalid-request' }, 'tok']]);
+    expect(context.api.sparkRenewSend).not.toHaveBeenCalled();
+    const swap = swapRequest();
+    await context.signRequests([swap]);
+    expect(context.api.sparkRefuseSignRequest).toHaveBeenCalledWith(swap.id, { code: 'policy' }, 'tok');
+  });
+
+  it('discards the signature as well when its assertion did not count, and never loops', async () => {
+    const context = await start(true);
+    context.api.sparkSignSend.mockRejectedValue(confirmationRequired());
+
+    const { confirm, outcome } = send(context);
+
+    expect((await outcome).error).toBeInstanceOf(PaymentConfirmationRestartError);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(context.prompts).toHaveLength(1);
+    expect(context.api.sparkSignSend).toHaveBeenCalledTimes(1);
+    expect(context.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts again with the confirmation first: the next send asks the passkey before it signs', async () => {
+    const context = await start(false);
+    context.api.sparkSignSend.mockRejectedValueOnce(confirmationRequired());
+    expect((await send(context).outcome).error).toBeInstanceOf(PaymentConfirmationRestartError);
+
+    // The app starts the payment again as a new intent; the setting is on now.
+    context.passkey.required.mockResolvedValue(true);
+    context.api.sparkCreateSend.mockResolvedValue(sendRow('prepared', { id: 's-2' }));
+    const again = send(context, CLICK, { ...REQUEST, clientRequestId: '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f02' });
+
+    expect((await again.outcome).result?.outcome).toBe('published');
+    expect(context.passkey.prepare.mock.calls).toEqual([['spark', 's-2']]);
+    const steps = order(context.passkey.prepare, again.confirm, context.prompts[0]);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(posts(context.api)[1].confirmation?.challengeId).toBe('challenge-1');
+  });
+
+  it('says the same with the feature switched off in the app', async () => {
+    const context = await start(false, { options: { paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED } });
+    context.api.sparkSignSend.mockRejectedValue(confirmationRequired());
+
+    const { approvals, outcome } = send(context);
+
+    expect((await outcome).error).toBeInstanceOf(PaymentConfirmationRestartError);
+    expect(approvals[0].passkeyRequired).toBe(false);
+    expect(context.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SparkDeviceSession: paymentConfirmation is required', () => {
+  it.each([
+    ['none', {}],
+    ['undefined', { paymentConfirmation: undefined }],
+    ['an object that is no payment confirmation', { paymentConfirmation: { required: async () => false } }],
+  ])('refuses to be built with %s', (_label, options) => {
+    const build = () =>
+      new SparkDeviceSession({
+        enabled: true,
+        api: fakeWalletApi(),
+        ...options,
+      } as unknown as SparkDeviceSessionOptions);
+    expect(build).toThrow(WalletError);
+    expect(build).toThrow(/paymentConfirmation/);
+  });
+
+  it('takes the explicit disabled instance: nothing is read and nothing asked', async () => {
+    const context = await start(false, { options: { paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED } });
+
+    const { approvals, outcome } = send(context);
+
+    expect((await outcome).result?.outcome).toBe('published');
+    expect(approvals[0].passkeyRequired).toBe(false);
+    expect(posts(context.api)).toEqual([{ signature: expect.anything() }]);
   });
 });

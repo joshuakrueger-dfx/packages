@@ -1,14 +1,29 @@
 /**
- * "Passkey before every payment" in `BitcoinSend`: the setting is read from wallet-api for every payment, the passkey
- * is asked after the app's confirmation and before the key signs, and a setting that was switched on meanwhile costs
- * one prompt and one repetition of the same signed transaction, never a second transaction.
+ * "Passkey before every payment" in `BitcoinSend` (owner decision E6):
+ *
+ * - everything asynchronous of the passkey (the account's setting, the challenge for this payment) runs before the
+ *   confirm step is offered, and the confirming click opens the prompt itself: the prompt has been asked for when
+ *   `approval.approve()` returns, with no `await` and no microtask in between;
+ * - nothing is signed before the passkey confirmed;
+ * - a payment wallet-api refuses with 403 `PaymentConfirmationRequired` is discarded: its prepare released, its
+ *   transaction never submitted again, and the app starts the payment anew;
+ * - the option `paymentConfirmation` is required.
  */
 import type { WalletApi, WalletBitcoinPrepare, WalletPaymentConfirmation } from '@dfx.swiss/core';
 import { ApiException } from '@dfx.swiss/core';
 import { Transaction } from '@scure/btc-signer';
 import { base64 } from '@scure/base';
-import { BitcoinSend, BitcoinSubmitError, KeyRing, PasskeyDeclinedError, WalletError } from '../index';
-import type { PaymentPasskey } from '../index';
+import {
+  BitcoinSend,
+  BitcoinSubmitError,
+  KeyRing,
+  PasskeyDeclinedError,
+  PAYMENT_CHALLENGE_REFRESH_MS,
+  PAYMENT_CONFIRMATION_DISABLED,
+  PaymentConfirmationRestartError,
+  WalletError,
+} from '../index';
+import type { BitcoinSendApproval, BitcoinSendOptions, PaymentPasskey, PreparedPasskeyConfirmation } from '../index';
 import { bitcoinOutputScript, btcSignerNetwork, signBitcoinPsbt } from '../signing/bitcoin-psbt';
 import { FOREIGN_SCRIPT, fundingTransaction } from './bitcoin-funding';
 
@@ -77,21 +92,24 @@ const PARAMS = {
   allowOwnDestination: true,
 };
 
-function required(userMessage = true): ApiException {
-  return userMessage
-    ? new ApiException(
-        403,
-        'PaymentConfirmationRequired',
-        'PaymentConfirmationRequired',
-        undefined,
-        false,
-        undefined,
-        'Confirm.',
-      )
-    : new ApiException(403, 'PaymentConfirmationRequired', 'PaymentConfirmationRequired');
+/** wallet-api's refusal of a signature that came without the assertion the account asks for. */
+function confirmationRequired(): ApiException {
+  return new ApiException(
+    403,
+    'PaymentConfirmationRequired',
+    'PaymentConfirmationRequired',
+    undefined,
+    false,
+    undefined,
+    'Confirm.',
+  );
 }
 
-function setup(setting: boolean | 'none' = true) {
+/**
+ * A `BitcoinSend` with a fake wallet-api and a fake passkey: `setting` is the account's setting; every challenge the
+ * passkey prepares gets a prompt of its own (`prompts`), which answers `CONFIRMATION` unless `promptFails`.
+ */
+function setup(setting: boolean, change: { promptFails?: unknown; options?: Partial<BitcoinSendOptions> } = {}) {
   const api = {
     bitcoinPrepare: jest.fn(async () => PREPARE),
     bitcoinSubmit: jest.fn(
@@ -103,9 +121,17 @@ function setup(setting: boolean | 'none' = true) {
     ),
     bitcoinCancelPrepare: jest.fn(async (): Promise<void> => undefined),
   };
+  const prompts: jest.Mock[] = [];
   const passkey = {
-    required: jest.fn(async () => setting === true),
-    confirm: jest.fn(async (): Promise<WalletPaymentConfirmation> => CONFIRMATION),
+    required: jest.fn(async () => setting),
+    prepare: jest.fn(async (): Promise<PreparedPasskeyConfirmation> => {
+      const prompt = jest.fn(
+        (): Promise<WalletPaymentConfirmation> =>
+          'promptFails' in change ? Promise.reject(change.promptFails) : Promise.resolve(CONFIRMATION),
+      );
+      prompts.push(prompt);
+      return { expiresAt: NOW() + 300_000, confirm: prompt };
+    }),
   };
   const send = new BitcoinSend({
     api: api as unknown as WalletApi,
@@ -113,14 +139,19 @@ function setup(setting: boolean | 'none' = true) {
     token: 'tok',
     submitBackoffMs: () => 0,
     now: NOW,
-    ...(setting === 'none' ? {} : { paymentConfirmation: passkey as PaymentPasskey }),
-  });
+    paymentConfirmation: passkey as PaymentPasskey,
+    ...change.options,
+  } as BitcoinSendOptions);
   const sign = jest.spyOn(send, 'sign');
-  const confirm = jest.fn((): boolean | Promise<boolean> => true);
-  return { api, passkey, send, sign, confirm };
+  /** The confirming click as an app writes it: `approve()` in the handler, then yes. */
+  const click = jest.fn((_prepared: unknown, approval: BitcoinSendApproval): boolean => {
+    approval.approve();
+    return true;
+  });
+  return { api, passkey, prompts, send, sign, click };
 }
 
-function order(...mocks: jest.Mock[] | jest.SpyInstance[]): number[] {
+function order(...mocks: (jest.Mock | jest.SpyInstance)[]): number[] {
   return (mocks as jest.Mock[]).map((mock) => mock.mock.invocationCallOrder[0]);
 }
 
@@ -133,312 +164,391 @@ async function failure(run: Promise<unknown>): Promise<unknown> {
   throw new Error('expected a failure');
 }
 
-describe('BitcoinSend with "passkey before every payment"', () => {
-  it('asks the passkey after the confirmation and before the key signs, and submits with the assertion', async () => {
-    const { api, passkey, send, sign, confirm } = setup(true);
+afterEach(() => {
+  jest.useRealTimers();
+});
 
-    const result = await send.send(PARAMS, confirm);
+describe('BitcoinSend: the passkey prompt starts in the confirming click', () => {
+  it('has opened the prompt when approve() returns: no await and no microtask between click and prompt', async () => {
+    const { passkey, prompts, send } = setup(true);
+    let before = -1;
+    let after = -1;
 
-    expect(passkey.required).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).toHaveBeenCalledWith('bitcoin', PREPARE.prepareId);
-    // prepare -> setting -> app confirm -> passkey -> sign -> submit
-    const calls = order(
-      api.bitcoinPrepare,
-      passkey.required,
-      confirm,
-      passkey.confirm,
-      sign as never,
-      api.bitcoinSubmit,
-    );
-    expect([...calls].sort((a, b) => a - b)).toEqual(calls);
-    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
-    expect(api.bitcoinSubmit).toHaveBeenCalledWith(
-      'BitcoinRegtest',
-      { prepareId: PREPARE.prepareId, transactionHex: result.signed.hex, confirmation: CONFIRMATION },
-      'tok',
-    );
-    expect(api.bitcoinCancelPrepare).not.toHaveBeenCalled();
+    await send.send(PARAMS, (_prepared, approval) => {
+      // This function is the click handler. Everything asynchronous is done: the challenge is fetched.
+      expect(passkey.prepare).toHaveBeenCalledTimes(1);
+      before = prompts[0].mock.calls.length;
+      approval.approve();
+      // Read on the very next line, in the same tick.
+      after = prompts[0].mock.calls.length;
+      return true;
+    });
+
+    expect(before).toBe(0);
+    expect(after).toBe(1);
   });
 
-  it('does not sign while the passkey prompt is open', async () => {
-    const { api, passkey, send, sign, confirm } = setup(true);
-    let answer!: (confirmation: WalletPaymentConfirmation) => void;
-    passkey.confirm.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  it('reads the setting and fetches the challenge of this payment before the confirm step is offered', async () => {
+    const { api, passkey, prompts, send, sign, click } = setup(true);
 
-    const sending = send.send(PARAMS, confirm);
+    const result = await send.send(PARAMS, click);
+
+    expect(passkey.required).toHaveBeenCalledTimes(1);
+    expect(passkey.prepare.mock.calls).toEqual([['bitcoin', PREPARE.prepareId]]);
+    expect(click).toHaveBeenCalledWith(
+      expect.objectContaining({ prepare: PREPARE }),
+      expect.objectContaining({ passkeyRequired: true }),
+    );
+    const steps = order(api.bitcoinPrepare, passkey.required, passkey.prepare, click, prompts[0], sign);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(prompts[0]).toHaveBeenCalledTimes(1);
+    // The assertion goes with the signed transaction, in the one submit.
+    expect(api.bitcoinSubmit.mock.calls).toEqual([
+      [
+        'BitcoinRegtest',
+        { prepareId: PREPARE.prepareId, transactionHex: result.signed.hex, confirmation: CONFIRMATION },
+        'tok',
+      ],
+    ]);
+  });
+
+  it('signs only after the authenticator answered', async () => {
+    let answer!: (confirmation: WalletPaymentConfirmation) => void;
+    const { api, passkey, send, sign, click } = setup(true);
+    passkey.prepare.mockResolvedValue({
+      expiresAt: NOW() + 300_000,
+      confirm: () => new Promise<WalletPaymentConfirmation>((resolve) => (answer = resolve)),
+    });
+
+    const sending = send.send(PARAMS, click);
     for (let i = 0; i < 20; i++) await Promise.resolve();
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
+    // The prompt is open and has not answered: nothing is signed, nothing submitted.
+    expect(click).toHaveBeenCalledTimes(1);
     expect(sign).not.toHaveBeenCalled();
     expect(api.bitcoinSubmit).not.toHaveBeenCalled();
 
     answer(CONFIRMATION);
     await sending;
     expect(sign).toHaveBeenCalledTimes(1);
+    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
   });
 
-  it('asks nothing while the setting is off, and reads the setting again for the next payment', async () => {
-    const { api, passkey, send, confirm } = setup(false);
+  it('asks nothing while the setting is off: approve() does nothing and the payment goes without an assertion', async () => {
+    const { api, passkey, prompts, send, click } = setup(false);
 
-    const first = await send.send(PARAMS, confirm);
+    const result = await send.send(PARAMS, click);
+
     expect(passkey.required).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).not.toHaveBeenCalled();
-    expect(api.bitcoinSubmit).toHaveBeenCalledWith(
-      'BitcoinRegtest',
-      { prepareId: PREPARE.prepareId, transactionHex: first.signed.hex },
-      'tok',
-    );
-
-    // Switched on from another device before the next payment: the fresh read sees it.
-    passkey.required.mockResolvedValue(true);
-    await send.send(PARAMS, confirm);
-    expect(passkey.required).toHaveBeenCalledTimes(2);
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
+    expect(passkey.prepare).not.toHaveBeenCalled();
+    expect(prompts).toEqual([]);
+    expect(click).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ passkeyRequired: false }));
+    expect(api.bitcoinSubmit.mock.calls[0][1]).toEqual({
+      prepareId: PREPARE.prepareId,
+      transactionHex: result.signed.hex,
+    });
+    // A yes without approve() is enough while no passkey is asked.
+    const plain = setup(false);
+    await expect(plain.send.send(PARAMS, () => true)).resolves.toMatchObject({ txid: PREPARE.txid });
   });
 
-  it('reads and asks nothing without the option, as before', async () => {
-    const { api, passkey, send, confirm } = setup('none');
+  it('refuses a yes that did not start the prompt in the click: nothing is signed', async () => {
+    const { api, prompts, send, sign } = setup(true);
 
-    const result = await send.send(PARAMS, confirm);
+    const error = await failure(send.send(PARAMS, () => true));
 
-    expect(passkey.required).not.toHaveBeenCalled();
-    expect(passkey.confirm).not.toHaveBeenCalled();
-    expect(api.bitcoinSubmit).toHaveBeenCalledWith(
-      'BitcoinRegtest',
-      { prepareId: PREPARE.prepareId, transactionHex: result.signed.hex },
-      'tok',
-    );
-  });
-
-  it('signs nothing when the passkey prompt gives no assertion, and releases the prepared payment', async () => {
-    const { api, passkey, send, sign, confirm } = setup(true);
-    const declined = new PasskeyDeclinedError(new Error('cancelled'));
-    passkey.confirm.mockRejectedValue(declined);
-
-    const error = await failure(send.send(PARAMS, confirm));
-
-    expect(error).toBe(declined);
-    expect((error as WalletError).code).toBe('passkey-declined');
+    expect(error).toMatchObject({ code: 'passkey-not-started' });
+    expect(prompts[0]).not.toHaveBeenCalled();
     expect(sign).not.toHaveBeenCalled();
     expect(api.bitcoinSubmit).not.toHaveBeenCalled();
     expect(api.bitcoinCancelPrepare).toHaveBeenCalledWith('BitcoinRegtest', PREPARE.prepareId, 'tok');
   });
 
-  it('does not ask the passkey when the user declines the payment', async () => {
-    const { api, passkey, send, sign } = setup(true);
+  it('opens one prompt per payment: a second approve() does nothing', async () => {
+    const { prompts, send } = setup(true);
+    await send.send(PARAMS, (_prepared, approval) => {
+      approval.approve();
+      approval.approve();
+      return true;
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toHaveBeenCalledTimes(1);
+  });
+});
 
-    const error = await failure(send.send(PARAMS, () => false));
+describe('BitcoinSend: nothing is signed without the passkey', () => {
+  it('ends unsigned and releases the payment when the prompt gives no assertion', async () => {
+    const declined = new PasskeyDeclinedError(new Error('NotAllowedError'));
+    const { api, send, sign, click } = setup(true, { promptFails: declined });
 
-    expect((error as WalletError).code).toBe('send-cancelled');
-    expect(passkey.confirm).not.toHaveBeenCalled();
+    expect(await failure(send.send(PARAMS, click))).toBe(declined);
+
+    expect(sign).not.toHaveBeenCalled();
+    expect(api.bitcoinSubmit).not.toHaveBeenCalled();
+    expect(api.bitcoinCancelPrepare).toHaveBeenCalledWith('BitcoinRegtest', PREPARE.prepareId, 'tok');
+  });
+
+  it('ends unsigned when the user declines, also after the prompt was opened', async () => {
+    const { api, prompts, send, sign } = setup(true);
+
+    expect(await failure(send.send(PARAMS, () => false))).toMatchObject({ code: 'send-cancelled' });
+    expect(prompts[0]).not.toHaveBeenCalled();
+
+    const error = await failure(
+      send.send(PARAMS, (_prepared, approval) => {
+        approval.approve();
+        return false;
+      }),
+    );
+    expect(error).toMatchObject({ code: 'send-cancelled' });
+    expect(sign).not.toHaveBeenCalled();
+    expect(api.bitcoinSubmit).not.toHaveBeenCalled();
+    expect(api.bitcoinCancelPrepare).toHaveBeenCalledTimes(2);
+  });
+
+  it('ends unsigned when the confirm step throws', async () => {
+    const { api, send, sign } = setup(true);
+    const broken = new Error('screen broke');
+    expect(
+      await failure(
+        send.send(PARAMS, () => {
+          throw broken;
+        }),
+      ),
+    ).toBe(broken);
     expect(sign).not.toHaveBeenCalled();
     expect(api.bitcoinCancelPrepare).toHaveBeenCalledTimes(1);
   });
 
-  it('goes no further when the setting cannot be read: nothing is confirmed or signed', async () => {
-    const { api, passkey, send, sign, confirm } = setup(true);
-    const offline = new ApiException(0, 'Network error');
-    passkey.required.mockRejectedValue(offline);
+  it.each([
+    ['the setting cannot be read', 'required'],
+    ['the challenge cannot be fetched', 'prepare'],
+  ] as const)('releases the payment and asks nobody when %s', async (_label, step) => {
+    const { api, passkey, send, sign, click } = setup(true);
+    const down = new ApiException(503, 'ChallengeLockBusy', 'ChallengeLockBusy');
+    passkey[step].mockRejectedValue(down);
 
-    expect(await failure(send.send(PARAMS, confirm))).toBe(offline);
-    expect(confirm).not.toHaveBeenCalled();
+    expect(await failure(send.send(PARAMS, click))).toBe(down);
+
+    expect(click).not.toHaveBeenCalled();
     expect(sign).not.toHaveBeenCalled();
     expect(api.bitcoinCancelPrepare).toHaveBeenCalledTimes(1);
   });
+});
 
-  it('runs the prompt once and repeats the same signed transaction when the setting was switched on meanwhile', async () => {
-    const { api, passkey, send, sign, confirm } = setup(false);
-    api.bitcoinSubmit.mockRejectedValueOnce(required());
+describe('BitcoinSend: the challenge is kept fresh while the user decides', () => {
+  it(`fetches a new challenge every ${PAYMENT_CHALLENGE_REFRESH_MS / 1000} s and opens the newest in the click`, async () => {
+    jest.useFakeTimers({ now: NOW() });
+    const { passkey, prompts, send } = setup(true);
+    let click!: () => void;
+    const sending = send.send(
+      PARAMS,
+      (_prepared, approval) =>
+        new Promise<boolean>((resolve) => {
+          click = () => {
+            approval.approve();
+            resolve(true);
+          };
+        }),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+    expect(passkey.prepare).toHaveBeenCalledTimes(1);
 
-    const result = await send.send(PARAMS, confirm);
+    await jest.advanceTimersByTimeAsync(PAYMENT_CHALLENGE_REFRESH_MS);
+    expect(passkey.prepare).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(PAYMENT_CHALLENGE_REFRESH_MS);
+    expect(passkey.prepare).toHaveBeenCalledTimes(3);
 
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(passkey.confirm).toHaveBeenCalledWith('bitcoin', PREPARE.prepareId);
+    click();
+    await sending;
+    expect(prompts.map((prompt) => prompt.mock.calls.length)).toEqual([0, 0, 1]);
+    // After the click nothing is fetched any more.
+    await jest.advanceTimersByTimeAsync(PAYMENT_CHALLENGE_REFRESH_MS * 3);
+    expect(passkey.prepare).toHaveBeenCalledTimes(3);
+  });
+
+  it('fetches nothing more once the user declined', async () => {
+    jest.useFakeTimers({ now: NOW() });
+    const { passkey, send } = setup(true);
+    await failure(send.send(PARAMS, () => false));
+    await jest.advanceTimersByTimeAsync(PAYMENT_CHALLENGE_REFRESH_MS * 3);
+    expect(passkey.prepare).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BitcoinSend: reporting the prompt', () => {
+  it('reports open in the click and closed when the prompt has ended, and ignores what the listener throws', async () => {
+    const states: string[] = [];
+    const onPasskeyPrompt = jest.fn((state: string) => {
+      states.push(state);
+      throw new Error('listener broke');
+    });
+    const { send } = setup(true, { options: { onPasskeyPrompt } });
+    let inClick: string[] = [];
+
+    await send.send(PARAMS, (_prepared, approval) => {
+      approval.approve();
+      inClick = [...states];
+      return true;
+    });
+
+    expect(inClick).toEqual(['open']);
+    expect(states).toEqual(['open', 'closed']);
+  });
+
+  it('reports closed for a prompt that gave nothing, and nothing while the setting is off', async () => {
+    const onPasskeyPrompt = jest.fn();
+    const declined = setup(true, { promptFails: new PasskeyDeclinedError(undefined), options: { onPasskeyPrompt } });
+    await failure(declined.send.send(PARAMS, declined.click));
+    expect(onPasskeyPrompt.mock.calls).toEqual([['open'], ['closed']]);
+
+    onPasskeyPrompt.mockClear();
+    const off = setup(false, { options: { onPasskeyPrompt } });
+    await off.send.send(PARAMS, off.click);
+    expect(onPasskeyPrompt).not.toHaveBeenCalled();
+  });
+});
+
+describe('BitcoinSend: a payment wallet-api refuses for want of the passkey is discarded', () => {
+  it('never asks after the signature: it releases the prepare, submits nothing again and tells the app to start anew', async () => {
+    // The setting was off when the payment was prepared and confirmed, and is on when it is submitted.
+    const { api, passkey, prompts, send, sign, click } = setup(false);
+    const refusal = confirmationRequired();
+    api.bitcoinSubmit.mockRejectedValue(refusal);
+
+    const error = await failure(send.send(PARAMS, click));
+
+    expect(error).toBeInstanceOf(PaymentConfirmationRestartError);
+    expect(error).toMatchObject({ code: 'payment-confirmation-restart', cause: refusal });
+    // Not a submit error: the signed transaction is not handed back, so it cannot be submitted again.
+    expect(error).not.toBeInstanceOf(BitcoinSubmitError);
+    expect(error).not.toHaveProperty('signed');
+    expect(error).not.toHaveProperty('prepared');
     expect(sign).toHaveBeenCalledTimes(1);
-    expect(api.bitcoinPrepare).toHaveBeenCalledTimes(1);
-    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(2);
-    const [first, second] = api.bitcoinSubmit.mock.calls.map((call) => (call as unknown[])[1]);
-    expect(first).toEqual({ prepareId: PREPARE.prepareId, transactionHex: result.signed.hex });
-    // The same transaction, now with the assertion.
-    expect(second).toEqual({
+    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
+    expect(api.bitcoinCancelPrepare.mock.calls).toEqual([['BitcoinRegtest', PREPARE.prepareId, 'tok']]);
+    // No prompt after the signature, and no challenge either.
+    expect(passkey.prepare).not.toHaveBeenCalled();
+    expect(prompts).toEqual([]);
+  });
+
+  it('starts again with the confirmation first: the next send reads the setting and asks before it signs', async () => {
+    const first = setup(false);
+    first.api.bitcoinSubmit.mockRejectedValue(confirmationRequired());
+    await failure(first.send.send(PARAMS, first.click));
+
+    // The app starts the payment again; the setting is on now.
+    const again = setup(true);
+    await again.send.send(PARAMS, again.click);
+    const steps = order(again.passkey.required, again.passkey.prepare, again.click, again.prompts[0], again.sign);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(again.api.bitcoinSubmit.mock.calls[0][1]).toMatchObject({ confirmation: CONFIRMATION });
+  });
+
+  it('discards the payment as well when its assertion did not count', async () => {
+    const { api, prompts, send, click } = setup(true);
+    api.bitcoinSubmit.mockRejectedValue(confirmationRequired());
+
+    expect(await failure(send.send(PARAMS, click))).toBeInstanceOf(PaymentConfirmationRestartError);
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toHaveBeenCalledTimes(1);
+    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
+    expect(api.bitcoinCancelPrepare).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a kept signed payment that submit() is given again', async () => {
+    const { api, passkey, send } = setup(true);
+    const prepared = await send.prepare(PARAMS);
+    const signed = send.sign(prepared);
+    api.bitcoinSubmit.mockRejectedValue(confirmationRequired());
+
+    const error = await failure(send.submit(prepared, signed, { outcomeUnknown: true }));
+
+    expect(error).toBeInstanceOf(PaymentConfirmationRestartError);
+    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
+    expect(api.bitcoinCancelPrepare).toHaveBeenCalledTimes(1);
+    expect(passkey.prepare).not.toHaveBeenCalled();
+    // The discard still stands when the release itself fails.
+    api.bitcoinCancelPrepare.mockRejectedValue(new ApiException(404, 'PrepareNotFound', 'PrepareNotFound'));
+    expect(await failure(send.submit(prepared, signed))).toBeInstanceOf(PaymentConfirmationRestartError);
+  });
+
+  it('says the same with the feature switched off in the app', async () => {
+    const { api, send, click } = setup(false, { options: { paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED } });
+    api.bitcoinSubmit.mockRejectedValue(confirmationRequired());
+
+    expect(await failure(send.send(PARAMS, click))).toBeInstanceOf(PaymentConfirmationRestartError);
+    expect(api.bitcoinCancelPrepare).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BitcoinSend: paymentConfirmation is required', () => {
+  it.each([
+    ['none', {}],
+    ['undefined', { paymentConfirmation: undefined }],
+    ['an object that is no payment confirmation', { paymentConfirmation: { required: async () => false } }],
+  ])('refuses to be built with %s', (_label, options) => {
+    const build = () =>
+      new BitcoinSend({ api: {} as WalletApi, keys: ring(), ...options } as unknown as BitcoinSendOptions);
+    expect(build).toThrow(WalletError);
+    expect(build).toThrow(/paymentConfirmation/);
+  });
+
+  it('takes the explicit disabled instance: nothing is read and nothing asked', async () => {
+    const { api, send } = setup(false, { options: { paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED } });
+    let seen: BitcoinSendApproval | undefined;
+
+    const result = await send.send(PARAMS, (_prepared, approval) => {
+      seen = approval;
+      approval.approve();
+      return true;
+    });
+
+    expect(seen?.passkeyRequired).toBe(false);
+    expect(api.bitcoinSubmit.mock.calls[0][1]).toEqual({
+      prepareId: PREPARE.prepareId,
+      transactionHex: result.signed.hex,
+    });
+  });
+});
+
+describe('BitcoinSend.cancelPayment: a cancellation is a payment', () => {
+  function cancelling(setting: boolean) {
+    const context = setup(setting);
+    const prepared = { blockchain: 'BitcoinRegtest' as const, prepare: PREPARE, summary: {} };
+    jest.spyOn(context.send, 'prepareCancel').mockResolvedValue(prepared as never);
+    return context;
+  }
+
+  it('fetches the challenge before the confirm step, opens the prompt in the click and signs after it', async () => {
+    const { api, passkey, prompts, send, sign, click } = cancelling(true);
+
+    const result = await send.cancelPayment('ab'.repeat(32), click);
+
+    expect(passkey.prepare.mock.calls).toEqual([['bitcoin', PREPARE.prepareId]]);
+    const steps = order(passkey.prepare, click, prompts[0], sign);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(api.bitcoinSubmit.mock.calls[0][1]).toEqual({
       prepareId: PREPARE.prepareId,
       transactionHex: result.signed.hex,
       confirmation: CONFIRMATION,
     });
   });
 
-  it.each([
-    ['with wallet-api’s sentence', true],
-    ['without it', false],
-  ])('never loops when wallet-api still asks for the passkey after the assertion (%s)', async (_label, userMessage) => {
-    const { api, passkey, send, sign, confirm } = setup(false);
-    api.bitcoinSubmit.mockRejectedValue(required(userMessage));
+  it('signs nothing without the prompt, and discards a cancellation wallet-api refuses for want of it', async () => {
+    const missing = cancelling(true);
+    expect(await failure(missing.send.cancelPayment('ab'.repeat(32), () => true))).toMatchObject({
+      code: 'passkey-not-started',
+    });
+    expect(missing.sign).not.toHaveBeenCalled();
+    expect(missing.api.bitcoinCancelPrepare).toHaveBeenCalledTimes(1);
 
-    const error = (await failure(send.send(PARAMS, confirm))) as BitcoinSubmitError;
-
-    expect(error).toBeInstanceOf(BitcoinSubmitError);
-    expect(error.code).toBe('submit-refused');
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(2);
-    expect(sign).toHaveBeenCalledTimes(1);
-    expect(error.refusal?.code).toBe(userMessage ? 'PaymentConfirmationRequired' : undefined);
-  });
-
-  it.each([
-    ['with wallet-api’s sentence', true],
-    ['without it', false],
-  ])('keeps the signed payment when the late prompt gives no assertion (%s)', async (_label, userMessage) => {
-    const { api, passkey, send, confirm } = setup(false);
-    api.bitcoinSubmit.mockRejectedValue(required(userMessage));
-    const declined = new PasskeyDeclinedError(new Error('cancelled'));
-    passkey.confirm.mockRejectedValue(declined);
-
-    const error = (await failure(send.send(PARAMS, confirm))) as BitcoinSubmitError;
-
-    expect(error).toBeInstanceOf(BitcoinSubmitError);
-    expect(error.code).toBe('submit-refused');
-    expect((error as { cause?: unknown }).cause).toBe(declined);
-    expect(error.refusal?.code).toBe(userMessage ? 'PaymentConfirmationRequired' : undefined);
-    expect(error.signed.txid).toBe(PREPARE.txid);
-    // Nothing was stored, so nothing is sent a second time and nothing is released: the app may submit again.
-    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
-    expect(api.bitcoinCancelPrepare).not.toHaveBeenCalled();
-
-    // Submitting the kept payment again asks the passkey again and sends the same transaction.
-    passkey.confirm.mockResolvedValue(CONFIRMATION);
-    api.bitcoinSubmit
-      .mockRejectedValueOnce(required(userMessage))
-      .mockResolvedValue({ txid: PREPARE.txid, prepareId: PREPARE.prepareId, alreadySubmitted: false });
-    await expect(send.submit(error.prepared, error.signed)).resolves.toMatchObject({ txid: PREPARE.txid });
-    expect(api.bitcoinSubmit).toHaveBeenLastCalledWith(
-      'BitcoinRegtest',
-      { prepareId: PREPARE.prepareId, transactionHex: error.signed.hex, confirmation: CONFIRMATION },
-      'tok',
+    const late = cancelling(false);
+    late.api.bitcoinSubmit.mockRejectedValue(confirmationRequired());
+    expect(await failure(late.send.cancelPayment('ab'.repeat(32), late.click))).toBeInstanceOf(
+      PaymentConfirmationRestartError,
     );
-  });
-
-  it('reports the refusal as before when it was given no way to ask the passkey', async () => {
-    const { api, passkey, send, confirm } = setup('none');
-    api.bitcoinSubmit.mockRejectedValue(required());
-
-    const error = (await failure(send.send(PARAMS, confirm))) as BitcoinSubmitError;
-
-    expect(error.code).toBe('submit-refused');
-    expect(error.refusal).toMatchObject({ code: 'PaymentConfirmationRequired', retryable: false });
-    expect(passkey.confirm).not.toHaveBeenCalled();
-    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
-  });
-
-  it('needs no new assertion to submit a payment again that wallet-api already holds', async () => {
-    const { api, passkey, send, confirm } = setup(true);
-    const first = await send.send(PARAMS, confirm);
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-
-    // wallet-api answers a repeated submit of a queued payment without asking: no signature is stored.
-    api.bitcoinSubmit.mockResolvedValue({ txid: PREPARE.txid, prepareId: PREPARE.prepareId, alreadySubmitted: true });
-    await expect(send.submit(first.prepared, first.signed)).resolves.toMatchObject({ alreadySubmitted: true });
-
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(passkey.required).toHaveBeenCalledTimes(1);
-    expect(api.bitcoinSubmit).toHaveBeenLastCalledWith(
-      'BitcoinRegtest',
-      { prepareId: PREPARE.prepareId, transactionHex: first.signed.hex },
-      'tok',
-    );
-  });
-
-  it('sends an assertion the caller hands to submit()', async () => {
-    const { api, passkey, send } = setup('none');
-    const prepared = await send.prepare(PARAMS);
-    const signed = send.sign(prepared);
-
-    await send.submit(prepared, signed, { confirmation: CONFIRMATION });
-
-    expect(api.bitcoinSubmit).toHaveBeenCalledWith(
-      'BitcoinRegtest',
-      { prepareId: PREPARE.prepareId, transactionHex: signed.hex, confirmation: CONFIRMATION },
-      'tok',
-    );
-    expect(passkey.confirm).not.toHaveBeenCalled();
-  });
-});
-
-describe('BitcoinSend reports the passkey prompt', () => {
-  function reporting(setting: boolean, onPasskeyPrompt?: (state: 'open' | 'closed') => void) {
-    const context = setup(setting);
-    const events: string[] = [];
-    context.passkey.confirm.mockImplementation(async () => {
-      events.push('prompt');
-      return CONFIRMATION;
-    });
-    const send = new BitcoinSend({
-      api: context.api as unknown as WalletApi,
-      keys: ring(),
-      token: 'tok',
-      submitBackoffMs: () => 0,
-      now: NOW,
-      paymentConfirmation: context.passkey as PaymentPasskey,
-      onPasskeyPrompt: onPasskeyPrompt ?? ((state) => events.push(state)),
-    });
-    const signing = jest.spyOn(send, 'sign');
-    const original = BitcoinSend.prototype.sign;
-    signing.mockImplementation(function (this: BitcoinSend, prepared) {
-      events.push('sign');
-      return original.call(send, prepared);
-    });
-    const confirm = jest.fn((): boolean => {
-      events.push('confirm');
-      return true;
-    });
-    return { ...context, send, events, confirm };
-  }
-
-  it('says open after the confirmation and closed before the key signs', async () => {
-    const { send, events, confirm } = reporting(true);
-
-    await send.send(PARAMS, confirm);
-
-    expect(events).toEqual(['confirm', 'open', 'prompt', 'closed', 'sign']);
-  });
-
-  it('says closed as well when the prompt gives no assertion, and nothing is signed', async () => {
-    const { send, events, confirm, passkey } = reporting(true);
-    passkey.confirm.mockImplementation(async () => {
-      events.push('prompt');
-      throw new PasskeyDeclinedError(new Error('cancelled'));
-    });
-
-    expect(((await failure(send.send(PARAMS, confirm))) as { code?: string }).code).toBe('passkey-declined');
-    expect(events).toEqual(['confirm', 'open', 'prompt', 'closed']);
-  });
-
-  it('reports nothing while the setting is off, and nothing when the user declines', async () => {
-    const off = reporting(false);
-    await off.send.send(PARAMS, off.confirm);
-    expect(off.events).toEqual(['confirm', 'sign']);
-
-    const declined = reporting(true);
-    await failure(declined.send.send(PARAMS, () => false));
-    expect(declined.events).toEqual([]);
-  });
-
-  it('reports the late prompt after wallet-api asked for the passkey, around that prompt only', async () => {
-    const { api, send, events, confirm } = reporting(false);
-    api.bitcoinSubmit.mockRejectedValueOnce(required());
-
-    await send.send(PARAMS, confirm);
-
-    expect(events).toEqual(['confirm', 'sign', 'open', 'prompt', 'closed']);
-    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(2);
-  });
-
-  it('goes on with the payment when the report itself fails', async () => {
-    const { api, send, confirm, passkey } = reporting(true, () => {
-      throw new Error('screen gone');
-    });
-
-    await expect(send.send(PARAMS, confirm)).resolves.toMatchObject({ txid: PREPARE.txid });
-    expect(passkey.confirm).toHaveBeenCalledTimes(1);
-    expect(api.bitcoinSubmit).toHaveBeenCalledTimes(1);
+    expect(late.api.bitcoinSubmit).toHaveBeenCalledTimes(1);
+    expect(late.api.bitcoinCancelPrepare).toHaveBeenCalledTimes(1);
   });
 });

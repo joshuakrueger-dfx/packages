@@ -24,6 +24,7 @@ import {
   katKeys,
   OTHER_IDENTITY,
 } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -115,6 +116,7 @@ async function start(options: Partial<SparkDeviceSessionOptions> = {}, connect =
   const env = environment();
   const poll = polls(api);
   const session = new SparkDeviceSession({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     enabled: true,
     api,
     loader,
@@ -496,7 +498,13 @@ describe('SparkDeviceSession: connect and disconnect', () => {
   it('runs with the browser environment and the clock by default', async () => {
     const api = fakeWalletApi();
     polls(api);
-    const session = new SparkDeviceSession({ enabled: true, api, loader: fakeLoader(), accountId: FAKE_ACCOUNT_ID });
+    const session = new SparkDeviceSession({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      enabled: true,
+      api,
+      loader: fakeLoader(),
+      accountId: FAKE_ACCOUNT_ID,
+    });
     await session.connect(katKeys());
     await flush();
     expect(session.sessionState.status).toBe('running');

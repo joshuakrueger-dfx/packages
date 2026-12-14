@@ -13,6 +13,7 @@ import {
 import { bitcoinOutputScript, btcSignerNetwork, signBitcoinPsbt } from '../signing/bitcoin-psbt';
 import { WalletError } from '../util/errors';
 import { FOREIGN_SCRIPT, fundingTransaction } from './bitcoin-funding';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../session/payment-confirmation';
 
 const ABANDON = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const RECEIVE0 = 'bcrt1q6rz28mcfaxtmd6v789l9rrlrusdprr9pz3cppk';
@@ -200,6 +201,7 @@ function fakeApi(prepare: WalletBitcoinPrepare) {
 
 function sender(api: ReturnType<typeof fakeApi>, overrides: { submitAttempts?: number; now?: () => number } = {}) {
   return new BitcoinSend({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     api: api as unknown as WalletApi,
     keys: ring(),
     submitBackoffMs: () => 0,
@@ -268,7 +270,12 @@ describe('BitcoinSend', () => {
   it('prepares on the server, verifies, signs on the device and submits the raw transaction', async () => {
     const prepare = serverPrepare();
     const api = fakeApi(prepare);
-    const send = new BitcoinSend({ api: api as unknown as WalletApi, keys: ring(), token: 'wallet-token' });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api: api as unknown as WalletApi,
+      keys: ring(),
+      token: 'wallet-token',
+    });
     const confirm = jest.fn(() => true);
 
     const result = await send.send(PARAMS, confirm);
@@ -286,7 +293,10 @@ describe('BitcoinSend', () => {
       'wallet-token',
     );
     expect(api.bitcoinFees).toHaveBeenCalledWith('BitcoinRegtest', 'wallet-token');
-    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ prepare }));
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ prepare }),
+      expect.objectContaining({ passkeyRequired: false }),
+    );
     expect(result.prepared.summary.fee).toBe(442n);
     expect(result.prepared.feeRate).toEqual({ satPerVb: 2, exact: false });
     expect(result.prepared.vsize).toEqual({ min: 220, max: 221 });
@@ -400,7 +410,10 @@ describe('BitcoinSend', () => {
     const api = fakeApi({ ...serverPrepare(), fiat });
     const confirm = jest.fn(() => true);
     const result = await sender(api).send(PARAMS, confirm);
-    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ prepare: expect.objectContaining({ fiat }) }));
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ prepare: expect.objectContaining({ fiat }) }),
+      expect.anything(),
+    );
     expect(result.prepared.prepare.fiat).toEqual(fiat);
     expect(result.prepared.summary.fee).toBe(442n);
   });
@@ -451,7 +464,12 @@ describe('BitcoinSend', () => {
 
   it('cancels a prepared payment with the session token and passes a refusal on', async () => {
     const api = fakeApi(serverPrepare());
-    const send = new BitcoinSend({ api: api as unknown as WalletApi, keys: ring(), token: 'wallet-token' });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api: api as unknown as WalletApi,
+      keys: ring(),
+      token: 'wallet-token',
+    });
     await expect(send.cancel('p-1')).resolves.toBeUndefined();
     expect(api.bitcoinCancelPrepare).toHaveBeenCalledWith('BitcoinRegtest', 'p-1', 'wallet-token');
     const refusal = new Error('409 PrepareAlreadySubmitted');
@@ -828,14 +846,24 @@ describe('BitcoinSend', () => {
       alreadySubmitted: true,
       status: 'queued',
     });
-    const send = new BitcoinSend({ api: api as unknown as WalletApi, keys: ring(), token: 'session' });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api: api as unknown as WalletApi,
+      keys: ring(),
+      token: 'session',
+    });
     await expect(send.outcome(prepare.prepareId)).resolves.toMatchObject({ status: 'queued', alreadySubmitted: true });
     expect(api.bitcoinSubmit).toHaveBeenCalledWith('BitcoinRegtest', { prepareId: prepare.prepareId }, 'session');
   });
 
   it('asks wallet-api for the receive scan with the first 50 receive addresses of this device', async () => {
     const api = fakeApi(serverPrepare());
-    const send = new BitcoinSend({ api: api as unknown as WalletApi, keys: ring(), token: 'session' });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api: api as unknown as WalletApi,
+      keys: ring(),
+      token: 'session',
+    });
     await send.receiveAccount();
     await send.receiveAccount(10);
     const [[, first, token], [, second]] = api.bitcoinAccount.mock.calls as unknown as [
@@ -907,6 +935,7 @@ describe('BitcoinSend', () => {
       .mockResolvedValueOnce({ txid: prepare.txid, prepareId: prepare.prepareId, alreadySubmitted: true });
     const waits: number[] = [];
     const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       api: api as unknown as WalletApi,
       keys: ring(),
       now: NOW,
@@ -929,6 +958,7 @@ describe('BitcoinSend', () => {
       const failing = fakeApi(prepare);
       failing.bitcoinSubmit.mockRejectedValue(new ApiException(503, 'Unavailable'));
       const retrying = new BitcoinSend({
+        paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
         api: failing as unknown as WalletApi,
         keys: ring(),
         now: NOW,
@@ -945,6 +975,7 @@ describe('BitcoinSend', () => {
     const expiring = fakeApi(prepare);
     expiring.bitcoinSubmit.mockRejectedValue(new ApiException(503, 'Unavailable'));
     const late = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       api: expiring as unknown as WalletApi,
       keys: ring(),
       now: () => Date.parse(prepare.expiresAt) - 400,
@@ -964,7 +995,11 @@ describe('BitcoinSend', () => {
 
   it('picks the wallet-api blockchain from the ring network', () => {
     const testnet = KeyRing.fromMnemonic(ABANDON, { bitcoinNetwork: 'testnet4' });
-    const send = new BitcoinSend({ api: {} as WalletApi, keys: testnet });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api: {} as WalletApi,
+      keys: testnet,
+    });
     expect(send.blockchain).toBe('BitcoinTestnet4');
   });
 });

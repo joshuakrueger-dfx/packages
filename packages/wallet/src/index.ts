@@ -162,10 +162,21 @@ export { PasskeyAuth, PasskeyRefusedError } from './session/passkey-auth';
 export type { WalletState, AuthResult, PasskeyRefusal, RegisterExtras, PasskeyAuthDeps } from './session/passkey-auth';
 export {
   PaymentConfirmation,
+  PaymentApproval,
   PasskeyDeclinedError,
+  PaymentConfirmationRestartError,
+  PAYMENT_CONFIRMATION_DISABLED,
+  PAYMENT_CHALLENGE_LIFETIME_MS,
+  PAYMENT_CHALLENGE_REFRESH_MS,
   isPaymentConfirmationRequired,
+  isPaymentPasskey,
 } from './session/payment-confirmation';
-export type { PaymentConfirmationOptions, PaymentPasskey } from './session/payment-confirmation';
+export type {
+  PaymentApprovalOptions,
+  PaymentConfirmationOptions,
+  PaymentPasskey,
+  PreparedPasskeyConfirmation,
+} from './session/payment-confirmation';
 export { WalletApiAuth } from './session/wallet-api-auth';
 export type { RecoveryExport, WalletApiAuthDeps, WalletApiAuthResult } from './session/wallet-api-auth';
 export {
@@ -182,6 +193,7 @@ export type {
   BitcoinFeeRateBound,
   BitcoinSendOptions,
   BitcoinSendKeyOptions,
+  BitcoinSendApproval,
   BitcoinSendPasskeyPrompt,
   BitcoinSendSignerOptions,
   BitcoinSendParams,

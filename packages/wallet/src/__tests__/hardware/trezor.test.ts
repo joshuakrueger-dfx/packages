@@ -17,6 +17,7 @@ import {
   ring,
   signContext,
 } from './fixtures';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const MANIFEST = { appName: 'Test app', appUrl: 'https://example.com', email: 'test@example.com' };
 
@@ -221,7 +222,13 @@ describe('TrezorSigner', () => {
       ok({ signatures: connectSignatures(prepare.psbt), serializedTx: '' }),
     );
     const { api } = fakeWalletApi(prepare);
-    const result = await new BitcoinSend({ api, account, signer: trezor, now: NOW }).send(SEND_PARAMS, () => true);
+    const result = await new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account,
+      signer: trezor,
+      now: NOW,
+    }).send(SEND_PARAMS, () => true);
     expect(result.txid).toBe(prepare.txid);
     expect(result.signed.hex).toBe(signBitcoinPsbt(RING, prepare.psbt).hex);
 

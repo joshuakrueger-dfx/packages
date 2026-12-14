@@ -48,6 +48,7 @@ import {
   SparkDeviceSessionOptions,
 } from '../../index';
 import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 
@@ -220,6 +221,7 @@ async function start(claims: Claim[] = [CLAIM], options: Partial<SparkDeviceSess
   const waiting: ((value: { requests: WalletSparkSignRequest[] }) => void)[] = [];
   api.sparkSignRequests.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
   const session = new SparkDeviceSession({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     enabled: true,
     api,
     loader: fakeLoader(fakeModule(signers)),

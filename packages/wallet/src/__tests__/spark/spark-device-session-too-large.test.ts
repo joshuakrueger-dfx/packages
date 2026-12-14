@@ -10,6 +10,7 @@ import { sparkClaimSigningPayload } from '../../spark/device/spark-claim-payload
 import { SPARK_REQUEST_POLL_MS, SparkDeviceSession } from '../../spark/device/spark-device-session';
 import { bytesToHex, hexToBytes } from '../../util/bytes';
 import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -109,6 +110,7 @@ async function start(
   });
   prepare?.(api);
   const session = new SparkDeviceSession({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     enabled: true,
     api,
     loader: fakeLoader(fakeModule(signers)),

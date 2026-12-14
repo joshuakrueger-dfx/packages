@@ -7,6 +7,7 @@ import { BitcoinSend, BitcoinSubmitError, verifyBitcoinCancelPrepare } from '../
 import { bitcoinOutputScript, btcSignerNetwork, signBitcoinPsbt } from '../signing/bitcoin-psbt';
 import { WalletError } from '../util/errors';
 import { FOREIGN_SCRIPT, fundingTransaction } from './bitcoin-funding';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../session/payment-confirmation';
 
 const ABANDON = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const RECEIVE0 = 'bcrt1q6rz28mcfaxtmd6v789l9rrlrusdprr9pz3cppk';
@@ -169,6 +170,7 @@ function fakeApi(prepare = serverCancel()) {
 
 function sender(api: ReturnType<typeof fakeApi>) {
   return new BitcoinSend({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     api: api as unknown as WalletApi,
     keys: ring(),
     token: 'session',
@@ -185,6 +187,7 @@ describe('BitcoinSend cancellation of a sent payment', () => {
     expect(api.bitcoinPrepareCancel).toHaveBeenCalledWith('BitcoinRegtest', PAYMENT, 'session');
     expect(confirm).toHaveBeenCalledWith(
       expect.objectContaining({ blockchain: 'BitcoinRegtest', prepare: serverCancel(), summary: expect.anything() }),
+      expect.objectContaining({ passkeyRequired: false }),
     );
     expect(result.signed.txid).toBe(serverCancel().txid);
     expect(api.bitcoinSubmit).toHaveBeenCalledWith(
@@ -264,6 +267,7 @@ describe('BitcoinSend cancellation of a sent payment', () => {
       code: 'confirm-required',
     });
     const signerSend = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       api: api as unknown as WalletApi,
       account: ring(),
       signer: { signPsbt: jest.fn() },

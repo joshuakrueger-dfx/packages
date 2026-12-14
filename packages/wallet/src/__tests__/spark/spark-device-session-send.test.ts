@@ -25,6 +25,7 @@ import { hexToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 import { BOLT11_250K, BOLT11_DONATION } from './bolt11-vectors';
 import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -148,6 +149,7 @@ async function start(options: Partial<SparkDeviceSessionOptions> = {}) {
   const waiting: ((value: { requests: WalletSparkSignRequest[] }) => void)[] = [];
   api.sparkSignRequests.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
   const session = new SparkDeviceSession({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     enabled: true,
     api,
     loader: fakeLoader(fakeModule(signers)),

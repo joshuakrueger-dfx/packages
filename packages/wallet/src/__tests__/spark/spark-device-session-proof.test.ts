@@ -26,6 +26,7 @@ import {
   katSignMessage,
   serverProofMessage,
 } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const SESSION_MESSAGE = serverProofMessage('session', FAKE_ACCOUNT_ID, KAT_IDENTITY, FAKE_CHALLENGE);
@@ -61,6 +62,7 @@ async function start(
   api.sparkSignRequests.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
   prepare?.(api);
   const session = new SparkDeviceSession({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
     enabled: true,
     api,
     loader: fakeLoader(fakeModule(signers)),
@@ -215,6 +217,7 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
     const signers = fakeSigners();
     signProof.mockReturnValue(Uint8Array.from([1, 2, 3]));
     const session = new SparkDeviceSession({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       enabled: true,
       api,
       loader: fakeLoader(fakeModule(signers)),
@@ -238,6 +241,7 @@ describe('SparkDeviceSession: the session start proves the identity', () => {
       return honest(request);
     });
     const session = new SparkDeviceSession({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       enabled: true,
       api,
       loader: fakeLoader(fakeModule(fakeSigners())),

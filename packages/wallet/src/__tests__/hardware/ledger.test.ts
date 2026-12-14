@@ -21,6 +21,7 @@ import {
 } from './fixtures';
 import { BitcoinWatchAccount } from '../../derivation/watch-account';
 import { KeyRing } from '../../derivation/keyring';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 interface FakeLedger {
   transport: { close: jest.Mock };
@@ -189,7 +190,13 @@ describe('LedgerSigner', () => {
     const account = await ledger.connect();
     const prepare = prepareAnswer();
     const { api, bitcoinSubmit } = fakeWalletApi(prepare);
-    const send = new BitcoinSend({ api, account, signer: ledger, now: NOW });
+    const send = new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account,
+      signer: ledger,
+      now: NOW,
+    });
     const result = await send.send(SEND_PARAMS, () => true);
     expect(result.txid).toBe(prepare.txid);
     expect(result.signed.hex).toBe(signBitcoinPsbt(RING, prepare.psbt).hex);

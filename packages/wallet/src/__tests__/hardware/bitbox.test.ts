@@ -16,6 +16,7 @@ import {
   ring,
   signContext,
 } from './fixtures';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 /** A BitBox02 with the test mnemonic, faked at the `bitbox-api` boundary. */
 function fakeBitBox(code: string | null = 'ABCD EFGH') {
@@ -130,7 +131,13 @@ describe('BitBox02Signer', () => {
     const account = await bitbox.connect();
     const prepare = prepareAnswer();
     const { api } = fakeWalletApi(prepare);
-    const result = await new BitcoinSend({ api, account, signer: bitbox, now: NOW }).send(SEND_PARAMS, () => true);
+    const result = await new BitcoinSend({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+      api,
+      account,
+      signer: bitbox,
+      now: NOW,
+    }).send(SEND_PARAMS, () => true);
     expect(result.txid).toBe(prepare.txid);
     expect(result.signed.hex).toBe(signBitcoinPsbt(RING, prepare.psbt).hex);
     expect(fake.paired.btcSignPSBT).toHaveBeenCalledWith(

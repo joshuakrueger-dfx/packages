@@ -9,6 +9,7 @@ import type {
   WalletBitcoinPrepare,
   WalletBitcoinPrepareRequest,
   WalletBitcoinSubmitResponse,
+  WalletPaymentApproval,
   WalletPaymentConfirmation,
 } from '@dfx.swiss/core';
 import { ApiException, walletApiRefusal } from '@dfx.swiss/core';
@@ -26,7 +27,12 @@ import {
 import type { BitcoinPsbtSigner } from '../signing/psbt-signer';
 import { bytesToHex } from '../util/bytes';
 import { WalletError } from '../util/errors';
-import { isPaymentConfirmationRequired } from './payment-confirmation';
+import {
+  isPaymentConfirmationRequired,
+  isPaymentPasskey,
+  PaymentApproval,
+  PaymentConfirmationRestartError,
+} from './payment-confirmation';
 import type { PaymentPasskey } from './payment-confirmation';
 
 /** A payment the user asked for; amounts in integer satoshis. */
@@ -168,20 +174,28 @@ interface BitcoinSendCommonOptions {
   /** Clock for the prepare expiry (default `Date.now`). */
   now?: () => number;
   /**
-   * "Passkey before every payment" (`PaymentConfirmation`). With it, `send()` reads the account's setting from
-   * wallet-api for every payment and, while it is on, asks the passkey after `confirm` and before the key signs;
-   * `submit()` runs the prompt once when wallet-api answers 403 `PaymentConfirmationRequired`. Without it nothing is
-   * read and nothing is asked, and such a refusal is a `submit-refused`.
+   * "Passkey before every payment", required: a `PaymentConfirmation`, or `PAYMENT_CONFIRMATION_DISABLED` for an app
+   * whose feature is off (the constructor throws `invalid-options` without it). `send()` and `cancelPayment()` read
+   * the account's setting from wallet-api for every payment and, while it is on, fetch the challenge before `confirm`
+   * is called; the confirming click opens the prompt (`approval.approve()`), and the key signs only after the
+   * authenticator answered. A payment wallet-api refuses with 403 `PaymentConfirmationRequired` is discarded
+   * (`PaymentConfirmationRestartError`).
    */
-  paymentConfirmation?: PaymentPasskey;
+  paymentConfirmation: PaymentPasskey;
   /**
    * Reports the passkey prompt of "passkey before every payment", so a screen can show it without wrapping
-   * `paymentConfirmation`: `'open'` directly before the prompt is asked for (after `confirm`, or after wallet-api
-   * answered 403 `PaymentConfirmationRequired`), `'closed'` once it has ended, with or without an assertion. It is
-   * not called while the setting is off or without `paymentConfirmation`. What the callback throws is ignored.
+   * `paymentConfirmation`: `'open'` when the confirming click opens the prompt (`approval.approve()`), `'closed'` once
+   * it has ended, with or without an assertion. It is not called while the setting is off. What the callback throws
+   * is ignored.
    */
   onPasskeyPrompt?: (state: BitcoinSendPasskeyPrompt) => void;
 }
+
+/**
+ * The user's yes to a Bitcoin payment (`WalletPaymentApproval` of `@dfx.swiss/core`): `passkeyRequired` says whether
+ * the confirming click opens a passkey prompt, and `approve()` is called synchronously in that click.
+ */
+export type BitcoinSendApproval = WalletPaymentApproval;
 
 /** The passkey prompt of a Bitcoin payment: `open` while the authenticator is asked, `closed` once it has answered. */
 export type BitcoinSendPasskeyPrompt = 'open' | 'closed';
@@ -233,6 +247,12 @@ export class BitcoinSend {
     const account = options.keys ?? options.account;
     if (!account || (!options.keys && typeof options.signer?.signPsbt !== 'function')) {
       throw new WalletError('invalid-options', 'BitcoinSend needs `keys`, or `account` and `signer`');
+    }
+    if (!isPaymentPasskey(options.paymentConfirmation)) {
+      throw new WalletError(
+        'invalid-options',
+        'BitcoinSend needs `paymentConfirmation`: a PaymentConfirmation, or PAYMENT_CONFIRMATION_DISABLED',
+      );
     }
     this.accountKeys = account;
     this.blockchain = WALLET_API_BITCOIN_BLOCKCHAINS[account.bitcoinNetwork];
@@ -391,10 +411,8 @@ export class BitcoinSend {
     signed: SignedBitcoinTransaction,
     submitOptions?: { outcomeUnknown?: boolean; confirmation?: WalletPaymentConfirmation },
   ): Promise<WalletBitcoinSubmitResponse> {
-    const passkey = this.options.paymentConfirmation;
     /** The passkey assertion for this prepared payment, while the account asks for one. */
-    let confirmation = submitOptions?.confirmation;
-    let asked = false;
+    const confirmation = submitOptions?.confirmation;
     const attempts = Math.max(1, Math.floor(this.options.submitAttempts ?? 6));
     const backoff = this.options.submitBackoffMs ?? ((attempt: number) => Math.min(500 * 2 ** attempt, 8000));
     const now = this.options.now ?? Date.now;
@@ -415,24 +433,15 @@ export class BitcoinSend {
         const status = error instanceof ApiException ? error.statusCode : undefined;
         const retryable = status !== undefined && (status === 0 || status === 408 || status === 429 || status >= 500);
         const refusal = walletApiRefusal(error);
-        // The account's setting "passkey before every payment" is on and this request carried no assertion: it was
-        // switched on meanwhile, or this is a kept signed payment that was never stored. wallet-api stored nothing.
-        // The passkey is asked once and the same request repeated once, with the same signed transaction; never a
-        // second prompt, and never another transaction.
-        if (isPaymentConfirmationRequired(error) && passkey && !asked) {
-          asked = true;
-          try {
-            confirmation = await this.askPasskey(passkey, prepareId);
-          } catch (cause) {
-            throw new BitcoinSubmitError(
-              'submit-refused',
-              'The payment was not confirmed with the passkey; nothing was sent',
-              prepared,
-              signed,
-              { cause, ...(refusal ? { refusal } : {}) },
-            );
-          }
-          continue;
+        // The account's setting "passkey before every payment" is on and this request carried no assertion that
+        // counts: the setting was switched on after the payment was prepared, or this is a kept signed payment that
+        // was never stored. wallet-api stored nothing. The passkey is never asked after the signature: this
+        // transaction is discarded (its prepare released, the signed bytes not handed back) and the payment starts
+        // again, with the confirmation first.
+        if (isPaymentConfirmationRequired(error)) {
+          this.unknownOutcomes.delete(prepareId);
+          await this.release(prepareId);
+          throw new PaymentConfirmationRestartError(error);
         }
         // A final refusal is wallet-api's stored outcome of this prepareId, also after a lost answer.
         if (refusal && !refusal.retryable) {
@@ -501,68 +510,71 @@ export class BitcoinSend {
     }
   }
 
-  /** Asks the passkey for this prepared payment and reports the prompt to `onPasskeyPrompt`. */
-  private async askPasskey(passkey: PaymentPasskey, prepareId: string): Promise<WalletPaymentConfirmation> {
-    this.reportPasskeyPrompt('open');
+  /**
+   * The confirm step of a prepared payment or cancellation, with "passkey before every payment": everything
+   * asynchronous of the passkey (the account's setting, the challenge for this `prepareId`) runs before `confirm` is
+   * called; `confirm` gets the approval whose `approve()` the confirming click calls; and the assertion is awaited
+   * before anything is signed. Answers the assertion, or `undefined` while the account asks for none. Throws
+   * `send-cancelled` when the user declines; whatever fails here, nothing was signed.
+   */
+  private async confirmed<P extends SubmittableBitcoinPayment>(
+    prepared: P,
+    confirm: (prepared: P, approval: BitcoinSendApproval) => boolean | Promise<boolean>,
+    declined: string,
+  ): Promise<WalletPaymentConfirmation | undefined> {
+    const approval = await PaymentApproval.open(
+      this.options.paymentConfirmation,
+      'bitcoin',
+      prepared.prepare.prepareId,
+      { onPrompt: this.options.onPasskeyPrompt },
+    );
+    let yes: boolean;
     try {
-      return await passkey.confirm('bitcoin', prepareId);
+      yes = (await confirm(prepared, approval)) === true;
     } finally {
-      this.reportPasskeyPrompt('closed');
+      approval.close();
     }
-  }
-
-  private reportPasskeyPrompt(state: BitcoinSendPasskeyPrompt): void {
-    try {
-      this.options.onPasskeyPrompt?.(state);
-    } catch {
-      // A screen that fails to show the prompt does not change the payment.
-    }
+    if (!yes) throw new WalletError('send-cancelled', declined);
+    // The order is binding: the key signs only after the authenticator answered. A prompt that gives nothing
+    // (`passkey-declined`), or one that was not started in the click (`passkey-not-started`), ends the payment
+    // unsigned, like a declined confirmation.
+    return approval.confirmation();
   }
 
   /**
    * prepare → verify → `confirm` (the app shows `prepared.summary`, including the fee; `false` cancels) → sign →
-   * submit. `confirm` is required: nothing is signed without the user seeing the fee. Throws
-   * `WalletError('send-cancelled')` when the user declines; then, when `confirm` throws, and when signing fails, the
-   * prepared payment is released on wallet-api ({@link cancel}) so its coins are free for the next payment at once.
-   * Once signed, a failure is a {@link BitcoinSubmitError}
-   * carrying `prepared` and `signed`: the app must then call `submit()` with them and must not repeat `send()`,
-   * because a new prepare spends other UTXOs and can pay a second time.
+   * submit. `confirm` is required: nothing is signed without the user seeing the fee. It gets the prepared payment
+   * and its approval: the handler of the confirming click calls `approval.approve()` synchronously and then answers
+   * `true`; while `approval.passkeyRequired`, that call opens the passkey prompt inside the click, and the key signs
+   * only after the authenticator answered. Throws `WalletError('send-cancelled')` when the user declines; then, when
+   * `confirm` throws, when the passkey does not confirm, and when signing fails, the prepared payment is released on
+   * wallet-api ({@link cancel}) so its coins are free for the next payment at once.
+   *
+   * What is signed is exactly what `confirm` showed: `prepared.summary` is read from the PSBT on this device, the
+   * key signs that PSBT and nothing else, and the signed transaction must have the prepared txid. There is no second
+   * prepare inside `send()`, so the fee cannot change after the confirmation.
+   *
+   * Once signed, a failure is a {@link BitcoinSubmitError} carrying `prepared` and `signed`: the app must then call
+   * `submit()` with them and must not repeat `send()`, because a new prepare spends other UTXOs and can pay a second
+   * time. The one exception is {@link PaymentConfirmationRestartError}: wallet-api stored nothing, the transaction is
+   * discarded, and the payment is started again.
    */
   async send(
     params: BitcoinSendParams,
-    confirm: (prepared: PreparedBitcoinSend) => boolean | Promise<boolean>,
+    confirm: (prepared: PreparedBitcoinSend, approval: BitcoinSendApproval) => boolean | Promise<boolean>,
   ): Promise<BitcoinSendResult> {
     if (typeof confirm !== 'function') {
       throw new WalletError('confirm-required', 'send() needs a confirm callback that shows the payment');
     }
     const prepared = await this.prepare(params);
-    const passkey = this.options.paymentConfirmation;
-    let confirmed: boolean;
-    /** Whether the account asks for the passkey before this payment: read from wallet-api for this payment. */
-    let passkeyRequired = false;
-    try {
-      // Read before the user is asked, so that after the confirming click only the challenge request stands between
-      // the click and the passkey prompt.
-      if (passkey) passkeyRequired = await passkey.required();
-      confirmed = (await confirm(prepared)) === true;
-    } catch (error) {
-      await this.release(prepared.prepare.prepareId);
-      throw error;
-    }
-    if (!confirmed) {
-      // Declined: nothing is signed, and its coins are free again at once.
-      await this.release(prepared.prepare.prepareId);
-      throw new WalletError('send-cancelled', 'The payment was not confirmed');
-    }
     let signed: SignedBitcoinTransaction;
     let confirmation: WalletPaymentConfirmation | undefined;
     try {
-      // The order is binding: the key signs only after the authenticator answered. A prompt that gives nothing
-      // (`passkey-declined`) ends the payment unsigned, like a declined confirmation.
-      if (passkey && passkeyRequired) confirmation = await this.askPasskey(passkey, prepared.prepare.prepareId);
+      confirmation = await this.confirmed(prepared, confirm, 'The payment was not confirmed');
       signed = this.options.keys ? this.sign(prepared) : await this.signAsync(prepared);
     } catch (error) {
-      // Not signed (for example `txid-mismatch`): nothing can be submitted, so its coins are released as well.
+      // Declined, not confirmed with the passkey, or not signed (for example `txid-mismatch`): nothing can be
+      // submitted, so its coins are free again at once.
       await this.release(prepared.prepare.prepareId);
       throw error;
     }
@@ -603,35 +615,29 @@ export class BitcoinSend {
    * submit, like {@link send}: declined (`send-cancelled`), a throwing `confirm` and a failed signature release the
    * prepared cancellation; once signed, a failure is a {@link BitcoinSubmitError} with `prepared` and `signed`, to be
    * submitted again with `submit()`. wallet-api then follows the replacement in the account answer (`cancellation`).
+   * A cancellation is a payment of the wallet: "passkey before every payment" holds for it as for {@link send}
+   * (`approval.approve()` in the confirming click, the assertion before the signature, and
+   * {@link PaymentConfirmationRestartError} when wallet-api asks for one it did not get).
    */
   async cancelPayment(
     txid: string,
-    confirm: (prepared: PreparedBitcoinCancel) => boolean | Promise<boolean>,
+    confirm: (prepared: PreparedBitcoinCancel, approval: BitcoinSendApproval) => boolean | Promise<boolean>,
     options?: { maxFee?: number | bigint },
   ): Promise<WalletBitcoinSubmitResponse & { prepared: PreparedBitcoinCancel; signed: SignedBitcoinTransaction }> {
     if (typeof confirm !== 'function') {
       throw new WalletError('confirm-required', 'cancelPayment() needs a confirm callback that shows the fee');
     }
     const prepared = await this.prepareCancel(txid, options);
-    let confirmed: boolean;
-    try {
-      confirmed = (await confirm(prepared)) === true;
-    } catch (error) {
-      await this.release(prepared.prepare.prepareId);
-      throw error;
-    }
-    if (!confirmed) {
-      await this.release(prepared.prepare.prepareId);
-      throw new WalletError('send-cancelled', 'The cancellation was not confirmed');
-    }
     let signed: SignedBitcoinTransaction;
+    let confirmation: WalletPaymentConfirmation | undefined;
     try {
+      confirmation = await this.confirmed(prepared, confirm, 'The cancellation was not confirmed');
       signed = this.sign(prepared);
     } catch (error) {
       await this.release(prepared.prepare.prepareId);
       throw error;
     }
-    const result = await this.submit(prepared, signed);
+    const result = await this.submit(prepared, signed, confirmation ? { confirmation } : undefined);
     return { ...result, prepared, signed };
   }
 }

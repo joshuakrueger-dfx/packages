@@ -33,6 +33,7 @@ import type { SparkNetwork, SparkNetworkGate, SparkNetworkParams, WalletEnv } fr
 import { bytesToHex, hexToBytes } from '../../util/bytes';
 import { BOLT11_250K, invoiceWithPrefix } from './bolt11-vectors';
 import { FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, KAT, katKeys } from './fake-signers';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -468,6 +469,7 @@ describe('SparkDeviceSession on a network', () => {
       return next.promise;
     });
     const session = new SparkDeviceSession({
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
       enabled: true,
       api,
       loader: fakeLoader(module),
@@ -545,7 +547,18 @@ describe('SparkDeviceSession on a network', () => {
     for (const enabled of [true, false]) {
       const api = fakeWalletApi();
       const loader = fakeLoader();
-      expect(codeOf(() => new SparkDeviceSession({ enabled, api, loader, ...options }))).toBe(code);
+      expect(
+        codeOf(
+          () =>
+            new SparkDeviceSession({
+              paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+              enabled,
+              api,
+              loader,
+              ...options,
+            }),
+        ),
+      ).toBe(code);
       expect(loader.load).not.toHaveBeenCalled();
       expect(api.sparkStartSession).not.toHaveBeenCalled();
     }

@@ -12,6 +12,7 @@ import type {
   SparkWalletSession,
   SparkWalletStopReason,
   WalletApi,
+  WalletPaymentApproval,
   WalletPaymentConfirmation,
   WalletSparkAmountFiat,
   WalletSparkCreateReceiveRequest,
@@ -30,7 +31,12 @@ import type { SparkNetwork } from '../../config/environment';
 import { checkSparkLocalSsp, checkSparkNetwork } from '../../config/spark-network';
 import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
-import { isPaymentConfirmationRequired } from '../../session/payment-confirmation';
+import {
+  isPaymentConfirmationRequired,
+  isPaymentPasskey,
+  PaymentApproval,
+  PaymentConfirmationRestartError,
+} from '../../session/payment-confirmation';
 import type { PaymentPasskey } from '../../session/payment-confirmation';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
@@ -151,12 +157,14 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
    */
   accountId?: string;
   /**
-   * "Passkey before every payment" (`PaymentConfirmation`). With it, `send` reads the account's setting from
-   * wallet-api for every payment and, while it is on, asks the passkey after `confirm` and before the device signs
-   * a package. Without it nothing is read and nothing is asked; wallet-api then refuses the signature of an account
-   * whose setting is on (403 `PaymentConfirmationRequired`), and the send is closed unsigned.
+   * "Passkey before every payment", required: a `PaymentConfirmation`, or `PAYMENT_CONFIRMATION_DISABLED` for an app
+   * whose feature is off (the constructor throws `invalid-options` without it). `send` reads the account's setting
+   * from wallet-api for every payment and, while it is on, fetches the challenge before `confirm` is called; the
+   * confirming click opens the prompt (`approval.approve()`), and the device signs only after the authenticator
+   * answered. A signature wallet-api refuses with 403 `PaymentConfirmationRequired` is discarded and the send
+   * refused (`PaymentConfirmationRestartError`).
    */
-  paymentConfirmation?: PaymentPasskey;
+  paymentConfirmation: PaymentPasskey;
   /** Default: the shared loader of the real SDK. */
   loader?: SparkSdkLoaderLike;
   /** Default: `browserEnvironment()`. */
@@ -352,6 +360,12 @@ export class SparkDeviceSession implements SparkWalletSession {
       env: options.env,
       regtestEnvs: options.regtestEnvs,
     });
+    if (!isPaymentPasskey(options.paymentConfirmation)) {
+      throw new WalletError(
+        'invalid-options',
+        'SparkDeviceSession needs `paymentConfirmation`: a PaymentConfirmation, or PAYMENT_CONFIRMATION_DISABLED',
+      );
+    }
     this.environment = options.environment ?? browserEnvironment();
     this.now = options.now ?? (() => Date.now());
   }
@@ -506,7 +520,10 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   async send(
     request: SparkSendRequest,
-    confirm: (prepared: SparkPreparedSend) => SparkSendDecision | Promise<SparkSendDecision>,
+    confirm: (
+      prepared: SparkPreparedSend,
+      approval: WalletPaymentApproval,
+    ) => SparkSendDecision | Promise<SparkSendDecision>,
     options: SparkSendOptions = {},
   ): Promise<SparkSendResult> {
     this.requireRunning();
@@ -526,7 +543,6 @@ export class SparkDeviceSession implements SparkWalletSession {
     const passkey = this.options.paymentConfirmation;
     /** Whether the account asks for the passkey before this payment; read from wallet-api during this call. */
     let passkeyRequired: boolean | undefined;
-    let askedAfterRefusal = false;
     const renew = async (): Promise<WalletSparkSend> => {
       if (renewals >= SPARK_SEND_MAX_RENEWALS) {
         throw new WalletError('spark-send-expired', 'The send ran out before it was confirmed and signed');
@@ -576,42 +592,56 @@ export class SparkDeviceSession implements SparkWalletSession {
         }
 
         // "Passkey before every payment": the account's setting, read from wallet-api once for this payment and
-        // before the user is asked, so that after the confirming click only the challenge request stands between
-        // the click and the passkey prompt.
-        if (passkey && passkeyRequired === undefined) passkeyRequired = await passkey.required();
+        // before the user is asked.
+        if (passkeyRequired === undefined) passkeyRequired = await passkey.required();
 
-        // A renewed package is confirmed again only when its amount or fee differs from what the user confirmed.
-        if (confirmed?.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat) {
-          progress('confirming', row.id);
-          const decision = await confirm({
-            id: row.id,
-            clientRequestId: intent.clientRequestId,
-            destination,
-            amountSat: pkg.amountSat,
-            feeSat: pkg.feeSat,
-            totalSat: pkg.amountSat + pkg.feeSat,
-            amountFiat: intent.amountFiat ? row.amountFiat : null,
-            rate: intent.amountFiat ? row.rate : null,
-            invoiceExpiresAt: row.invoiceExpiresAt ?? null,
-            expiresAt: row.expiresAt as string,
-            renewals,
+        // A package is confirmed when its amount or fee differs from what the user confirmed, and, while the passkey
+        // is required, every package: each signature needs its own assertion (wallet-api uses one up with one
+        // signature), and a passkey prompt opens only inside a click. So a renewed package is confirmed again then,
+        // with a fresh challenge, even with the same amount and fee.
+        let assertion: WalletPaymentConfirmation | undefined;
+        if (passkeyRequired || confirmed?.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat) {
+          const sendId = row.id;
+          // Everything asynchronous of the passkey runs here, before the confirm step is offered: the challenge for
+          // this send is fetched now, so the confirming click opens the prompt with nothing in between.
+          const approval = await PaymentApproval.open(passkey, 'spark', sendId, {
+            required: passkeyRequired,
+            onPrompt: (state) => {
+              if (state === 'open') progress('verifying', sendId);
+            },
           });
+          progress('confirming', sendId);
+          let decision: SparkSendDecision;
+          try {
+            decision = await confirm(
+              {
+                id: sendId,
+                clientRequestId: intent.clientRequestId,
+                destination,
+                amountSat: pkg.amountSat,
+                feeSat: pkg.feeSat,
+                totalSat: pkg.amountSat + pkg.feeSat,
+                amountFiat: intent.amountFiat ? row.amountFiat : null,
+                rate: intent.amountFiat ? row.rate : null,
+                invoiceExpiresAt: row.invoiceExpiresAt ?? null,
+                expiresAt: row.expiresAt as string,
+                renewals,
+              },
+              approval,
+            );
+          } finally {
+            approval.close();
+          }
           if (decision === 'renew') {
             row = await renew();
             continue;
           }
           if (decision !== true) throw new WalletError('spark-send-declined', 'The user declined the send');
           confirmed = { amountSat: pkg.amountSat, feeSat: pkg.feeSat };
-        }
-
-        // While the setting is on, every signature of a package needs its own passkey assertion for this send, also
-        // the signature of a renewed package the user need not confirm again: wallet-api uses an assertion up with
-        // one signature. The order is binding: the key signs only after the authenticator answered. A prompt that
-        // gives nothing (`passkey-declined`) ends the send unsigned; it is refused like a declined confirmation.
-        let assertion: WalletPaymentConfirmation | undefined;
-        if (passkey && passkeyRequired) {
-          progress('verifying', row.id);
-          assertion = await passkey.confirm('spark', row.id);
+          // The order is binding: the key signs only after the authenticator answered. A prompt that gives nothing
+          // (`passkey-declined`), or one that was not started in the click (`passkey-not-started`), ends the send
+          // unsigned; it is refused at wallet-api.
+          assertion = await approval.confirmation();
         }
 
         // Checked again: the user may have taken long enough for the package to run out.
@@ -627,40 +657,33 @@ export class SparkDeviceSession implements SparkWalletSession {
         };
         signedTransfer = true;
         let runOut = false;
-        for (;;) {
-          try {
-            row = await api.sparkSignSend(
-              row.id,
-              { signature, ...(assertion ? { confirmation: assertion } : {}) },
-              token,
-            );
-          } catch (error) {
-            if (codeOf(error) === 'SparkRequestExpired') {
-              // wallet-api did not take the signature: the package ran out on the way. Nothing is signed there.
-              signedTransfer = false;
-              runOut = true;
-            } else if (isSparkAnswerTooLarge(error)) {
-              // wallet-api did not take the signature and never will: it is not posted again. The send is closed
-              // (refused below) and ends with its own code.
-              signedTransfer = false;
-              throw new SparkSendTooLargeError(row.id);
-            } else if (isPaymentConfirmationRequired(error)) {
-              // The setting is on and this request carried no assertion: it was switched on meanwhile. wallet-api
-              // stored nothing. The passkey is asked once and the same signature posted once more; never a loop.
-              signedTransfer = false;
-              if (!passkey || askedAfterRefusal) throw error;
-              askedAfterRefusal = true;
-              passkeyRequired = true;
-              progress('verifying', row.id);
-              assertion = await passkey.confirm('spark', row.id);
-              signedTransfer = true;
-              continue;
-            } else if (!isLostAnswer(error)) {
-              throw error;
-            }
-            // A lost answer: wallet-api may hold the signature. The send is never renewed now, only followed.
+        try {
+          row = await api.sparkSignSend(
+            row.id,
+            { signature, ...(assertion ? { confirmation: assertion } : {}) },
+            token,
+          );
+        } catch (error) {
+          if (codeOf(error) === 'SparkRequestExpired') {
+            // wallet-api did not take the signature: the package ran out on the way. Nothing is signed there.
+            signedTransfer = false;
+            runOut = true;
+          } else if (isSparkAnswerTooLarge(error)) {
+            // wallet-api did not take the signature and never will: it is not posted again. The send is closed
+            // (refused below) and ends with its own code.
+            signedTransfer = false;
+            throw new SparkSendTooLargeError(row.id);
+          } else if (isPaymentConfirmationRequired(error)) {
+            // The account asks for the passkey and this signature came without an assertion that counts: the setting
+            // was switched on after the send was confirmed. wallet-api stored nothing. The passkey is never asked
+            // after the signature: the signature is discarded, the send refused (below), and the app starts the
+            // payment again, with the confirmation first.
+            signedTransfer = false;
+            throw new PaymentConfirmationRestartError(error);
+          } else if (!isLostAnswer(error)) {
+            throw error;
           }
-          break;
+          // A lost answer: wallet-api may hold the signature. The send is never renewed now, only followed.
         }
         if (runOut) {
           row = await renew();
