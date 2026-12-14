@@ -1,8 +1,11 @@
 import fixture from '../fixtures/derivation-v1.json';
 import {
   byteArrayHex,
+  checkSparkFiatQuote,
   checkSparkSend,
   confirmedAmountSats,
+  fiatAmountCents,
+  SPARK_FIAT_CURRENCIES,
   parseSparkDestination,
   SparkSendConfirmation,
   SparkSendMismatchError,
@@ -329,6 +332,57 @@ describe('checkSparkSend: every mismatch is refused', () => {
   it.each(cases)('refuses %s', (_label, make, mismatch) => {
     const { row, confirmation } = make();
     expect(mismatchOf(() => checkSparkSend(row, confirmation, { now: NOW }))).toBe(mismatch);
+  });
+});
+
+describe('fiat amounts', () => {
+  it.each([
+    ['10.50', 1050],
+    ['10.5', 1050],
+    ['10', 1000],
+    ['0.01', 1],
+    ['0.1', 10],
+    ['999999999.99', 99_999_999_999],
+  ])('reads %s as %d cents', (amount, cents) => {
+    for (const currency of SPARK_FIAT_CURRENCIES) expect(fiatAmountCents({ amount, currency })).toBe(cents);
+  });
+
+  it.each([
+    ['no object', '10.50'],
+    ['nothing', undefined],
+    ['a list', ['10.50', 'chf']],
+    ['an amount that is a number', { amount: 10.5, currency: 'chf' }],
+    ['a currency wallet-api does not convert', { amount: '10.50', currency: 'gbp' }],
+    ['a currency in upper case', { amount: '10.50', currency: 'CHF' }],
+    ['three decimal places', { amount: '10.500', currency: 'chf' }],
+    ['ten digits before the point', { amount: '1000000000', currency: 'chf' }],
+    ['a leading zero', { amount: '010', currency: 'chf' }],
+    ['a sign', { amount: '-1', currency: 'chf' }],
+    ['a comma', { amount: '10,50', currency: 'chf' }],
+    ['a point without digits', { amount: '10.', currency: 'chf' }],
+    ['zero', { amount: '0', currency: 'chf' }],
+    ['zero cents', { amount: '0.00', currency: 'chf' }],
+  ])('refuses %s', (_label, amountFiat) => {
+    let error: unknown;
+    try {
+      fiatAmountCents(amountFiat);
+    } catch (caught) {
+      error = caught;
+    }
+    expect((error as WalletError).code).toBe('spark-amount-invalid');
+  });
+
+  it('accepts the sats wallet-api converted a fiat amount to, rounded up, and one sat around it', () => {
+    const entered = { amount: '10.50', currency: 'chf' as const };
+    const rate = { currency: 'chf', price: 72514.31, time: '2026-12-11T11:59:50.000Z' };
+    const quote = (sats: number) => ({ amountSats: sats, amountSat: sats, amountFiat: entered, rate });
+    // 10.50 / 72514.31 BTC is 14479.9... sats: wallet-api answers 14480.
+    expect(checkSparkFiatQuote(quote(14480), entered)).toBe(14480);
+    expect(checkSparkFiatQuote(quote(14479), entered)).toBe(14479);
+    expect(mismatchOf(() => checkSparkFiatQuote(quote(14478), entered))).toBe('rate');
+    expect(mismatchOf(() => checkSparkFiatQuote(quote(14481), entered))).toBe('rate');
+    expect(mismatchOf(() => checkSparkFiatQuote({ ...quote(14480), amountSat: 14480.5 }, entered))).toBe('rate');
+    expect(() => checkSparkFiatQuote(quote(14480), { amount: 'x', currency: 'chf' })).toThrow(WalletError);
   });
 });
 
