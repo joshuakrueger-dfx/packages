@@ -417,6 +417,7 @@ export {
   sparkSendRequestOfDestination,
   sparkSendRequestOfSend,
   sparkSendResume,
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
   walletQuery,
   walletReceiptQuery,
 } from './definitions';
@@ -613,6 +614,8 @@ export type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentApproval,
+  WalletPaymentConfirmationChange,
   WalletPaymentConfirmationControl,
   SparkWalletFollowReceiveOptions,
   SparkWalletReceiveOutcome,

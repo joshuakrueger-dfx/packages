@@ -1135,9 +1135,9 @@ describe('WalletApi payment confirmation, "passkey before every payment" (throug
     expect([feature, stage]).toEqual(['paymentConfirmation', 'verifying']);
     const control: PublicWalletPaymentConfirmationControl = {
       setting: async () => true,
-      change: async (value) => value,
+      prepareChange: async () => ({ expiresAt: 0, change: async (value) => value }),
     };
-    return expect(control.change(false)).resolves.toBe(false);
+    return expect(control.prepareChange().then((prepared) => prepared.change(false))).resolves.toBe(false);
   });
 });
 

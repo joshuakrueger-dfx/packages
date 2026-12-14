@@ -107,15 +107,67 @@ export type SparkWalletSendDecision = boolean | 'renew';
 export type SparkWalletSendStage = 'creating' | 'preparing' | 'confirming' | 'verifying' | 'signing' | 'following';
 
 /**
- * "Passkey before every payment" as a screen uses it: reading the account's setting and changing it, which needs a
- * passkey assertion in both directions. `PaymentConfirmation` of `@dfx.swiss/wallet` implements it.
+ * The user's yes to one payment, as the confirm callback of a payment gets it next to what it shows. Safari opens a
+ * passkey prompt only inside the user's own gesture, so the prompt must start in the click handler itself, with
+ * nothing asynchronous before it. Everything asynchronous (reading the account's setting, the challenge of wallet-api
+ * for this payment) is therefore done before the confirm step is offered.
  */
-export interface WalletPaymentConfirmationControl {
-  /** The setting as wallet-api holds it now; `false` while the feature is off. */
-  setting(): Promise<boolean>;
-  /** Asks the passkey and stores the new value; answers the value wallet-api stored. */
+export interface WalletPaymentApproval {
+  /** Whether the account asks for the passkey before this payment ("passkey before every payment" is on). */
+  readonly passkeyRequired: boolean;
+  /**
+   * Call it synchronously in the handler of the confirming click, before the callback answers yes. While
+   * `passkeyRequired` it opens the passkey prompt at once: `navigator.credentials.get` has been called when
+   * `approve()` returns. While it is not, it does nothing. Only the first call counts. A yes without it is refused
+   * (`passkey-not-started`) while `passkeyRequired`, because the prompt could no longer start inside the gesture.
+   */
+  approve(): void;
+}
+
+/**
+ * A change of the setting "passkey before every payment" that is ready for the click: the challenge of wallet-api is
+ * fetched. It lives until `expiresAt` and is used once.
+ */
+export interface WalletPaymentConfirmationChange {
+  /** When the challenge runs out, in milliseconds since the epoch. */
+  readonly expiresAt: number;
+  /**
+   * Call it synchronously in the click handler: it opens the passkey prompt at once (`navigator.credentials.get` has
+   * been called when it returns), then stores the new value and answers the value wallet-api stored.
+   */
   change(passkeyBeforePayment: boolean): Promise<boolean>;
 }
+
+/**
+ * "Passkey before every payment" as a screen uses it: reading the account's setting and changing it, which needs a
+ * passkey assertion in both directions. `PaymentConfirmation` of `@dfx.swiss/wallet` implements it. An app whose
+ * feature is off passes {@link WALLET_PAYMENT_CONFIRMATION_DISABLED}.
+ */
+export interface WalletPaymentConfirmationControl {
+  /** `true` only for the explicit "feature off" instance: nothing is read, the setting counts as off. */
+  readonly disabled?: boolean;
+  /** The setting as wallet-api holds it now; `false` while the feature is off. */
+  setting(): Promise<boolean>;
+  /**
+   * Fetches the challenge for a change of the setting, when the row of the setting is shown and before the user
+   * clicks it; the click then calls `change` of the answer.
+   */
+  prepareChange(): Promise<WalletPaymentConfirmationChange>;
+}
+
+/**
+ * "Passkey before every payment" switched off by the app, said explicitly: the setting is never read and counts as
+ * off, and no change can be prepared (`payment-confirmation-disabled`).
+ */
+export const WALLET_PAYMENT_CONFIRMATION_DISABLED: WalletPaymentConfirmationControl = Object.freeze({
+  disabled: true,
+  setting: async () => false,
+  prepareChange: async (): Promise<WalletPaymentConfirmationChange> => {
+    throw Object.assign(new Error('"Passkey before every payment" is switched off in this app'), {
+      code: 'payment-confirmation-disabled',
+    });
+  },
+});
 
 export interface SparkWalletSendProgress {
   stage: SparkWalletSendStage;
@@ -257,11 +309,15 @@ export interface SparkWalletSession {
   sends(query?: WalletSparkSendsQuery): Promise<WalletSparkSends>;
   /**
    * Creates (or, for a known `clientRequestId`, takes up) the send, lets the user confirm the prepared package,
-   * signs and follows the payment to its end.
+   * signs and follows the payment to its end. `confirm` gets what to show and the approval of this payment: call
+   * `approval.approve()` in the confirming click itself, then answer `true`.
    */
   send(
     request: SparkWalletSendRequest,
-    confirm: (prepared: SparkWalletPreparedSend) => SparkWalletSendDecision | Promise<SparkWalletSendDecision>,
+    confirm: (
+      prepared: SparkWalletPreparedSend,
+      approval: WalletPaymentApproval,
+    ) => SparkWalletSendDecision | Promise<SparkWalletSendDecision>,
     options?: SparkWalletSendOptions,
   ): Promise<SparkWalletSendResult>;
   /** Reads a send by its id, for example after a reload. */

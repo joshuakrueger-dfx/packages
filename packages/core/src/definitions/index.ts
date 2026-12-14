@@ -547,13 +547,20 @@ export type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentApproval,
+  WalletPaymentConfirmationChange,
   WalletPaymentConfirmationControl,
   SparkWalletFollowReceiveOptions,
   SparkWalletReceiveOutcome,
   SparkWalletReceiveResult,
   SparkWalletSendResume,
 } from './spark-wallet';
-export { sparkSendRequestOfDestination, sparkSendRequestOfSend, sparkSendResume } from './spark-wallet';
+export {
+  sparkSendRequestOfDestination,
+  sparkSendRequestOfSend,
+  sparkSendResume,
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
+} from './spark-wallet';
 export type {
   WalletPaymentConfirmation,
   WalletPaymentConfirmationBeginRequest,
