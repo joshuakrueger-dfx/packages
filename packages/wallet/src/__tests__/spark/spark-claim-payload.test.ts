@@ -153,8 +153,12 @@ describe('Spark claim signing payload: bounded by the answer limit of wallet-api
     expect(SPARK_MAX_ANSWER_BYTES).toBe(524_288);
   });
 
-  it('builds a message for packages of exactly the limit in total, and none for one byte more', () => {
-    const half = SPARK_MAX_ANSWER_BYTES / 2;
+  it('builds a message of exactly the limit as a whole, and none for one byte more', () => {
+    // The whole message counts, not only its packages: 104 bytes of tags, transfer id and count, and 80 bytes of
+    // identifier and lengths per operator, are part of it.
+    const head = 64 + 8 + 16 + 8 + 8;
+    expect(head).toBe(104);
+    const half = (SPARK_MAX_ANSWER_BYTES - head - 2 * 80) / 2;
     const atLimit = sparkClaimSigningPayload(
       { transferId: TRANSFER_ID },
       typed([
@@ -163,7 +167,49 @@ describe('Spark claim signing payload: bounded by the answer limit of wallet-api
       ]),
     );
     expect(atLimit).toBeInstanceOf(Uint8Array);
-    expect((atLimit as Uint8Array).length).toBe(64 + 8 + 16 + 8 + 8 + 2 * (8 + 64 + 8) + SPARK_MAX_ANSWER_BYTES);
+    expect((atLimit as Uint8Array).length).toBe(SPARK_MAX_ANSWER_BYTES);
+    const single = sparkClaimSigningPayload(
+      { transferId: TRANSFER_ID },
+      typed([[1, SPARK_MAX_ANSWER_BYTES - head - 80]]),
+    );
+    expect((single as Uint8Array).length).toBe(SPARK_MAX_ANSWER_BYTES);
+    // One byte more as a whole: packages that are below the limit by themselves give no message.
+    expect(
+      sparkClaimSigningPayload({ transferId: TRANSFER_ID }, typed([[1, SPARK_MAX_ANSWER_BYTES - head - 80 + 1]])),
+    ).toBeUndefined();
+    expect(
+      sparkClaimSigningPayload({ transferId: TRANSFER_ID }, typed([[1, SPARK_MAX_ANSWER_BYTES - 1]])),
+    ).toBeUndefined();
+    expect(
+      sparkClaimSigningPayload(
+        { transferId: TRANSFER_ID },
+        typed([
+          [1, SPARK_MAX_ANSWER_BYTES / 2],
+          [2, SPARK_MAX_ANSWER_BYTES / 2],
+        ]),
+      ),
+    ).toBeUndefined();
+    // The operators count as well: three empty packages fit, and what three operators add to two does not.
+    expect(
+      sparkClaimSigningPayload(
+        { transferId: TRANSFER_ID },
+        typed([
+          [1, half],
+          [2, half - 80],
+          [3, 0],
+        ]),
+      ),
+    ).toBeInstanceOf(Uint8Array);
+    expect(
+      sparkClaimSigningPayload(
+        { transferId: TRANSFER_ID },
+        typed([
+          [1, half],
+          [2, half - 79],
+          [3, 0],
+        ]),
+      ),
+    ).toBeUndefined();
 
     expect(
       sparkClaimSigningPayload(

@@ -177,8 +177,11 @@ seed, and only as ciphertext (section "Imported seeds").
   (whose leaf swap with the SSP ends with the claim of the leaves that come back), `prepareLightningReceive`
   (BOLT11) and `signSparkInvoice` (Spark address, sats only) only for a `receive` the user started on this device,
   `prepareTransfer` only as a leaf swap whose receiver is the pinned SSP identity, and `signFrost` and
-  `signLeafRefundSpend` only inside one of these jobs (a `receive` or `send` job must be one of this device).
-  Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. `signMessage` signs one message only: the
+  `signLeafRefundSpend` never in the job `session` and only for a leaf the device has seen in a request it accepted
+  in the same job ([FROST rule](#frost-rule); a `receive` or `send` job must be one of this device).
+  Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. The complete list of what the identity
+  key signs, and the table of every method the device answers, are in
+  [What the device signs](#what-the-device-signs). `signMessage` signs one message only: the
   claim message the device built itself, once, in the job the claim was prepared in; every other message, and so
   every DFX login text, is refused. The rule with the format of the message is its own section,
   [Claim signature rule](#claim-signature-rule). It always
@@ -241,7 +244,10 @@ seed, and only as ciphertext (section "Imported seeds").
   `WalletSparkSendSizeErrorCode` and `WalletSparkStateSizeErrorCode`. Paying the same amount again as it is does not
   help in either case; a smaller amount may.
 - **Wire format:** SDK values travel as JSON; a `Uint8Array` is `{ "$bytes": "<lower-case hex>" }`, a `bigint`
-  `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`).
+  `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`). An object with a key `__proto__`,
+  `constructor` or `prototype` is refused in both directions (`spark-codec-invalid`; a sign request with one is
+  refused with `invalid-request`): assigned to a plain object, `__proto__` would become its prototype, and a check
+  of the request would read fields the request does not own.
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
   waits (up to 60 s) for its payment request. Only receives started this way get their signatures. The answer
   carries `invoiceExpiresAt`, `paid` (`false`, then `true`; `null` for a Spark address), `paidAt` and `paymentId`.
@@ -420,8 +426,12 @@ that signs given bytes) to refuse bytes that contain the title of the identity p
 2. **The open claim.** When the device has answered such a `prepareClaim`, it builds the message of that claim
    itself, from the request it answered and from its own answer, and keeps it as the _open claim_ of that transfer,
    together with the job it was prepared in. There is one open claim per transfer: a new `prepareClaim` for the same
-   transfer replaces it (the older message can no longer be signed, whatever job it was prepared in), and an answer
-   that gives no message closes it.
+   transfer replaces it (the older message can no longer be signed, whatever job it was prepared in). The older
+   claim is closed as soon as the newer request is decided, not only when it is answered: a `prepareClaim` the
+   device refuses, one its signer fails and one whose answer gives no message close it as well. Only a request that
+   is held back while this device is still creating the send it names is not decided yet. The claim is opened after
+   the signer has answered and is still the session's: an answer that arrives after the signer was closed opens
+   nothing.
 3. **Which `signMessage` the device signs.** Only when all of this holds:
    - its bytes are the open claim of a transfer: equal in every byte and in length, nothing before, between or
      after (`policy` otherwise);
@@ -491,9 +501,10 @@ Lightning receive of the local network is refused.
 
 A request or answer of another shape (no UUID, no package, an identifier that is not 32 bytes, an operator twice,
 values that are no bytes) gives no message and opens no claim; `spark-claim-payload.test.ts` pins each of them. So
-does an answer whose encrypted packages are larger than 512 KiB in total (`SPARK_MAX_ANSWER_BYTES`): that is the
-limit wallet-api stores an answer up to, so packages beyond it never reached wallet-api and no claim for them needs a
-signature. The message carries no amount and no network of its own: the amount of a claim is in its leaves, and other
+does an answer whose message would be longer than 512 KiB (`SPARK_MAX_ANSWER_BYTES`), counted over the whole message
+(tags, transfer id, count, and per operator its identifier, the lengths and the package), as the proxy signer of the
+sync service counts it: that is the limit wallet-api stores an answer up to, so packages beyond it never reached
+wallet-api and no claim for them needs a signature. The message carries no amount and no network of its own: the amount of a claim is in its leaves, and other
 leaves give other packages (field 10); open claims belong to one session, which has one network and one signer. At
 most `SPARK_MAX_OPEN_CLAIMS` (16) transfers have an open claim; beyond that the one prepared longest ago is dropped
 and then never signed (preparing a transfer again makes it the newest). The proxy signer of wallet-api's sync service
@@ -635,6 +646,118 @@ for another identity or another time. Every field of both forms is changed, left
 length or a longer encoding; a field, a byte before and a byte after are added; every proper prefix is tried.
 `spark-real-sdk.test.ts` lets the real signer sign an accepted challenge and verifies the signature with
 `@noble/curves`.
+
+### FROST rule
+
+**The device gives a FROST share (`signFrost`) or a refund signature (`signLeafRefundSpend`) only for a leaf it has
+seen in a request it accepted in the same job, and never in the job `session`.** Everything else is refused with
+`policy` (deny by default). The code is `SparkLeafRule` (`src/spark/device/spark-leaf-rule.ts`), `leafRefusal` and the
+`signFrost` and `signLeafRefundSpend` branches of `decideSignRequest`, and `handle` and `send` of
+`SparkDeviceSession`; the tests are `src/__tests__/spark/spark-leaf-rule.test.ts`.
+
+**Why a rule.** Both calls sign a hash with the signing key of the leaf they name: `signFrost` gives the user's share
+of a FROST signature over a sighash, `signLeafRefundSpend` a Schnorr signature over one. The device does not see the
+transaction behind the hash. Without a rule it would sign any hash for any leaf of the wallet whenever some job
+runs, also a job no user action stands behind.
+
+**Which leaves a job has.** A job moves leaves only through a request that names them, and the device accepts such a
+request only under its own rules:
+
+| The device accepted                                                             | Leaves of that job from then on                                       | With an adaptor |
+| ------------------------------------------------------------------------------- | --------------------------------------------------------------------- | --------------- |
+| a `prepareClaim` sign request it answered (jobs `claim`, `send` of this device) | the leaves the claim brings, by `nodeId` of each                      | no              |
+| a `prepareTransfer` sign request it answered (the leaf swap with the pinned SSP) | the leaves it gives away, by `signingKey.derivedFrom` of each         | yes             |
+| the package of a send the user confirmed, once the device has signed it         | the leaves of `package.prepareTransfer`, by `signingKey.derivedFrom` | no              |
+
+- A leaf counts from the moment the signer has answered the request, not from the moment the request arrived: a
+  request the device refused, one its signer failed, and one that was in flight when the signer was closed name
+  nothing. A request whose answer wallet-api did not take (413) is taken back.
+- A leaf is a leaf of exactly the job it was seen in: `claim`, or `send` with the id of that send. The leaf of one
+  send is refused in another send and in `claim`, and the other way round.
+- A `receive` names no leaf (`prepareLightningReceive` and `signSparkInvoice` carry none), so nothing is signed for a
+  leaf in a `receive` job. The payment of an invoice arrives as a transfer and is claimed in a `claim` job.
+- A signature with an adaptor (`adaptorPublicKey` set) is given only for the leaves of a leaf swap: in SDK 0.28.3 only
+  the swap with the SSP makes one (`submit_swap`, `crates/spark/src/services/swap.rs`), for the leaves of the
+  `prepareTransfer` it asked for just before.
+- The leaves of sign requests end with the open claims: with the signer (`disconnect`, `connect`, a pause, a stop)
+  and when a round failed and the session is announced again. The leaves of a signed package stay with the send as
+  long as the send is bound to this session: they come from the user's confirmation, not from the server. A package
+  wallet-api did not take because it ran out counts no longer.
+- Bounds: `SPARK_MAX_JOB_LEAVES` (1024) leaves per job and `SPARK_MAX_LEAF_JOBS` (64) jobs; beyond them the oldest is
+  dropped and then refused.
+
+**What binds a FROST job to a leaf, and what does not.** The job names a leaf id (`derivation: { type: 'signingLeaf',
+leafId }`; every other derivation is refused), and the device derives the signing key for that id itself, from its
+seed. So a share is always one for the key of a leaf the device has seen in this job, and never for the identity
+key, a static-deposit key or the key of another leaf. What the device cannot check is the **sighash**: it does not
+know which transaction of that leaf it co-signs (a refund for this wallet, or one that pays someone else), nor the
+verifying key and the operators' commitments the job carries. That is residual trust in the operators, the trust of
+Spark itself: a user share alone signs nothing, a FROST signature needs the operators' shares as well, and they
+co-sign only transactions they validated. The rule narrows when and for which leaves a share exists: only while a
+job the device accepted is moving exactly these leaves. `signLeafRefundSpend` is a full signature of the leaf key
+over a hash the device cannot read either; SDK 0.28.3 asks for it for the refund fee ladder of a leaf it just
+claimed (`sign_refund_ladder`, `services/transfer.rs`), and the same rule bounds it to those leaves.
+
+**What this refuses in real flows of SDK 0.28.3.** Read from the source of tag 0.28.3 (commit `a2732768`): a claim
+asks `prepareClaim` first and signs the refunds of its leaves afterwards (`prepare_claim_package`,
+`sign_claim_refunds`); a transfer and the leaf swap ask `prepareTransfer` first (`send_transfer_inner`,
+`swap_leaves`); the timelock renewal after a claim or a swap is for the leaves just claimed (`insert_leaves`,
+`check_renew_nodes` in `crates/spark/src/tree/service.rs`). These are answered. One flow is not: the **timelock
+renewal of a leaf no request of the same job names**. The SDK renews a leaf whose refund timelock is about to run
+out, or which came back from a failed Lightning payment (status `Returned`: "it cannot be spent until it is
+renewed", `tree/mod.rs`), when it refreshes its leaves at a sync (`refresh_leaves`, job `claim`) and when it selects
+leaves for a payment (`select_leaves_for_package`, job `send`), and it signs that renewal with `signFrost` for the
+leaf (`timelock_manager.rs`). The device has seen such a leaf in no `prepareClaim` of that job, so it refuses, and
+the leaf stays unspendable (not lost) until a rule for renewals exists. Lifting that needs its own rule and a
+decision; it is not signed by default.
+
+**The tests** run the real session, policy and rule with a fake wallet-api and a fake SDK signer: any sighash for an
+unknown leaf, in `session`, in another job, in another send; leaves of a refused, failed, withdrawn or in-flight
+request; the adaptor; the package before and after the device signed it, and after it ran out; reconnect, pause and
+a failed round; the bounds.
+
+### What the device signs
+
+**The identity key** signs exactly four things, and nothing else:
+
+| #   | What                                                                 | Where                                                                                           | Rule                                              |
+| --- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| a   | the claim message the device built itself                            | sign request `signMessage`, jobs `claim` and `send`                                             | [Claim signature rule](#claim-signature-rule)     |
+| b   | a validated login challenge of an operator or the SSP, of this identity | sign request `signAuthenticationChallenge`, job `session`                                    | [Login challenge rule](#login-challenge-rule)     |
+| c   | the device's own identity proof                                      | the device's foreground flow (`signSparkIdentityProof`), never a sign request                   | "Identity proof" above                            |
+| d   | the signatures inside the transfer packages it built                 | inside `prepareTransfer`: the SDK's signer signs the package it builds (`transferUserSignature`) | pinned receiver and operators, or a confirmed send |
+
+In (d) the signed bytes are built by the SDK's signer itself (`prepare_transfer`,
+`crates/spark/src/signer/spark_signer_adapter.rs` of SDK 0.28.3): per leaf the leaf id, the transfer id and the
+ciphertext of the new key it just encrypted for the receiver, and once the tagged payload of the key packages it
+just encrypted for the operators. No request carries them. The same holds for the signature `signSparkInvoice` makes for a Spark
+invoice of a receive the user started (a Schnorr signature over the invoice hash, not the ECDSA scheme of a to c).
+Every other call that could sign with the identity key is refused: the static-deposit and watchtower calls with a
+`userStatement`, the token calls, a FROST job with the derivation `identity`, and every call of the Breez signer,
+whose root is the identity key.
+
+**Every signer method the device answers, and what it checks.** A method not listed is refused: the static-deposit
+methods, watchtower recovery, `prepareTokenTransaction` and the whole Breez signer with `policy`, an unknown method
+with `unknown-method`. Every request must name a known job, and a `receive` or `send` job must be one this device
+started (`policy` otherwise).
+
+| Method                        | Jobs                                    | What the device checks before the signer is called                                                                                                                                                              | What it cannot check                                             |
+| ----------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `getIdentityPublicKey`        | all                                     | no argument                                                                                                                                                                                                     | public data                                                      |
+| `getPublicKeyForLeaf`         | all                                     | one leaf id                                                                                                                                                                                                     | public data                                                      |
+| `signAuthenticationChallenge` | `session`                               | the bytes are a login challenge in its one encoding, issued to this session's identity key, with a timestamp within 300 s of the device clock; no identity-proof title                                         | who issued the challenge                                         |
+| `signMessage`                 | `claim`, `send`                         | the bytes equal the open claim the device built itself, in the job it was prepared in, once                                                                                                                     | whether the transfer exists                                      |
+| `prepareClaim`                | `claim`, `send`                         | the shape of the request; exactly the pinned operators and threshold                                                                                                                                            | the transfer id and the leaves (the server's word)               |
+| `prepareTransfer`             | all                                     | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold                                                                                                             | the value of the leaves                                          |
+| `prepareLightningReceive`     | `receive` (BOLT11, started here)        | exactly the pinned operators and threshold                                                                                                                                                                      | nothing is signed; a preimage is split                           |
+| `signSparkInvoice`            | `receive` (Spark address, started here) | the kind is `sats`                                                                                                                                                                                              | the invoice behind the hash                                      |
+| `signFrost`                   | `claim`, `receive`, `send`              | every job: `adaptorV2` false; derivation `signingLeaf`; the leaf is one of this job ([FROST rule](#frost-rule)); with an adaptor only a leaf of a leaf swap                                                    | the sighash, the verifying key, the commitments                  |
+| `signLeafRefundSpend`         | `claim`, `receive`, `send`              | the leaf is one of this job                                                                                                                                                                                     | the sighash                                                      |
+
+For `signFrost` and `signLeafRefundSpend` the job `receive` is listed because the job is not refused as such; no
+request of a receive names a leaf, so nothing is signed there. The transfer of a send the user confirmed is not a
+sign request: the device signs `package.prepareTransfer` itself after `checkSparkSend` and the confirmation
+("Sending" above).
 
 ### Spark network
 

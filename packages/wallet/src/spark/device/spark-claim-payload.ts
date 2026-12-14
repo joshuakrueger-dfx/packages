@@ -20,8 +20,8 @@ const TAG_WORDS = ['spark', 'claim', 'signing payload'];
 /**
  * wallet-api's limit of an answer and of a signature: 512 KiB of the value as it serializes it
  * (`SPARK_LIMITS.maxAnswerBytes`; a larger one is answered with 413 `SparkAnswerTooLarge`). The encrypted packages of
- * a `prepareClaim` answer are part of that answer, so together they are never larger than this for a claim wallet-api
- * has; the device builds no claim message for more.
+ * a `prepareClaim` answer are part of that answer, so the claim message built from them is never longer than this for
+ * a claim wallet-api has; the device builds no claim message that is longer, counted over the whole message.
  */
 export const SPARK_MAX_ANSWER_BYTES = 512 * 1024;
 
@@ -76,7 +76,9 @@ export function sparkClaimSigningPayload(request: unknown, answer: unknown): Uin
   if (typeof transferId !== 'string' || !TRANSFER_ID.test(transferId)) return undefined;
   if (!Array.isArray(packages) || packages.length === 0) return undefined;
   const entries = new Map<string, Uint8Array>();
-  let size = 0;
+  // The length of the whole message as it is built below: both tags, the transfer id and the operator count with
+  // their lengths, then per operator its identifier and its package with their lengths.
+  let size = 2 * SPARK_CLAIM_PAYLOAD_TAG.length + (8 + 16) + (8 + 8);
   for (const item of packages as { operatorIdentifier?: { bytes?: unknown }; encryptedPackage?: unknown }[]) {
     const identifier = byteArray(item?.operatorIdentifier?.bytes);
     const encrypted = byteArray(item?.encryptedPackage);
@@ -84,9 +86,11 @@ export function sparkClaimSigningPayload(request: unknown, answer: unknown): Uin
     const key = bytesToHex(identifier);
     if (entries.has(key)) return undefined;
     entries.set(key, encrypted);
-    // Bounded by what wallet-api stores of an answer: packages beyond it never reached wallet-api, so no claim for
-    // them exists that would need a signature, and the device builds (and hashes) no message of unbounded size.
-    size += encrypted.length;
+    // Bounded by what wallet-api stores of an answer: the whole message, not only its packages, is no longer than
+    // that (the proxy signer of the sync service bounds the message the same way). Packages beyond it never reached
+    // wallet-api, so no claim for them exists that would need a signature, and the device builds (and hashes) no
+    // message of unbounded size.
+    size += 8 + 2 * IDENTIFIER_BYTES + 8 + encrypted.length;
     if (size > SPARK_MAX_ANSWER_BYTES) return undefined;
   }
   const idBytes = Uint8Array.from(transferId.replace(/-/g, '').match(/../g) as string[], (pair) => parseInt(pair, 16));
