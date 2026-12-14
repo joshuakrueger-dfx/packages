@@ -224,8 +224,10 @@ describe('SparkDeviceSession: loop', () => {
   ])('refuses as invalid-request when %s', async (_label, prepare) => {
     const { api, signers, poll } = await start();
     prepare(signers);
-    const request = signRequest({ job: 'claim', method: 'signFrost', request: { args: [[{ sighash: [1] }]] } });
+    const jobs = [{ sighash: [1], adaptorV2: false }];
+    const request = signRequest({ job: 'claim', method: 'signFrost', request: { args: [jobs] } });
     await poll.respond([request]);
+    expect(signers.sparkSigner.signFrost).toHaveBeenCalledWith(jobs);
     expect(api.sparkRefuseSignRequest).toHaveBeenCalledWith(request.id, { code: 'invalid-request' }, 'tok');
     expect(api.sparkAnswerSignRequest).not.toHaveBeenCalled();
   });
@@ -375,7 +377,9 @@ describe('SparkDeviceSession: loop', () => {
     const { api, signers, poll, session } = await start();
     const pending = deferred<unknown>();
     signers.sparkSigner.signFrost.mockReturnValue(pending.promise);
-    await poll.respond([signRequest({ job: 'claim', method: 'signFrost', request: { args: [[{}]] } })]);
+    await poll.respond([
+      signRequest({ job: 'claim', method: 'signFrost', request: { args: [[{ adaptorV2: false }]] } }),
+    ]);
     await session.disconnect();
     pending.resolve({ bytes: [1] });
     await flush();
@@ -706,7 +710,12 @@ describe('SparkDeviceSession: helpers', () => {
       expect((error as WalletError).code).toBe('Offline');
       expect(context.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
       expect(context.api.sparkRefuseSend).not.toHaveBeenCalled();
-      const frost = signRequest({ job: 'send', jobRef: 's-1', method: 'signFrost', request: { args: [[{}]] } });
+      const frost = signRequest({
+        job: 'send',
+        jobRef: 's-1',
+        method: 'signFrost',
+        request: { args: [[{ adaptorV2: false }]] },
+      });
       await context.poll.respond([frost]);
       expect(context.api.sparkAnswerSignRequest).toHaveBeenCalledWith(frost.id, expect.anything(), 'tok');
     });

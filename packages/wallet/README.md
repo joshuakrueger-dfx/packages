@@ -104,7 +104,7 @@ npm install @dfx.swiss/wallet
 ```
 
 The package ships ES2020 ES modules for browsers and needs no Node polyfills. It depends on Breez SDK Spark
-(`@breeztech/breez-sdk-spark`, pinned to `0.27.2`) but loads it only on first use and only behind the Spark switch,
+(`@breeztech/breez-sdk-spark`, pinned to `0.28.3`) but loads it only on first use and only behind the Spark switch,
 through the dynamic import in `src/spark/loader.ts`, and uses only its local signers; it does not depend on
 WalletConnect. The package declares `exports`: `@dfx.swiss/wallet`, `@dfx.swiss/wallet/hardware` and one subpath per
 hardware signer (section [Hardware wallets](#hardware-wallets); their device SDKs are optional peer dependencies), and
@@ -131,7 +131,7 @@ seed, and only as ciphertext (section "Imported seeds").
 - **Signer, no connection:** `SparkDeviceSigner` creates the SDK's local signers with
   `defaultExternalSigners(keys.mnemonic(), null, 'mainnet', 1)`; the SDK identity must equal `keys.sparkIdentity()`
   (account 1, `m/8797555'/1'/0'`), otherwise `spark-identity-mismatch`. The signers only compute and open no
-  connection: `src/__tests__/spark/spark-real-sdk.test.ts` runs the real SDK 0.27.2 with `fetch`, `WebSocket`,
+  connection: `src/__tests__/spark/spark-real-sdk.test.ts` runs the real SDK 0.28.3 with `fetch`, `WebSocket`,
   `XMLHttpRequest`, `EventSource` and `net.Socket.connect` replaced by failing spies and checks the identity and
   signatures of a known-answer mnemonic. The SDK connect of the former on-device `SparkWallet` (#275) is removed.
   In the browser, starting the SDK's WebAssembly loads its `.wasm` file from the app's own build (the bundler's asset
@@ -153,8 +153,11 @@ seed, and only as ciphertext (section "Imported seeds").
   message format is allowed yet, so never a DFX login text), the static-deposit methods (`getStaticDepositPublicKey`,
   `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refunds: they would reveal the deposit secret),
   watchtower recovery and token methods, and every call of the Breez signer (its allow-list of derivation paths is
-  empty and never contains `m`, the identity key). Refusal codes: `policy`, `unknown-method`, `invalid-request`,
-  `locked`. A refusal never signs.
+  empty and never contains `m`, the identity key). Every `signFrost` job must carry the flag `adaptorV2` that SDK
+  0.28.3 requires (`invalid-request` otherwise: the SDK's signer cannot read a job without it). The SDK signer's
+  synchronous questions `isRemote` and `supportsAdaptorV2` are answered by the sync service itself and are no sign
+  requests (`unknown-method`). Refusal codes: `policy`, `unknown-method`, `invalid-request`, `locked`. A refusal never
+  signs.
 - **Wire format:** SDK values travel as JSON; a `Uint8Array` is `{ "$bytes": "<lower-case hex>" }`, a `bigint`
   `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`).
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
@@ -166,7 +169,7 @@ seed, and only as ciphertext (section "Imported seeds").
   package with `checkSparkSend` before anything is signed: the target equals the confirmed destination; the receiver
   of the transfer is the identity inside the confirmed Spark address, or for Lightning the SSP identity pinned in the
   client
-  (`SPARK_SSP_IDENTITY_PUBLIC_KEY`, from `defaultConfig('mainnet')` of SDK 0.27.2); a BOLT11 amount is read from the
+  (`SPARK_SSP_IDENTITY_PUBLIC_KEY`, from `defaultConfig('mainnet')` of SDK 0.28.3); a BOLT11 amount is read from the
   invoice on the device (`decodeBolt11`), an amount-less invoice takes the amount the user entered; amount plus fee
   stay within `maxTotalSats`; the package has not expired. Then `confirm` shows amount and fee, the device signs
   `package.prepareTransfer` and posts the signature. A mismatch throws `SparkSendMismatchError`; nothing is signed.

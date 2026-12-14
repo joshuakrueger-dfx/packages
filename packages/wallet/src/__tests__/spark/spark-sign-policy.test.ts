@@ -41,7 +41,7 @@ const ARGS: Record<string, unknown[]> = {
   signAuthenticationChallenge: [BYTES],
   signMessage: [BYTES],
   signLeafRefundSpend: [{ id: 'leaf' }, BYTES],
-  signFrost: [[{ sighash: [1], verifyingKey: [2] }]],
+  signFrost: [[{ sighash: [1], verifyingKey: [2], adaptorV2: false }]],
   prepareTransfer: [{ transferId: 't', receiverPublicKey: SSP, leaves: [], operatorRecipients: [], threshold: 2 }],
   prepareClaim: [{ transferId: 't', leaves: [] }],
   prepareLightningReceive: [{ operatorRecipients: [], threshold: 2 }],
@@ -138,6 +138,16 @@ describe('Spark sign policy: details', () => {
   });
 
   it.each([
+    ['without an adaptor', [{ sighash: [1], adaptorV2: false }]],
+    ['with a version 1 adaptor', [{ sighash: [1], adaptorPublicKey: [2], adaptorV2: false }]],
+    ['with a version 2 adaptor', [{ sighash: [1], adaptorPublicKey: [2], adaptorV2: true }]],
+    ['in an empty list', []],
+  ])('signs FROST jobs of SDK 0.28.3 %s inside a job of this device', (_label, jobs) => {
+    for (const job of ALL_JOBS)
+      expect(decideSignRequest(request(job, 'signFrost', [jobs]), context)).toEqual({ allow: true });
+  });
+
+  it.each([
     ['a receive this device did not start', { job: 'receive', jobRef: 'r-unknown' }, 'policy', 'unbound-job'],
     ['a send this device did not confirm', { job: 'send', jobRef: 's-unknown' }, 'policy', 'unbound-job'],
     ['a receive without reference', { job: 'receive', jobRef: null }, 'invalid-request', 'invalid-job-ref'],
@@ -159,6 +169,7 @@ describe('Spark sign policy: details', () => {
   it.each([
     ['an unknown method', 'stealKeys', [], 'unknown-method', 'unknown-method'],
     ['isRemote (no signer call)', 'isRemote', [], 'unknown-method', 'unknown-method'],
+    ['supportsAdaptorV2 (SDK 0.28.3, no signer call)', 'supportsAdaptorV2', [], 'unknown-method', 'unknown-method'],
     ['a prototype name', 'constructor', [], 'unknown-method', 'unknown-method'],
   ])('refuses %s', (_label, method, args, code, reason) => {
     expect(decideSignRequest(request('session', method, args), context)).toEqual({ allow: false, code, reason });
@@ -175,7 +186,13 @@ describe('Spark sign policy: details', () => {
     ['a refund spend without sighash bytes', request('claim', 'signLeafRefundSpend', [{ id: 'l' }, 'x'])],
     ['a refund spend without leaf', request('claim', 'signLeafRefundSpend', [BYTES, BYTES])],
     ['FROST jobs that are not objects', request('claim', 'signFrost', [[1]])],
-    ['FROST jobs that are not a list', request('claim', 'signFrost', [{}])],
+    ['FROST jobs that are not a list', request('claim', 'signFrost', [{ adaptorV2: false }])],
+    ['a FROST job without adaptorV2 (SDK 0.27 form)', request('claim', 'signFrost', [[{ sighash: [1] }]])],
+    ['a FROST job whose adaptorV2 is no boolean', request('claim', 'signFrost', [[{ adaptorV2: 'false' }]])],
+    [
+      'FROST jobs of which one lacks adaptorV2',
+      request('send', 'signFrost', [[{ adaptorV2: false }, { adaptorPublicKey: [2] }]]),
+    ],
     ['a transfer without receiver', request('send', 'prepareTransfer', [{ transferId: 't' }])],
     ['a transfer with a non-byte receiver', request('send', 'prepareTransfer', [{ receiverPublicKey: [256] }])],
     ['a claim given bytes', request('claim', 'prepareClaim', [BYTES])],

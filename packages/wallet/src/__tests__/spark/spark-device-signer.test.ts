@@ -188,7 +188,7 @@ describe('SparkDeviceSigner', () => {
 describe('Spark identity known-answer vectors', () => {
   it('pins the Breez SDK version the vectors were generated with', () => {
     const generatedWith = (fixture.provenance.libraries as Record<string, string>)[SDK];
-    expect(generatedWith).toBe('0.27.2');
+    expect(generatedWith).toBe('0.28.3');
     expect((walletPackage.dependencies as Record<string, string>)[SDK]).toBe(generatedWith);
   });
 

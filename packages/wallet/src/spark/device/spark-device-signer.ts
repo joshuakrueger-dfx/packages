@@ -16,7 +16,12 @@ export const SPARK_SIGNER_NETWORK = 'mainnet' as const;
 /** The Spark identity of the wallet is account 1 (`m/8797555'/1'/0'`), pinned by the known-answer vectors. */
 export const SPARK_ACCOUNT_NUMBER = 1;
 
-/** The methods of the SDK's `ExternalSparkSigner` (0.27.2), in camelCase as in its TypeScript bindings. */
+/**
+ * The methods of the SDK's `ExternalSparkSigner` (0.28.3) that travel as sign requests, in camelCase as in its
+ * TypeScript bindings. Its two synchronous questions, `isRemote` and `supportsAdaptorV2` (new in 0.28.3), are not
+ * listed: the proxy signer of wallet-api's sync service answers them itself, so they never reach the device and are
+ * refused here as unknown methods. `spark-real-sdk.test.ts` compares both lists with the signers of the installed SDK.
+ */
 export const SPARK_SIGNER_METHODS = [
   'getIdentityPublicKey',
   'getPublicKeyForLeaf',
@@ -38,7 +43,7 @@ export const SPARK_SIGNER_METHODS = [
   'prepareStaticDepositClaim',
 ] as const;
 
-/** The methods of the SDK's `ExternalBreezSigner` (0.27.2). Each takes the derivation path as its last argument. */
+/** The methods of the SDK's `ExternalBreezSigner` (0.28.3). Each takes the derivation path as its last argument. */
 export const BREEZ_SIGNER_METHODS = [
   'derivePublicKey',
   'signEcdsa',

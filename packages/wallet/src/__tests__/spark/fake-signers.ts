@@ -5,7 +5,7 @@ import { hexToBytes } from '../../util/bytes';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from '../../spark/device/spark-device-signer';
 import type { BreezSdkModule, SdkExternalSigners } from '../../spark/sdk-types';
 
-/** First known-answer vector: mnemonic and its Breez account-1 identity (generated with Breez SDK Spark 0.27.2). */
+/** First known-answer vector: mnemonic and its Breez account-1 identity (generated with Breez SDK Spark 0.28.3). */
 export const KAT = fixture.vectors[0];
 export const KAT_MNEMONIC = KAT.mnemonic;
 export const KAT_IDENTITY = KAT.spark.identityPublicKey;
