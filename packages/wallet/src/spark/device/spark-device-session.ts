@@ -10,6 +10,7 @@ import type {
   SparkWalletSession,
   SparkWalletStopReason,
   WalletApi,
+  WalletPaymentConfirmation,
   WalletSparkAmountFiat,
   WalletSparkCreateReceiveRequest,
   WalletSparkCreateSendRequest,
@@ -25,6 +26,8 @@ import type { SparkNetwork } from '../../config/environment';
 import { checkSparkNetwork } from '../../config/spark-network';
 import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
+import { isPaymentConfirmationRequired } from '../../session/payment-confirmation';
+import type { PaymentPasskey } from '../../session/payment-confirmation';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
 import { browserEnvironment, SparkEnvironment, sparkRetryDelay } from '../environment';
@@ -107,6 +110,13 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
    * this account (wallet-api docs/spark-spike.md, section 9). Without it the session stops with `account-missing`.
    */
   accountId?: string;
+  /**
+   * "Passkey before every payment" (`PaymentConfirmation`). With it, `send` reads the account's setting from
+   * wallet-api for every payment and, while it is on, asks the passkey after `confirm` and before the device signs
+   * a package. Without it nothing is read and nothing is asked; wallet-api then refuses the signature of an account
+   * whose setting is on (403 `PaymentConfirmationRequired`), and the send is closed unsigned.
+   */
+  paymentConfirmation?: PaymentPasskey;
   /** Default: the shared loader of the real SDK. */
   loader?: SparkSdkLoaderLike;
   /** Default: `browserEnvironment()`. */
@@ -383,6 +393,10 @@ export class SparkDeviceSession implements SparkWalletSession {
     let renewals = 0;
     /** The amount and fee the user said yes to; only a package with exactly these is signed. */
     let confirmed: { amountSat: number; feeSat: number } | undefined;
+    const passkey = this.options.paymentConfirmation;
+    /** Whether the account asks for the passkey before this payment; read from wallet-api during this call. */
+    let passkeyRequired: boolean | undefined;
+    let askedAfterRefusal = false;
     const renew = async (): Promise<WalletSparkSend> => {
       if (renewals >= SPARK_SEND_MAX_RENEWALS) {
         throw new WalletError('spark-send-expired', 'The send ran out before it was confirmed and signed');
@@ -431,6 +445,11 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
 
+        // "Passkey before every payment": the account's setting, read from wallet-api once for this payment and
+        // before the user is asked, so that after the confirming click only the challenge request stands between
+        // the click and the passkey prompt.
+        if (passkey && passkeyRequired === undefined) passkeyRequired = await passkey.required();
+
         // A renewed package is confirmed again only when its amount or fee differs from what the user confirmed.
         if (confirmed?.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat) {
           progress('confirming', row.id);
@@ -455,6 +474,16 @@ export class SparkDeviceSession implements SparkWalletSession {
           confirmed = { amountSat: pkg.amountSat, feeSat: pkg.feeSat };
         }
 
+        // While the setting is on, every signature of a package needs its own passkey assertion for this send, also
+        // the signature of a renewed package the user need not confirm again: wallet-api uses an assertion up with
+        // one signature. The order is binding: the key signs only after the authenticator answered. A prompt that
+        // gives nothing (`passkey-declined`) ends the send unsigned; it is refused like a declined confirmation.
+        let assertion: WalletPaymentConfirmation | undefined;
+        if (passkey && passkeyRequired) {
+          progress('verifying', row.id);
+          assertion = await passkey.confirm('spark', row.id);
+        }
+
         // Checked again: the user may have taken long enough for the package to run out.
         const transfer = checked();
         if (!transfer) {
@@ -462,23 +491,45 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
         progress('signing', row.id);
-        const signed = await this.requireRunning().prepareTransfer(transfer);
+        const signature = {
+          type: 'transfer' as const,
+          signed: encodeSparkJson(await this.requireRunning().prepareTransfer(transfer)),
+        };
         signedTransfer = true;
-        try {
-          row = await api.sparkSignSend(
-            row.id,
-            { signature: { type: 'transfer', signed: encodeSparkJson(signed) } },
-            token,
-          );
-        } catch (error) {
-          if (codeOf(error) === 'SparkRequestExpired') {
-            // wallet-api did not take the signature: the package ran out on the way. Nothing is signed there.
-            signedTransfer = false;
-            row = await renew();
-            continue;
+        let runOut = false;
+        for (;;) {
+          try {
+            row = await api.sparkSignSend(
+              row.id,
+              { signature, ...(assertion ? { confirmation: assertion } : {}) },
+              token,
+            );
+          } catch (error) {
+            if (codeOf(error) === 'SparkRequestExpired') {
+              // wallet-api did not take the signature: the package ran out on the way. Nothing is signed there.
+              signedTransfer = false;
+              runOut = true;
+            } else if (isPaymentConfirmationRequired(error)) {
+              // The setting is on and this request carried no assertion: it was switched on meanwhile. wallet-api
+              // stored nothing. The passkey is asked once and the same signature posted once more; never a loop.
+              signedTransfer = false;
+              if (!passkey || askedAfterRefusal) throw error;
+              askedAfterRefusal = true;
+              passkeyRequired = true;
+              progress('verifying', row.id);
+              assertion = await passkey.confirm('spark', row.id);
+              signedTransfer = true;
+              continue;
+            } else if (!isLostAnswer(error)) {
+              throw error;
+            }
+            // A lost answer: wallet-api may hold the signature. The send is never renewed now, only followed.
           }
-          // A lost answer: wallet-api may hold the signature. The send is never renewed now, only followed.
-          if (!isLostAnswer(error)) throw error;
+          break;
+        }
+        if (runOut) {
+          row = await renew();
+          continue;
         }
         return await this.follow(row, options.followTimeoutMs, () => progress('following', row.id), true);
       }
@@ -639,7 +690,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     const code: WalletSparkRefusalCode =
       error instanceof SparkSendMismatchError
         ? 'policy'
-        : codeOf(error) === 'spark-send-declined'
+        : codeOf(error) === 'spark-send-declined' || codeOf(error) === 'passkey-declined'
           ? 'user-declined'
           : 'invalid-request';
     await this.options.api.sparkRefuseSend(id, { code }, this.options.token).catch(() => undefined);

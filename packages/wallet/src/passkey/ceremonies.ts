@@ -274,6 +274,11 @@ export class PasskeyCeremonies {
     continueCeremony?: boolean;
     /** Also ask for the second PRF output (the imported seeds' slot key): login and unlock only. */
     withSlotKey?: boolean;
+    /**
+     * Ask for no PRF output at all: the assertion only proves the passkey and the user's verification (a payment
+     * confirmation, a change of a setting). No `prf` extension is sent, so nothing of the seed is derived.
+     */
+    withoutPrf?: boolean;
   }): Promise<SeedAssertion> {
     this.requireTopLevelOrigin();
     if (!input.continueCeremony) this.requireActivation();
@@ -287,7 +292,7 @@ export class PasskeyCeremonies {
         ...(input.credentialId
           ? { allowCredentials: [{ type: 'public-key' as const, id: source(input.credentialId) }] }
           : {}),
-        extensions: prfInputs(input.withSlotKey === true),
+        ...(input.withoutPrf === true ? {} : { extensions: prfInputs(input.withSlotKey === true) }),
       },
     };
 

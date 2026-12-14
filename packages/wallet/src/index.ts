@@ -157,6 +157,12 @@ export type { WalletSnapshot, SnapshotAsset, SnapshotBlocklists } from './provid
 // Session and flows (§8, D5, X24)
 export { PasskeyAuth, PasskeyRefusedError } from './session/passkey-auth';
 export type { WalletState, AuthResult, PasskeyRefusal, RegisterExtras, PasskeyAuthDeps } from './session/passkey-auth';
+export {
+  PaymentConfirmation,
+  PasskeyDeclinedError,
+  isPaymentConfirmationRequired,
+} from './session/payment-confirmation';
+export type { PaymentConfirmationOptions, PaymentPasskey } from './session/payment-confirmation';
 export { WalletApiAuth } from './session/wallet-api-auth';
 export type { RecoveryExport, WalletApiAuthDeps, WalletApiAuthResult } from './session/wallet-api-auth';
 export {
