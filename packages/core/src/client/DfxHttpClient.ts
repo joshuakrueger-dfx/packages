@@ -117,6 +117,7 @@ export class DfxHttpClient {
       typeof body?.userMessage === 'string' ? body.userMessage : undefined,
       Number.isSafeInteger(body?.min) ? body?.min : undefined,
       Number.isSafeInteger(body?.max) ? body?.max : undefined,
+      typeof body?.sendId === 'string' ? body.sendId : undefined,
     );
   }
 

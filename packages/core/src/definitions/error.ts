@@ -28,6 +28,8 @@ export interface ApiError {
   min?: number;
   /** wallet-api `FeeRateOutOfRange`: the highest custom fee rate in sat/vB (an integer). Absent otherwise. */
   max?: number;
+  /** wallet-api `SparkInvoiceSendOpen`: the send that holds the invoice. Absent otherwise. */
+  sendId?: string;
 }
 
 export class ApiException extends Error implements ApiError {
@@ -41,6 +43,7 @@ export class ApiException extends Error implements ApiError {
     public readonly userMessage?: string,
     public readonly min?: number,
     public readonly max?: number,
+    public readonly sendId?: string,
   ) {
     super(message);
     this.name = 'ApiException';
