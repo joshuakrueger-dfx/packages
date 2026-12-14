@@ -3,7 +3,10 @@ import { bytesToHex, isBytes } from '../../util/bytes';
 import type { SdkFrostJob } from '../sdk-types';
 import type { SparkNetwork } from '../../config/environment';
 import { DEFAULT_SPARK_NETWORK, isSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
+import type { SparkOperatorSet } from '../../config/spark-network';
 import { SPARK_CLAIM_JOBS } from './spark-claim-rule';
+import { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark-operators';
+import type { SparkOperatorMismatch } from './spark-operators';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from './spark-device-signer';
 import { containsSparkIdentityProofTitle, sparkProofBytes } from './spark-identity-proof';
 
@@ -42,6 +45,11 @@ export interface SparkSignContext {
   network?: SparkNetwork;
   /** Another pinned identity of the Spark service provider than the one of {@link network}. */
   sspIdentityPublicKey?: string;
+  /**
+   * Another operator set than the one pinned for {@link network}: the operators of a local Spark network, which the
+   * session accepts only in a local build on regtest (`checkSparkLocalOperators`).
+   */
+  operators?: SparkOperatorSet;
   /**
    * The open claims of this device (`SparkClaimRule`): the signing payloads it built itself from its own
    * `prepareClaim` answers and has not signed yet, each with the job it was prepared in. `signMessage` signs exactly
@@ -82,6 +90,10 @@ export type SparkRefusalReason =
   | 'frost-derivation'
   /** A `signMessage` whose bytes are no claim signing payload this device built from an answer of its own. */
   | 'unknown-claim'
+  /** The request names other operators than the pinned ones: another count, id, identifier or public key. */
+  | 'operators'
+  /** The request names another threshold than the pinned one. */
+  | 'operator-threshold'
   /** The bytes to sign contain the title of the identity proof. */
   | 'identity-proof'
   /** The bytes to sign are neither a `Uint8Array` nor an array of integers 0 to 255, so they cannot be checked. */
@@ -235,10 +247,11 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
   if (method === 'signMessage') {
     // The claim signature rule (README "Claim signature rule"): the device signs only the claim message it built
     // itself and rejects everything else. SDK 0.28.3 ends every claim with a signature over the signing payload of
-    // the claim package. The device does not read the message it is given: it signs only bytes that equal, in full, a
-    // payload it built itself from a `prepareClaim` it answered (`context.claims`, a `SparkClaimRule`), and only in
-    // the job that claim was prepared in: `claim`, or the same `send` of this device. Every other message, and so
-    // every DFX login text, is refused.
+    // the claim package. The device does not sign a message because it is given: it compares it, in full, with a
+    // payload it built itself from a `prepareClaim` it answered (`context.claims`, a `SparkClaimRule`) and signs
+    // only on equality, and only in the job that claim was prepared in: `claim`, or the same `send` of this device.
+    // Every other message, and so every DFX login text, is refused. Refusal codes: `invalid-request` for a job
+    // reference that does not fit the job or for more than one argument, `policy` for everything else.
     const claimJob = bindJob(request, context);
     if (!claimJob.allow) return claimJob;
     if (args.length !== 1) return refuse('invalid-request', 'invalid-args');
@@ -263,10 +276,16 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
     case 'prepareClaim':
       // `claim`, and a `send` of this device, whose leaf swap with the SSP ends with the claim of the leaves that
       // come back (wallet-api, sync service, `transferPackage`). A claim only ever brings leaves under the wallet's
-      // own keys.
-      return SPARK_CLAIM_JOBS.includes(job) ? ALLOW : refuse('policy', 'wrong-job');
-    case 'prepareLightningReceive':
-      return receiveOf(request, context, 'bolt11');
+      // own keys. The request must have the shape of the SDK's and name exactly the pinned operators and threshold:
+      // the signer encrypts the key shares to the keys the request names (`checkSparkClaimRequest`).
+      if (!SPARK_CLAIM_JOBS.includes(job)) return refuse('policy', 'wrong-job');
+      return pinnedOperators(context, (pinned) => checkSparkClaimRequest(args[0], pinned));
+    case 'prepareLightningReceive': {
+      const decision = receiveOf(request, context, 'bolt11');
+      if (!decision.allow) return decision;
+      // The shares of the preimage go to the pinned operators only.
+      return pinnedOperators(context, (pinned) => checkSparkOperatorRecipients(args[0], pinned));
+    }
     case 'signSparkInvoice': {
       const decision = receiveOf(request, context, 'sparkAddress');
       if (!decision.allow) return decision;
@@ -278,7 +297,9 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
       const network = context.network ?? DEFAULT_SPARK_NETWORK;
       const pinned = isSparkNetwork(network) ? SPARK_NETWORKS[network].sspIdentityPublicKey : undefined;
       const ssp = (context.sspIdentityPublicKey ?? pinned)?.toLowerCase();
-      return receiver === ssp ? ALLOW : refuse('policy', 'receiver-not-ssp');
+      if (receiver !== ssp) return refuse('policy', 'receiver-not-ssp');
+      // The shares of the leaf key tweaks go to the pinned operators only.
+      return pinnedOperators(context, (pinned) => checkSparkOperatorRecipients(args[0], pinned));
     }
     case 'signFrost': {
       // Inside one of the bound jobs above (spike 6.2), and only what a flow of this stage needs.
@@ -289,6 +310,25 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
       // signLeafRefundSpend: inside one of the bound jobs above (spike 6.2).
       return ALLOW;
   }
+}
+
+/**
+ * Decides a request that names operators (`prepareClaim`, `prepareTransfer`, `prepareLightningReceive`) by `check`
+ * against the operators it must name: those wallet-api named for a local network (`context.operators`, accepted by
+ * the session only in a local build on regtest), else the pinned ones of the session's network. An unknown network
+ * has none, and every such request is refused.
+ */
+function pinnedOperators(
+  context: SparkSignContext,
+  check: (pinned: SparkOperatorSet) => SparkOperatorMismatch | undefined,
+): SparkSignDecision {
+  const network = context.network ?? DEFAULT_SPARK_NETWORK;
+  const pinned = context.operators ?? (isSparkNetwork(network) ? SPARK_NETWORKS[network].operators : undefined);
+  if (!pinned) return refuse('policy', 'operators');
+  const mismatch = check(pinned);
+  if (mismatch === undefined) return ALLOW;
+  if (mismatch === 'malformed') return refuse('invalid-request', 'invalid-args');
+  return refuse('policy', mismatch === 'threshold' ? 'operator-threshold' : 'operators');
 }
 
 function receiveOf(

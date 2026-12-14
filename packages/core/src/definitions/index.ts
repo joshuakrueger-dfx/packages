@@ -519,6 +519,7 @@ export type {
   WalletSparkIdentityProof,
   WalletSparkIdentityPurpose,
   WalletSparkJob,
+  WalletSparkLocalOperators,
   WalletSparkNetwork,
   WalletSparkPayment,
   WalletSparkPaymentDirection,

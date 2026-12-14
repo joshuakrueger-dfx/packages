@@ -150,6 +150,7 @@ export type {
   WalletPaymentKind,
   WalletSparkAmountFiat,
   WalletSparkCreateReceiveRequest,
+  WalletSparkLocalOperators,
   WalletSparkNetwork,
   WalletSparkPayment,
   WalletSparkPaymentDirection,

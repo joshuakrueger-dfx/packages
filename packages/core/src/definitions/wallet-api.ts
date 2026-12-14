@@ -579,12 +579,31 @@ export interface WalletConfig {
    */
   sparkLocalSsp?: { identityPublicKey: string };
   /**
+   * Only from a wallet-api of a local run (`ENVIRONMENT` `loc`) on a Spark network of its own: the signing operators
+   * of that network and their threshold, as the sync service's SDK is configured with them (`threshold` and
+   * `signingOperators` of its `SparkConfig`). No deployed wallet-api sends it, and a device accepts it only in a
+   * local build on regtest (`sparkLocalOperatorsOf` of `@dfx.swiss/wallet`); everywhere else the device pins the
+   * operators itself. Without it a device signs no claim, transfer or Lightning receive on a local network, because
+   * the operators of such a network are not the pinned ones.
+   */
+  sparkLocalOperators?: WalletSparkLocalOperators;
+  /**
    * The feature switches of the environment (`walletFeatures` of wallet-api), each `true` or `false`, for example
    * `destinationCheck` for `POST /wallet/destination`. A feature that is off answers 403 `WalletFeatureDisabled` on
    * its routes. Absent on a wallet-api that does not list them yet; a switch this client does not know is a string
    * key like the others.
    */
   features?: WalletFeatures;
+}
+
+/**
+ * `sparkLocalOperators` of `GET /wallet/config`: the signing operators of a local Spark network. `threshold` is the
+ * number of operators whose shares rebuild a secret; each operator has its index `id`, its FROST `identifier` (32
+ * bytes as 64 lower-case hex characters) and its `identityPublicKey` (compressed, 66 lower-case hex characters).
+ */
+export interface WalletSparkLocalOperators {
+  threshold: number;
+  operators: { id: number; identifier: string; identityPublicKey: string }[];
 }
 
 /** The feature switches `GET /wallet/config` lists; a wallet-api may list more than this client knows. */

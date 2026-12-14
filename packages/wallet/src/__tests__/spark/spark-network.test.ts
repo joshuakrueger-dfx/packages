@@ -32,7 +32,16 @@ import {
 import type { SparkNetwork, SparkNetworkGate, SparkNetworkParams, WalletEnv } from '../../index';
 import { bytesToHex, hexToBytes } from '../../util/bytes';
 import { BOLT11_250K, invoiceWithPrefix } from './bolt11-vectors';
-import { FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, KAT, katKeys } from './fake-signers';
+import {
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  KAT,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+} from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -60,16 +69,39 @@ function codeOf(run: () => unknown): string | undefined {
 
 describe('SPARK_NETWORKS', () => {
   it('is the one frozen table of what the device pins per network', () => {
+    // The operators of SDK 0.28.3's default configuration, written out: the same for both networks.
+    const OPERATORS = {
+      threshold: 2,
+      operators: [
+        {
+          id: 0,
+          identifier: '0000000000000000000000000000000000000000000000000000000000000001',
+          identityPublicKey: '03dfbdff4b6332c220f8fa2ba8ed496c698ceada563fa01b67d9983bfc5c95e763',
+        },
+        {
+          id: 1,
+          identifier: '0000000000000000000000000000000000000000000000000000000000000002',
+          identityPublicKey: '03e625e9768651c9be268e287245cc33f96a68ce9141b0b4769205db027ee8ed77',
+        },
+        {
+          id: 2,
+          identifier: '0000000000000000000000000000000000000000000000000000000000000003',
+          identityPublicKey: '022eda13465a59205413086130a65dc0ed1b8f8e51937043161f8be0c369b1a410',
+        },
+      ],
+    };
     const expected: Record<SparkNetwork, SparkNetworkParams> = {
       mainnet: {
         sdkNetwork: 'mainnet',
         sspIdentityPublicKey: '023e33e2920326f64ea31058d44777442d97d7d5cbfcf54e3060bc1695e5261c93',
+        operators: OPERATORS,
         addressHrp: 'spark',
         bolt11Hrp: 'lnbc',
       },
       regtest: {
         sdkNetwork: 'regtest',
         sspIdentityPublicKey: '022bf283544b16c0622daecb79422007d167eca6ce9f0c98c0c49833b1f7170bfe',
+        operators: OPERATORS,
         addressHrp: 'sparkrt',
         bolt11Hrp: 'lnbcrt',
       },
@@ -252,7 +284,7 @@ describe.each(SPARK_NETWORK_NAMES)('destinations and packages of a %s session', 
           transferId: 't',
           receiverPublicKey: receiver,
           leaves: [],
-          operatorRecipients: [],
+          operatorRecipients: OPERATOR_RECIPIENTS,
           threshold: 2,
         },
         amountSat,
@@ -344,7 +376,9 @@ describe.each(SPARK_NETWORK_NAMES)('destinations and packages of a %s session', 
           jobRef: null,
           signer: 'spark',
           method: 'prepareTransfer',
-          args: [{ transferId: 't', receiverPublicKey: receiver }],
+          args: [
+            { transferId: 't', receiverPublicKey: receiver, operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 },
+          ],
         },
         context,
       );
@@ -355,7 +389,12 @@ describe.each(SPARK_NETWORK_NAMES)('destinations and packages of a %s session', 
 });
 
 describe('sign policy and send check without a usable network', () => {
-  const swap = { transferId: 't', receiverPublicKey: SSP_OF.mainnet };
+  const swap = {
+    transferId: 't',
+    receiverPublicKey: SSP_OF.mainnet,
+    operatorRecipients: OPERATOR_RECIPIENTS,
+    threshold: 2,
+  };
   const request = { job: 'claim', jobRef: null, signer: 'spark', method: 'prepareTransfer', args: [swap] };
 
   it('pins the mainnet SSP when the context names no network', () => {
@@ -498,7 +537,7 @@ describe('SparkDeviceSession on a network', () => {
         transferId: 't',
         receiverPublicKey: receiver,
         leaves: [],
-        operatorRecipients: [],
+        operatorRecipients: OPERATOR_RECIPIENTS,
         threshold: 2,
       },
       amountSat,
@@ -657,9 +696,29 @@ describe('SparkDeviceSession on a network', () => {
 
   it.each(SPARK_NETWORK_NAMES)('on %s signs a leaf swap only with the SSP of its network', async (network) => {
     const { api, signers, session, respond } = await start(network);
-    const own = signRequest({ request: { args: [{ transferId: 'a', receiverPublicKey: SSP_OF[network] }] } });
+    const own = signRequest({
+      request: {
+        args: [
+          {
+            transferId: 'a',
+            receiverPublicKey: SSP_OF[network],
+            operatorRecipients: OPERATOR_RECIPIENTS,
+            threshold: 2,
+          },
+        ],
+      },
+    });
     const foreign = signRequest({
-      request: { args: [{ transferId: 'b', receiverPublicKey: SSP_OF[OTHER[network]] }] },
+      request: {
+        args: [
+          {
+            transferId: 'b',
+            receiverPublicKey: SSP_OF[OTHER[network]],
+            operatorRecipients: OPERATOR_RECIPIENTS,
+            threshold: 2,
+          },
+        ],
+      },
     });
 
     await respond([foreign, own]);

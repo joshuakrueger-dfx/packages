@@ -6,11 +6,13 @@ import type {
 } from '@dfx.swiss/core';
 import type { SparkNetwork } from '../../config/environment';
 import { knownSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
+import type { SparkOperatorSet } from '../../config/spark-network';
 import { decodeSparkAddress } from '../../derivation/spark-keys';
 import { bytesToHex } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 import type { SdkPrepareTransferRequest, SdkTransferTarget, SdkUnsignedTransferPackage } from '../sdk-types';
 import { decodeBolt11, msatToSats } from './bolt11';
+import { checkSparkOperatorRecipients } from './spark-operators';
 
 /**
  * The device's check of a prepared send before it signs (wallet-api docs/spark-spike.md, 6.1): the package must pay
@@ -87,6 +89,8 @@ export type SparkSendMismatch =
   | 'amount'
   | 'total'
   | 'receiver'
+  /** The transfer names other operators or another threshold than the pinned ones. */
+  | 'operators'
   | 'network'
   | 'fiat'
   | 'rate';
@@ -210,7 +214,7 @@ function destinationOf(destination: SparkDestination, network: SparkNetwork): bo
 export function checkSparkSend(
   send: Pick<WalletSparkSend, 'status' | 'expiresAt' | 'amountSat' | 'feeSat'> & { package: unknown },
   confirmation: SparkSendConfirmation,
-  options: { now?: number; sspIdentityPublicKey?: string; network?: SparkNetwork } = {},
+  options: { now?: number; sspIdentityPublicKey?: string; network?: SparkNetwork; operators?: SparkOperatorSet } = {},
 ): SdkPrepareTransferRequest {
   const network = knownSparkNetwork(options.network);
   const now = options.now ?? Date.now();
@@ -252,6 +256,12 @@ export function checkSparkSend(
   const expected = confirmation.destination.kind === 'spark' ? confirmation.destination.identityPublicKey : ssp;
   if (byteArrayHex(transfer.prepareTransfer.receiverPublicKey) !== expected) {
     throw new SparkSendMismatchError('receiver');
+  }
+  // The signer encrypts the shares of the leaf key tweaks to the operator keys the package names and splits them
+  // with its threshold: both must be the pinned ones (or those of a local network the session accepted).
+  const operators = options.operators ?? SPARK_NETWORKS[network].operators;
+  if (checkSparkOperatorRecipients(transfer.prepareTransfer, operators) !== undefined) {
+    throw new SparkSendMismatchError('operators');
   }
   return transfer.prepareTransfer;
 }

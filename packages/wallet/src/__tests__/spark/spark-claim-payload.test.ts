@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import vector from '../fixtures/spark-claim-payload.json';
-import { SPARK_CLAIM_PAYLOAD_TAG, sparkClaimSigningPayload } from '../../spark/device/spark-claim-payload';
+import {
+  SPARK_CLAIM_PAYLOAD_TAG,
+  SPARK_MAX_ANSWER_BYTES,
+  sparkClaimSigningPayload,
+} from '../../spark/device/spark-claim-payload';
+import { SparkClaimRule } from '../../spark/device/spark-claim-rule';
 import { bytesToHex, hexToBytes } from '../../util/bytes';
 
 const TRANSFER_ID = '01a26576-a3f9-7f03-8dc2-a1264c16aaad';
@@ -133,5 +138,65 @@ describe('Spark claim signing payload', () => {
     ['two packages of one operator', { transferId: TRANSFER_ID }, answer([1, [7]], [1, [8]])],
   ])('has no payload for %s', (_label, request, given) => {
     expect(sparkClaimSigningPayload(request, given)).toBeUndefined();
+  });
+});
+
+describe('Spark claim signing payload: bounded by the answer limit of wallet-api', () => {
+  const typed = (packages: [last: number, size: number][]) => ({
+    operatorPackages: packages.map(([last, size]) => ({
+      operatorIdentifier: identifier(last),
+      encryptedPackage: new Uint8Array(size),
+    })),
+  });
+
+  it('is 512 KiB, the limit wallet-api stores an answer up to', () => {
+    expect(SPARK_MAX_ANSWER_BYTES).toBe(524_288);
+  });
+
+  it('builds a message for packages of exactly the limit in total, and none for one byte more', () => {
+    const half = SPARK_MAX_ANSWER_BYTES / 2;
+    const atLimit = sparkClaimSigningPayload(
+      { transferId: TRANSFER_ID },
+      typed([
+        [1, half],
+        [2, half],
+      ]),
+    );
+    expect(atLimit).toBeInstanceOf(Uint8Array);
+    expect((atLimit as Uint8Array).length).toBe(64 + 8 + 16 + 8 + 8 + 2 * (8 + 64 + 8) + SPARK_MAX_ANSWER_BYTES);
+
+    expect(
+      sparkClaimSigningPayload(
+        { transferId: TRANSFER_ID },
+        typed([
+          [1, half],
+          [2, half + 1],
+        ]),
+      ),
+    ).toBeUndefined();
+    expect(
+      sparkClaimSigningPayload({ transferId: TRANSFER_ID }, typed([[1, SPARK_MAX_ANSWER_BYTES + 1]])),
+    ).toBeUndefined();
+    expect(
+      sparkClaimSigningPayload(
+        { transferId: TRANSFER_ID },
+        typed([
+          [1, half],
+          [2, half],
+          [3, 1],
+        ]),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('opens no claim for an answer beyond the limit, so nothing of it is ever signed', () => {
+    const rule = new SparkClaimRule();
+    rule.prepared('claim', null, { transferId: TRANSFER_ID }, typed([[1, SPARK_MAX_ANSWER_BYTES + 1]]));
+    expect(rule.size).toBe(0);
+    rule.prepared('claim', null, { transferId: TRANSFER_ID }, typed([[1, 1024]]));
+    expect(rule.size).toBe(1);
+    // The same transfer prepared again with an answer beyond the limit closes what was open.
+    rule.prepared('claim', null, { transferId: TRANSFER_ID }, typed([[1, SPARK_MAX_ANSWER_BYTES + 1]]));
+    expect(rule.size).toBe(0);
   });
 });

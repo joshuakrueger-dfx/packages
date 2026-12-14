@@ -8,7 +8,7 @@ import {
 } from '../../spark/device/spark-sign-policy';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '../../util/bytes';
-import { OTHER_IDENTITY } from './fake-signers';
+import { OTHER_IDENTITY, OPERATOR_RECIPIENTS, claimRequest } from './fake-signers';
 
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
 const OTHER = Array.from(hexToBytes(OTHER_IDENTITY));
@@ -45,9 +45,11 @@ const ARGS: Record<string, unknown[]> = {
   signMessage: [BYTES],
   signLeafRefundSpend: [{ id: 'leaf' }, BYTES],
   signFrost: [[{ ...LEAF_KEY, sighash: [1], verifyingKey: [2], adaptorV2: false }]],
-  prepareTransfer: [{ transferId: 't', receiverPublicKey: SSP, leaves: [], operatorRecipients: [], threshold: 2 }],
-  prepareClaim: [{ transferId: 't', leaves: [] }],
-  prepareLightningReceive: [{ operatorRecipients: [], threshold: 2 }],
+  prepareTransfer: [
+    { transferId: 't', receiverPublicKey: SSP, leaves: [], operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 },
+  ],
+  prepareClaim: [claimRequest('01a26576-a3f9-7f03-8dc2-a1264c16aaad')],
+  prepareLightningReceive: [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }],
   prepareStaticDeposit: [{ index: 0 }],
   startStaticDepositRefund: [{ index: 0 }],
   signStaticDepositRefund: [{ index: 0 }],

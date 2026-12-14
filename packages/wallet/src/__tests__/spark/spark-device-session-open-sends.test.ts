@@ -16,7 +16,16 @@ import {
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { BOLT11_250K } from './bolt11-vectors';
-import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  apiError,
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+} from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -39,7 +48,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
       transferId: 't',
       receiverPublicKey: RECEIVER_KEY,
       leaves: [],
-      operatorRecipients: [],
+      operatorRecipients: OPERATOR_RECIPIENTS,
       threshold: 2,
     },
     amountSat: 1000,
@@ -168,7 +177,7 @@ describe('resuming a send from its row, with nothing stored on the device', () =
             transferId: 't',
             receiverPublicKey: SSP,
             leaves: [],
-            operatorRecipients: [],
+            operatorRecipients: OPERATOR_RECIPIENTS,
             threshold: 2,
           },
           amountSat: 250_000,

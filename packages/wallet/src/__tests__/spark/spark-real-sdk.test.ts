@@ -33,6 +33,8 @@ import {
   KAT_MNEMONIC,
   serverProofMessage,
 } from './fake-signers';
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { checkSparkClaimRequest } from '../../spark/device/spark-operators';
 
 /**
  * Known answer: the signature of the KAT vector `prf-00-1f` for the identity proof message of purpose `session`,
@@ -275,3 +277,176 @@ describe('device signer with the real Breez SDK Spark', () => {
 });
 
 const context = { receives: new Map(), sends: new Set<string>() };
+
+/**
+ * Why the device pins the operators (security review of the claim signature rule, finding 1). Shown with the real
+ * signer of the installed SDK: it encrypts the key shares of a claim to whatever public keys its request names and
+ * splits them with whatever threshold its request names, and it does not check the sender's signature either. In the
+ * SDK those values come from its own configuration; on the device they arrive from the server, so the device compares
+ * them with its pins before the signer sees them (`checkSparkClaimRequest`).
+ */
+describe('operators: the real SDK signer and the pins of the device', () => {
+  type OperatorConfig = {
+    sparkConfig: {
+      threshold: number;
+      signingOperators: { id: number; identifier: string; identityPublicKey: string }[];
+    };
+  };
+  type Prepared = { operatorPackages: { operatorIdentifier: { bytes: number[] }; encryptedPackage: number[] }[] };
+
+  /** ECIES as the SDK's signer uses it: ephemeral key (65 bytes), nonce (16), tag (16), AES-256-GCM ciphertext. */
+  function eciesKey(ephemeral: Uint8Array, shared: Uint8Array): Buffer {
+    return Buffer.from(hkdfSync('sha256', Buffer.concat([ephemeral, shared]), Buffer.alloc(0), Buffer.alloc(0), 32));
+  }
+
+  function eciesEncrypt(publicKey: Uint8Array, plaintext: Uint8Array): number[] {
+    const secret = randomBytes(32);
+    const ephemeral = secp256k1.getPublicKey(secret, false);
+    const nonce = randomBytes(16);
+    const cipher = createCipheriv(
+      'aes-256-gcm',
+      eciesKey(ephemeral, secp256k1.getSharedSecret(secret, publicKey, false)),
+      nonce,
+    );
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    return [...Buffer.concat([ephemeral, nonce, cipher.getAuthTag(), ciphertext])];
+  }
+
+  /** The plaintext of `blob` for the holder of `secret`; throws when it was not encrypted to that key. */
+  function eciesDecrypt(secret: Uint8Array, blob: number[]): Buffer {
+    const bytes = Buffer.from(blob);
+    const ephemeral = bytes.subarray(0, 65);
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      eciesKey(ephemeral, secp256k1.getSharedSecret(secret, ephemeral, false)),
+      bytes.subarray(65, 81),
+    );
+    decipher.setAuthTag(bytes.subarray(81, 97));
+    return Buffer.concat([decipher.update(bytes.subarray(97)), decipher.final()]);
+  }
+
+  const TRANSFER_ID = '01a26576-a3f9-7f03-8dc2-a1264c16aaad';
+  const LEAF_ID = '019a0000-0000-7000-8000-000000000001';
+
+  /** Operators whose secret keys this test holds: nobody's real operators. */
+  function madeUpOperators(count: number) {
+    return Array.from({ length: count }, (_, index) => {
+      const secret = randomBytes(32);
+      return {
+        secret,
+        recipient: {
+          id: index,
+          identifier: { bytes: [...new Array<number>(31).fill(0), index + 1] },
+          publicKey: [...secp256k1.getPublicKey(secret, true)],
+        },
+      };
+    });
+  }
+
+  /** A claim request for one leaf whose key is encrypted to this wallet, as a sender does it. */
+  async function claimFor(signer: SignerHandle, recipients: unknown[], threshold: number) {
+    const identity = (await signer.getIdentityPublicKey()) as { bytes: number[] };
+    return {
+      transferId: TRANSFER_ID,
+      senderIdentityPublicKey: [...secp256k1.getPublicKey(randomBytes(32), true)],
+      leaves: [
+        {
+          nodeId: { id: LEAF_ID },
+          // Random bytes: the signer does not check the sender's signature.
+          senderSignature: [...randomBytes(64)],
+          leafKeyCiphertext: eciesEncrypt(Uint8Array.from(identity.bytes), randomBytes(32)),
+        },
+      ],
+      operatorRecipients: recipients,
+      threshold,
+    };
+  }
+
+  it.each(SPARK_NETWORK_NAMES)('pins exactly the operators and the threshold of defaultConfig on %s', (network) => {
+    const { sparkConfig } = sdk.defaultConfig(SPARK_NETWORKS[network].sdkNetwork) as unknown as OperatorConfig;
+    expect(SPARK_NETWORKS[network].operators).toEqual({
+      threshold: sparkConfig.threshold,
+      operators: sparkConfig.signingOperators.map(({ id, identifier, identityPublicKey }) => ({
+        id,
+        identifier,
+        identityPublicKey,
+      })),
+    });
+    expect(sparkConfig.signingOperators).toHaveLength(3);
+    noConnection();
+  });
+
+  it('the signer encrypts the key shares of a claim to the keys its request names: a made-up key decrypts them', async () => {
+    const signers = sdk.defaultExternalSigners(KAT_MNEMONIC, null, 'mainnet', 1);
+    const operators = madeUpOperators(3);
+    const request = await claimFor(
+      signers.sparkSigner,
+      operators.map((operator) => operator.recipient),
+      2,
+    );
+
+    const prepared = (await signers.sparkSigner.prepareClaim(request)) as Prepared;
+
+    expect(prepared.operatorPackages).toHaveLength(3);
+    for (const [index, operator] of operators.entries()) {
+      // The holder of the made-up key reads the package: the leaf it is for, and a share of its key tweak.
+      const plaintext = eciesDecrypt(operator.secret, prepared.operatorPackages[index].encryptedPackage);
+      expect(plaintext.length).toBeGreaterThan(64);
+      expect(plaintext.includes(Buffer.from(LEAF_ID))).toBe(true);
+      // Nobody else does.
+      const other = operators[(index + 1) % 3];
+      expect(() => eciesDecrypt(other.secret, prepared.operatorPackages[index].encryptedPackage)).toThrow();
+    }
+    // The device refuses this very request before its signer sees it.
+    expect(checkSparkClaimRequest(request, SPARK_NETWORKS.mainnet.operators)).toBe('operators');
+    expect(
+      decideSignRequest(
+        { job: 'claim', jobRef: null, signer: 'spark', method: 'prepareClaim', args: [request] },
+        { receives: new Map(), sends: new Set() },
+      ),
+    ).toEqual({ allow: false, code: 'policy', reason: 'operators' });
+    signers.free();
+    noConnection();
+  });
+
+  it.each([
+    ['a threshold of 1 with three recipients', 3, 1],
+    ['a single recipient', 1, 1],
+    ['five recipients', 5, 2],
+  ])('the signer pins nothing itself: it answers %s', async (_label, count, threshold) => {
+    const signers = sdk.defaultExternalSigners(KAT_MNEMONIC, null, 'mainnet', 1);
+    const operators = madeUpOperators(count);
+    const request = await claimFor(
+      signers.sparkSigner,
+      operators.map((operator) => operator.recipient),
+      threshold,
+    );
+
+    const prepared = (await signers.sparkSigner.prepareClaim(request)) as Prepared;
+
+    expect(prepared.operatorPackages).toHaveLength(count);
+    expect(checkSparkClaimRequest(request, SPARK_NETWORKS.mainnet.operators)).not.toBeUndefined();
+    signers.free();
+    noConnection();
+  });
+
+  it('answers a claim for the pinned operators, which the device lets through, and no made-up key reads it', async () => {
+    const signers = sdk.defaultExternalSigners(KAT_MNEMONIC, null, 'mainnet', 1);
+    const pinned = SPARK_NETWORKS.mainnet.operators;
+    const recipients = pinned.operators.map((operator) => ({
+      id: operator.id,
+      identifier: { bytes: [...Buffer.from(operator.identifier, 'hex')] },
+      publicKey: [...Buffer.from(operator.identityPublicKey, 'hex')],
+    }));
+    const request = await claimFor(signers.sparkSigner, recipients, pinned.threshold);
+    expect(checkSparkClaimRequest(request, pinned)).toBeUndefined();
+
+    const prepared = (await signers.sparkSigner.prepareClaim(request)) as Prepared;
+
+    expect(prepared.operatorPackages).toHaveLength(3);
+    const stranger = randomBytes(32);
+    for (const item of prepared.operatorPackages) expect(() => eciesDecrypt(stranger, item.encryptedPackage)).toThrow();
+    signers.free();
+    noConnection();
+  });
+});

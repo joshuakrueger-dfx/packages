@@ -22,6 +22,7 @@ import {
   fakeWalletApi,
   katKeys,
   OTHER_IDENTITY,
+  OPERATOR_RECIPIENTS,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -127,7 +128,16 @@ describe('SparkDeviceSession on a local Spark network', () => {
       jobRef: null,
       signer: 'spark',
       method: 'prepareTransfer',
-      request: { args: [{ transferId: 't', receiverPublicKey: Array.from(hexToBytes(receiver)) }] },
+      request: {
+        args: [
+          {
+            transferId: 't',
+            receiverPublicKey: Array.from(hexToBytes(receiver)),
+            operatorRecipients: OPERATOR_RECIPIENTS,
+            threshold: 2,
+          },
+        ],
+      },
       createdAt: new Date(NOW).toISOString(),
       expiresAt: new Date(NOW + 60_000).toISOString(),
     };

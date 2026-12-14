@@ -24,7 +24,16 @@ import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 import { BOLT11_250K, BOLT11_DONATION } from './bolt11-vectors';
-import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  apiError,
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+} from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -50,7 +59,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
       transferId: 't',
       receiverPublicKey: RECEIVER_KEY,
       leaves: [],
-      operatorRecipients: [],
+      operatorRecipients: OPERATOR_RECIPIENTS,
       threshold: 2,
     },
     amountSat: 1000,
@@ -105,7 +114,13 @@ function invoiceRow(status = 'prepared', change: Partial<Row> = {}): Row {
       ...change,
     },
     {
-      prepareTransfer: { transferId: 't', receiverPublicKey: SSP, leaves: [], operatorRecipients: [], threshold: 2 },
+      prepareTransfer: {
+        transferId: 't',
+        receiverPublicKey: SSP,
+        leaves: [],
+        operatorRecipients: OPERATOR_RECIPIENTS,
+        threshold: 2,
+      },
       amountSat: 250_000,
       feeSat: 12,
       target: { type: 'lightning', bolt11: BOLT11_250K },
@@ -136,7 +151,9 @@ function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRe
     jobRef: 's-1',
     signer: 'spark',
     method: 'prepareTransfer',
-    request: { args: [{ transferId: 'u', receiverPublicKey: SSP }] },
+    request: {
+      args: [{ transferId: 'u', receiverPublicKey: SSP, operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }],
+    },
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
     ...change,
@@ -763,7 +780,18 @@ describe('SparkDeviceSession.send: renewing a package', () => {
     api.sparkCreateSend.mockResolvedValue(sendRow('prepared'));
     api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
     api.sparkSend.mockImplementation(async () =>
-      sendRow('prepared', {}, { prepareTransfer: { transferId: 't2', receiverPublicKey: RECEIVER_KEY } }),
+      sendRow(
+        'prepared',
+        {},
+        {
+          prepareTransfer: {
+            transferId: 't2',
+            receiverPublicKey: RECEIVER_KEY,
+            operatorRecipients: OPERATOR_RECIPIENTS,
+            threshold: 2,
+          },
+        },
+      ),
     );
     api.sparkSignSend.mockResolvedValue(sendRow('published'));
     const { shown, outcome } = send(context, REQUEST, () => {
@@ -823,7 +851,18 @@ describe('SparkDeviceSession.send: renewing a package', () => {
       .mockResolvedValue(sendRow('published'));
     api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
     api.sparkSend.mockImplementation(async () =>
-      sendRow('prepared', {}, { prepareTransfer: { transferId: 't2', receiverPublicKey: RECEIVER_KEY } }),
+      sendRow(
+        'prepared',
+        {},
+        {
+          prepareTransfer: {
+            transferId: 't2',
+            receiverPublicKey: RECEIVER_KEY,
+            operatorRecipients: OPERATOR_RECIPIENTS,
+            threshold: 2,
+          },
+        },
+      ),
     );
     const { shown, outcome } = send(context);
     await tick();

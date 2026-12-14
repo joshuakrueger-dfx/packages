@@ -17,7 +17,16 @@ import { SparkSendMismatchError } from '../../spark/device/spark-send-check';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { BOLT11_250K, BOLT11_DONATION } from './bolt11-vectors';
-import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  apiError,
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+} from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -38,7 +47,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
       transferId: 't',
       receiverPublicKey: RECEIVER_KEY,
       leaves: [],
-      operatorRecipients: [],
+      operatorRecipients: OPERATOR_RECIPIENTS,
       threshold: 2,
     },
     amountSat: 1000,
@@ -84,7 +93,7 @@ function priced(feeSat: number, transferId = 't', amount = 1000): Row {
         transferId,
         receiverPublicKey: RECEIVER_KEY,
         leaves: [],
-        operatorRecipients: [],
+        operatorRecipients: OPERATOR_RECIPIENTS,
         threshold: 2,
       },
     },
@@ -102,7 +111,13 @@ function invoiceRow(invoice: string, amount: number, feeSat = 12): Row {
       amountSats: amount,
     },
     {
-      prepareTransfer: { transferId: 't', receiverPublicKey: SSP, leaves: [], operatorRecipients: [], threshold: 2 },
+      prepareTransfer: {
+        transferId: 't',
+        receiverPublicKey: SSP,
+        leaves: [],
+        operatorRecipients: OPERATOR_RECIPIENTS,
+        threshold: 2,
+      },
       amountSat: amount,
       feeSat,
       target: { type: 'lightning', bolt11: invoice },

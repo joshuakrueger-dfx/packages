@@ -6,6 +6,7 @@ import { KeyRing, withPrivateKey } from '../../derivation/keyring';
 import { hexToBytes } from '../../util/bytes';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from '../../spark/device/spark-device-signer';
 import type { BreezSdkModule, SdkExternalSigners } from '../../spark/sdk-types';
+import { SPARK_NETWORKS } from '../../config/spark-network';
 
 /** First known-answer vector: mnemonic and its Breez account-1 identity (generated with Breez SDK Spark 0.28.3). */
 export const KAT = fixture.vectors[0];
@@ -116,4 +117,27 @@ export function fakeWalletApi(): FakeWalletApi & WalletApi {
 /** An `ApiException`-like error with a wallet-api error code. */
 export function apiError(code: string, statusCode = 409): Error & { code: string; statusCode: number } {
   return Object.assign(new Error(code), { code, statusCode });
+}
+
+/**
+ * `operatorRecipients` of a signer request as the SDK builds them from its configuration: the operators the device
+ * pins (the same for mainnet and regtest), with their threshold {@link OPERATOR_THRESHOLD}.
+ */
+export const OPERATOR_RECIPIENTS = SPARK_NETWORKS.mainnet.operators.operators.map((operator) => ({
+  id: operator.id,
+  identifier: bytesOf(operator.identifier),
+  publicKey: Array.from(hexToBytes(operator.identityPublicKey)),
+}));
+export const OPERATOR_THRESHOLD = SPARK_NETWORKS.mainnet.operators.threshold;
+
+/** A `prepareClaim` request (`ExternalPrepareClaimRequest`) for `transferId` that the device answers. */
+export function claimRequest(transferId: string, change: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    transferId,
+    senderIdentityPublicKey: Array.from(hexToBytes(OTHER_IDENTITY)),
+    leaves: [{ nodeId: { id: 'leaf-1' }, senderSignature: [1, 2, 3], leafKeyCiphertext: [4, 5, 6] }],
+    operatorRecipients: OPERATOR_RECIPIENTS,
+    threshold: OPERATOR_THRESHOLD,
+    ...change,
+  };
 }

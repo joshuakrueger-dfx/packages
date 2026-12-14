@@ -14,7 +14,7 @@ import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 import { BOLT11_250K, BOLT11_DONATION, invoiceWithPrefix } from './bolt11-vectors';
-import { katKeys } from './fake-signers';
+import { katKeys, OPERATOR_RECIPIENTS } from './fake-signers';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
@@ -37,7 +37,7 @@ function prepared(target: unknown, amountSat: number, feeSat: number, receiver: 
         transferId: 't',
         receiverPublicKey: receiver,
         leaves: [],
-        operatorRecipients: [],
+        operatorRecipients: OPERATOR_RECIPIENTS,
         threshold: 2,
       },
       amountSat,
@@ -155,10 +155,16 @@ describe('checkSparkSend: accepted sends', () => {
     const fresh = { ...row, expiresAt: new Date(Date.now() + 60_000).toISOString() };
     expect(checkSparkSend(fresh, confirmation).transferId).toBe('t');
     expect(
-      checkSparkSend(withPackage(row, { prepareTransfer: { receiverPublicKey: RECEIVER_KEY } }), confirmation, {
-        now: NOW,
-        sspIdentityPublicKey: RECEIVER.identityPublicKey.toUpperCase(),
-      }).receiverPublicKey,
+      checkSparkSend(
+        withPackage(row, {
+          prepareTransfer: { receiverPublicKey: RECEIVER_KEY, operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 },
+        }),
+        confirmation,
+        {
+          now: NOW,
+          sspIdentityPublicKey: RECEIVER.identityPublicKey.toUpperCase(),
+        },
+      ).receiverPublicKey,
     ).toEqual(RECEIVER_KEY);
   });
 });

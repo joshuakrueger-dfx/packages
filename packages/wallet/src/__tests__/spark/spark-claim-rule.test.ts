@@ -47,8 +47,21 @@ import {
   SparkDeviceSession,
   SparkDeviceSessionOptions,
 } from '../../index';
-import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  apiError,
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+  claimRequest,
+  KAT_MNEMONIC,
+  OTHER_IDENTITY,
+} from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
+import { KeyRing } from '../../derivation/keyring';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 
@@ -170,7 +183,7 @@ function preparedSend(id: string, clientRequestId: string): WalletSparkSend {
       transferId: 't',
       receiverPublicKey: Array.from(Buffer.from(RECEIVER.identityPublicKey, 'hex')),
       leaves: [],
-      operatorRecipients: [],
+      operatorRecipients: OPERATOR_RECIPIENTS,
       threshold: 2,
     },
     amountSat: 1000,
@@ -245,7 +258,7 @@ async function start(claims: Claim[] = [CLAIM], options: Partial<SparkDeviceSess
     const request = signRequest({
       ...job,
       method: 'prepareClaim',
-      request: { args: [{ transferId: claim.transferId, leaves: [], operatorRecipients: [], threshold: 2 }] },
+      request: { args: [claimRequest(claim.transferId)] },
     });
     await deliver([request]);
     return request;
@@ -654,5 +667,404 @@ describe('Claim signature rule: another network, another session', () => {
     expect(second.signedMessages()).toEqual([]);
     await first.session.disconnect();
     await second.session.disconnect();
+  });
+});
+
+/** The answer the signer gives for `claim`, as the SDK's `ExternalPreparedClaim`. */
+function answerOf(claim: Claim) {
+  return {
+    operatorPackages: claim.packages.map(([identifier, encryptedPackage]) => ({
+      operatorIdentifier: { bytes: Array.from(Buffer.from(identifier, 'hex')) },
+      encryptedPackage,
+    })),
+  };
+}
+
+/** The same transfer as `CLAIM`, prepared once more: the signer splits and encrypts anew, so the packages differ. */
+function again(n: number): Claim {
+  return { ...CLAIM, packages: CLAIM.packages.map(([id, bytes]): OperatorPackage => [id, [...bytes, n]]) };
+}
+
+describe('Claim signature rule: one open message per transfer', () => {
+  it('replaces the open message when the same transfer is prepared again: the older one is no longer signed', async () => {
+    const { signers, prepareClaim, signMessage, signedMessages, session } = await start();
+    await prepareClaim(CLAIM);
+    signers.sparkSigner.prepareClaim.mockResolvedValueOnce(answerOf(again(1)));
+    await prepareClaim(CLAIM);
+
+    expect(await signMessage(reference(CLAIM))).toBe(REFUSED);
+    expect(await signMessage(reference(again(1)))).toBe('signed');
+    expect(signedMessages()).toEqual([reference(again(1)).toString('hex')]);
+    await session.disconnect();
+  });
+
+  it('signs one message for a transfer, however many were prepared for it', async () => {
+    const { signers, prepareClaim, signMessage, signedMessages, session } = await start();
+    const prepared = [1, 2, 3, 4, 5].map(again);
+    for (const claim of prepared) {
+      signers.sparkSigner.prepareClaim.mockResolvedValueOnce(answerOf(claim));
+      await prepareClaim(CLAIM);
+    }
+
+    const decisions = [];
+    for (const claim of prepared) decisions.push(await signMessage(reference(claim)));
+
+    // Only the message of the newest answer is open; with it signed, nothing of this transfer is.
+    expect(decisions).toEqual([REFUSED, REFUSED, REFUSED, REFUSED, 'signed']);
+    expect(signedMessages()).toEqual([reference(again(5)).toString('hex')]);
+    await session.disconnect();
+  });
+
+  it('replaces it across jobs as well: prepared in a send after the job claim, the claim job signs nothing', async () => {
+    const { signers, openSend, prepareClaim, signMessage, signedMessages, session } = await start();
+    await openSend('s-1', '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01');
+    await prepareClaim(CLAIM);
+    signers.sparkSigner.prepareClaim.mockResolvedValueOnce(answerOf(again(1)));
+    await prepareClaim(CLAIM, sendJob('s-1'));
+
+    expect(await signMessage(reference(CLAIM))).toBe(REFUSED);
+    expect(await signMessage(reference(again(1)))).toBe(REFUSED);
+    expect(await signMessage(reference(again(1)), sendJob('s-1'))).toBe('signed');
+    expect(signedMessages()).toHaveLength(1);
+    await session.disconnect();
+  });
+
+  it('closes the open message when the transfer is prepared again and the answer is no claim package', async () => {
+    const { signers, prepareClaim, signMessage, signedMessages, session } = await start();
+    await prepareClaim(CLAIM);
+    signers.sparkSigner.prepareClaim.mockResolvedValueOnce({ operatorPackages: [] });
+    await prepareClaim(CLAIM);
+
+    expect(await signMessage(reference(CLAIM))).toBe(REFUSED);
+    expect(signedMessages()).toEqual([]);
+    await session.disconnect();
+  });
+
+  it('opens a new message when the SDK tries a claim again after its signature (a retry prepares anew)', async () => {
+    // SDK 0.28.3 retries a failed claim up to five times, and every attempt calls prepareClaim and signMessage.
+    const { signers, prepareClaim, signMessage, signedMessages, session } = await start();
+    await prepareClaim(CLAIM);
+    expect(await signMessage(reference(CLAIM))).toBe('signed');
+    // The claim failed at the operators; the SDK prepares the same transfer again.
+    signers.sparkSigner.prepareClaim.mockResolvedValueOnce(answerOf(again(1)));
+    await prepareClaim(CLAIM);
+
+    expect(await signMessage(reference(CLAIM))).toBe(REFUSED);
+    expect(await signMessage(reference(again(1)))).toBe('signed');
+    expect(await signMessage(reference(again(1)))).toBe(REFUSED);
+    expect(signedMessages()).toHaveLength(2);
+    await session.disconnect();
+  });
+
+  it('keeps as many open claims as the proxy signer of the sync service: 16', () => {
+    expect(SPARK_MAX_OPEN_CLAIMS).toBe(16);
+  });
+
+  it(`drops the transfer prepared longest ago beyond ${SPARK_MAX_OPEN_CLAIMS}: preparing one again makes it the newest`, () => {
+    const rule = new SparkClaimRule();
+    const transfer = (index: number): Claim => ({
+      ...CLAIM,
+      transferId: `01a26576-a3f9-7f03-8dc2-${index.toString(16).padStart(12, '0')}`,
+    });
+    const prepare = (claim: Claim) => rule.prepared('claim', null, { transferId: claim.transferId }, answerOf(claim));
+    for (let index = 0; index < SPARK_MAX_OPEN_CLAIMS; index++) prepare(transfer(index));
+    // Transfer 0 is prepared again, with a new answer: it is the newest now, transfer 1 the oldest.
+    const renewed: Claim = { ...transfer(0), packages: again(1).packages };
+    prepare(renewed);
+    expect(rule.size).toBe(SPARK_MAX_OPEN_CLAIMS);
+    prepare(transfer(SPARK_MAX_OPEN_CLAIMS));
+
+    expect(rule.size).toBe(SPARK_MAX_OPEN_CLAIMS);
+    expect(rule.allows('claim', null, reference(renewed))).toBe(true);
+    expect(rule.allows('claim', null, reference(transfer(0)))).toBe(false);
+    expect(rule.allows('claim', null, reference(transfer(1)))).toBe(false);
+    expect(rule.allows('claim', null, reference(transfer(2)))).toBe(true);
+  });
+
+  it('uses up only the claim of the job that signs, and takes a claim back by its transfer', () => {
+    const rule = new SparkClaimRule();
+    rule.prepared('claim', null, { transferId: CLAIM.transferId }, answerOf(CLAIM));
+    // Another job cannot use it up.
+    rule.use('send', 's-1', reference(CLAIM));
+    expect(rule.allows('claim', null, reference(CLAIM))).toBe(true);
+    rule.use('claim', null, reference(CLAIM));
+    expect(rule.size).toBe(0);
+
+    rule.prepared('claim', null, { transferId: CLAIM.transferId }, answerOf(CLAIM));
+    rule.withdraw({ transferId: OTHER_TRANSFER.transferId });
+    rule.withdraw(null);
+    expect(rule.size).toBe(1);
+    rule.withdraw({ transferId: CLAIM.transferId });
+    expect(rule.size).toBe(0);
+    // A request without a transfer id opens nothing and closes nothing.
+    rule.prepared('claim', null, {}, answerOf(CLAIM));
+    expect(rule.size).toBe(0);
+  });
+});
+
+describe('Claim signature rule: a prepareClaim is answered only for the pinned operators', () => {
+  const recipient = (index: number) => OPERATOR_RECIPIENTS[index];
+  const otherKey = Array.from(Buffer.from(fixture.vectors[2].spark.identityPublicKey, 'hex'));
+
+  const DEVIATIONS: [label: string, change: Record<string, unknown>, refusal: string][] = [
+    [
+      'another public key for one operator',
+      { operatorRecipients: [recipient(0), { ...recipient(1), publicKey: otherKey }, recipient(2)] },
+      REFUSED,
+    ],
+    [
+      'the same key for every operator',
+      { operatorRecipients: OPERATOR_RECIPIENTS.map((item) => ({ ...item, publicKey: otherKey })) },
+      REFUSED,
+    ],
+    [
+      'another identifier for one operator',
+      {
+        operatorRecipients: [
+          recipient(0),
+          recipient(1),
+          { ...recipient(2), identifier: { bytes: new Array(32).fill(9) } },
+        ],
+      },
+      REFUSED,
+    ],
+    [
+      'another id for one operator',
+      { operatorRecipients: [{ ...recipient(0), id: 7 }, recipient(1), recipient(2)] },
+      REFUSED,
+    ],
+    ['one operator missing', { operatorRecipients: [recipient(0), recipient(1)] }, REFUSED],
+    [
+      'one operator twice instead of the third',
+      { operatorRecipients: [recipient(0), recipient(1), recipient(1)] },
+      REFUSED,
+    ],
+    [
+      'one operator more',
+      {
+        operatorRecipients: [
+          ...OPERATOR_RECIPIENTS,
+          { id: 3, identifier: { bytes: [...new Array(31).fill(0), 4] }, publicKey: otherKey },
+        ],
+      },
+      REFUSED,
+    ],
+    ['no operator at all', { operatorRecipients: [] }, REFUSED],
+    ['a threshold of 1', { threshold: 1 }, REFUSED],
+    ['a threshold of 3', { threshold: 3 }, REFUSED],
+    ['no recipient list', { operatorRecipients: undefined }, 'refused: invalid-request'],
+    [
+      'a recipient without a key',
+      { operatorRecipients: [recipient(0), recipient(1), { ...recipient(2), publicKey: 'ff' }] },
+      'refused: invalid-request',
+    ],
+    ['no leaf', { leaves: [] }, 'refused: invalid-request'],
+    [
+      'a leaf without its key ciphertext',
+      { leaves: [{ nodeId: { id: 'l' }, senderSignature: [1] }] },
+      'refused: invalid-request',
+    ],
+    ['no sender identity', { senderIdentityPublicKey: undefined }, 'refused: invalid-request'],
+    ['a transfer id in upper case', { transferId: CLAIM.transferId.toUpperCase() }, 'refused: invalid-request'],
+    ['a transfer id that is no UUID', { transferId: 'transfer-1' }, 'refused: invalid-request'],
+  ];
+
+  it.each(DEVIATIONS)(
+    'refuses a prepareClaim with %s: the signer is not asked and no message is open',
+    async (_label, change, refusal) => {
+      const { api, signers, deliver, signMessage, signedMessages, session } = await start();
+      const request = signRequest({
+        method: 'prepareClaim',
+        request: { args: [claimRequest(CLAIM.transferId, change)] },
+      });
+
+      await deliver([request]);
+
+      const refused = api.sparkRefuseSignRequest.mock.calls.find(([id]) => id === request.id);
+      expect(`refused: ${(refused?.[1] as { code: string } | undefined)?.code}`).toBe(refusal);
+      expect(signers.sparkSigner.prepareClaim).not.toHaveBeenCalled();
+      expect(await signMessage(reference(CLAIM))).toBe(REFUSED);
+      expect(signedMessages()).toEqual([]);
+      await session.disconnect();
+    },
+  );
+
+  it('answers a prepareClaim that names exactly the pinned operators, in any order', async () => {
+    const { api, signers, deliver, signMessage, session } = await start();
+    const request = signRequest({
+      method: 'prepareClaim',
+      request: {
+        args: [claimRequest(CLAIM.transferId, { operatorRecipients: [recipient(2), recipient(0), recipient(1)] })],
+      },
+    });
+
+    await deliver([request]);
+
+    expect(api.sparkRefuseSignRequest).not.toHaveBeenCalled();
+    expect(signers.sparkSigner.prepareClaim).toHaveBeenCalledTimes(1);
+    expect(await signMessage(reference(CLAIM))).toBe('signed');
+    await session.disconnect();
+  });
+});
+
+describe('Claim signature rule: open claims end with the signer, the key ring and the session', () => {
+  const OTHER_MNEMONIC = fixture.vectors[1].mnemonic;
+  const otherKeys = () => KeyRing.fromMnemonic(OTHER_MNEMONIC, { bitcoinNetwork: 'mainnet' });
+
+  /**
+   * A session whose page can be hidden and shown and whose long poll the test feeds; the SDK hands out the signers
+   * of the key ring it is asked for.
+   */
+  async function lifecycle() {
+    const api = fakeWalletApi();
+    const byMnemonic = new Map([
+      [KAT_MNEMONIC, fakeSigners()],
+      [OTHER_MNEMONIC, fakeSigners(OTHER_IDENTITY)],
+    ]);
+    for (const signers of byMnemonic.values()) signers.sparkSigner.prepareClaim.mockResolvedValue(answerOf(CLAIM));
+    const module = fakeModule();
+    module.defaultExternalSigners.mockImplementation((mnemonic: string) => byMnemonic.get(mnemonic));
+    const waiting: { resolve: (value: unknown) => void; reject: (error: unknown) => void }[] = [];
+    api.sparkSignRequests.mockImplementation(
+      () => new Promise((resolve, reject) => waiting.push({ resolve: resolve as (value: unknown) => void, reject })),
+    );
+    let visible = true;
+    let changed: () => void = () => undefined;
+    const session = new SparkDeviceSession({
+      enabled: true,
+      api,
+      loader: fakeLoader(module),
+      environment: {
+        visible: () => visible,
+        online: () => true,
+        subscribe: (listener: () => void) => {
+          changed = listener;
+          return () => undefined;
+        },
+      },
+      token: 'tok',
+      accountId: FAKE_ACCOUNT_ID,
+      random: () => 0.5,
+      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+    });
+    const deliver = async (requests: WalletSparkSignRequest[]) => {
+      await flush();
+      // The newest long poll is the one of the loop that runs; older ones belong to loops that have ended.
+      const poll = waiting.pop() as { resolve: (value: unknown) => void };
+      waiting.length = 0;
+      poll.resolve({ requests });
+      await flush();
+    };
+    const prepare = () =>
+      deliver([signRequest({ method: 'prepareClaim', request: { args: [claimRequest(CLAIM.transferId)] } })]);
+    /** Asks for the signature of the claim message; answers whether the device signed. */
+    const sign = async () => {
+      const request = signRequest({
+        method: 'signMessage',
+        request: { args: [{ $bytes: reference(CLAIM).toString('hex') }] },
+      });
+      await deliver([request]);
+      if (api.sparkRefuseSignRequest.mock.calls.some(([id]) => id === request.id)) return REFUSED;
+      return api.sparkAnswerSignRequest.mock.calls.some(([id]) => id === request.id) ? 'signed' : 'not answered';
+    };
+    const signedBy = (mnemonic: string) =>
+      (byMnemonic.get(mnemonic) as ReturnType<typeof fakeSigners>).sparkSigner.signMessage.mock.calls.length;
+    return {
+      api,
+      session,
+      deliver,
+      prepare,
+      sign,
+      signedBy,
+      failRound: async (error: unknown) => {
+        await flush();
+        (waiting.pop() as { reject: (error: unknown) => void }).reject(error);
+        await flush();
+      },
+      setVisible: async (value: boolean) => {
+        visible = value;
+        changed();
+        await flush();
+      },
+    };
+  }
+
+  it('signs within one session, as the control of the tests below', async () => {
+    const { session, prepare, sign, signedBy } = await lifecycle();
+    await session.connect(katKeys());
+    await flush();
+    await prepare();
+    expect(await sign()).toBe('signed');
+    expect(signedBy(KAT_MNEMONIC)).toBe(1);
+    await session.disconnect();
+  });
+
+  it('forgets an open claim at a reconnect with the same key ring', async () => {
+    const { session, prepare, sign, signedBy } = await lifecycle();
+    await session.connect(katKeys());
+    await flush();
+    await prepare();
+
+    await session.disconnect();
+    await session.connect(katKeys());
+    await flush();
+
+    expect(await sign()).toBe(REFUSED);
+    expect(signedBy(KAT_MNEMONIC)).toBe(0);
+    await session.disconnect();
+  });
+
+  it('never signs with a second key ring what was prepared with the first', async () => {
+    const { session, prepare, sign, signedBy } = await lifecycle();
+    await session.connect(katKeys());
+    await flush();
+    await prepare();
+
+    // Another wallet is connected on the same session object, without a disconnect in between.
+    await session.connect(otherKeys());
+    await flush();
+    expect(session.sessionState.status).toBe('running');
+
+    expect(await sign()).toBe(REFUSED);
+    expect(signedBy(OTHER_MNEMONIC)).toBe(0);
+    expect(signedBy(KAT_MNEMONIC)).toBe(0);
+    await session.disconnect();
+  });
+
+  it('forgets an open claim over a pause: the signer is closed and opened again', async () => {
+    const { session, deliver, prepare, sign, signedBy, setVisible } = await lifecycle();
+    await session.connect(katKeys());
+    await flush();
+    await prepare();
+
+    await setVisible(false);
+    // The round that was waiting ends; the loop pauses and frees its signer.
+    await deliver([]);
+    expect(session.sessionState.status).toBe('paused');
+    await setVisible(true);
+    expect(session.sessionState.status).toBe('running');
+
+    expect(await sign()).toBe(REFUSED);
+    expect(signedBy(KAT_MNEMONIC)).toBe(0);
+    await session.disconnect();
+  });
+
+  it('forgets an open claim when a round failed and the session is announced again', async () => {
+    const { api, session, prepare, sign, signedBy, failRound } = await lifecycle();
+    await session.connect(katKeys());
+    await flush();
+    await prepare();
+    expect(api.sparkStartSession).toHaveBeenCalledTimes(1);
+
+    await failRound(apiError('InternalServerError', 500));
+    expect(session.sessionState.status).toBe('retrying');
+    await jest.advanceTimersByTimeAsync(120_000);
+    await flush();
+    expect(session.sessionState.status).toBe('running');
+    expect(api.sparkStartSession).toHaveBeenCalledTimes(2);
+
+    expect(await sign()).toBe(REFUSED);
+    expect(signedBy(KAT_MNEMONIC)).toBe(0);
+    await session.disconnect();
   });
 });

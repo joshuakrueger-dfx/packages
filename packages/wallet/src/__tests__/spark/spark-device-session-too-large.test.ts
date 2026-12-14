@@ -10,7 +10,17 @@ import { isSparkAnswerTooLarge, SparkSendTooLargeError, SparkSignOutcome } from 
 import { sparkClaimSigningPayload } from '../../spark/device/spark-claim-payload';
 import { SPARK_REQUEST_POLL_MS, SparkDeviceSession } from '../../spark/device/spark-device-session';
 import { bytesToHex, hexToBytes } from '../../util/bytes';
-import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  apiError,
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+  claimRequest,
+} from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -18,7 +28,7 @@ const RECEIVER = fixture.vectors[1].spark;
 const REQUEST_ID = '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01';
 const SEND = { destination: RECEIVER.address, amountSats: 1000, clientRequestId: REQUEST_ID };
 const TRANSFER_ID = '01a26576-a3f9-7f03-8dc2-a1264c16aaad';
-const CLAIM_REQUEST = { transferId: TRANSFER_ID, leaves: [], operatorRecipients: [], threshold: 2 };
+const CLAIM_REQUEST = claimRequest(TRANSFER_ID);
 const PREPARED_CLAIM = {
   operatorPackages: [1, 2, 3].map((last) => ({
     operatorIdentifier: { bytes: [...new Array<number>(31).fill(0), last] },
@@ -39,7 +49,7 @@ function sendRow(status: string): WalletSparkSend {
       transferId: 't',
       receiverPublicKey: Array.from(hexToBytes(RECEIVER.identityPublicKey)),
       leaves: [],
-      operatorRecipients: [],
+      operatorRecipients: OPERATOR_RECIPIENTS,
       threshold: 2,
     },
     amountSat: 1000,

@@ -29,8 +29,11 @@ export {
   SPARK_LOCAL_SSP_ENV,
   checkSparkLocalSsp,
   sparkLocalSspOf,
+  checkSparkLocalOperators,
+  sparkLocalOperatorsOf,
+  SPARK_MAX_OPERATORS,
 } from './config/spark-network';
-export type { SparkNetworkParams, SparkNetworkGate } from './config/spark-network';
+export type { SparkNetworkParams, SparkNetworkGate, SparkOperator, SparkOperatorSet } from './config/spark-network';
 
 // Errors
 export { WalletError, isWalletError } from './util/errors';
@@ -347,6 +350,9 @@ export {
 export type { SparkIdentityProofRequest } from './spark/device/spark-identity-proof';
 export { SPARK_SIGN_JOBS, BREEZ_PATH_ALLOW_LIST, decideSignRequest } from './spark/device/spark-sign-policy';
 export { SPARK_CLAIM_JOBS, SPARK_MAX_OPEN_CLAIMS, SparkClaimRule } from './spark/device/spark-claim-rule';
+export { SPARK_MAX_ANSWER_BYTES, sparkClaimSigningPayload } from './spark/device/spark-claim-payload';
+export { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark/device/spark-operators';
+export type { SparkOperatorMismatch } from './spark/device/spark-operators';
 export type {
   SparkSignJob,
   StartedReceive,

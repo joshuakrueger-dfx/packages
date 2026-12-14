@@ -251,7 +251,7 @@ seed, and only as ciphertext (section "Imported seeds").
   be followed (a Spark address, a receive that is not ready, a wallet-api without `paid`). It reads nothing while the
   page is hidden or offline, as the session does.
 - **Sending (spike 6.1):** `send({ destination, amountSats? | amountFiat?, maxTotalSats?, clientRequestId? }, confirm,
-  { onProgress? })` reads the destination on the
+{ onProgress? })` reads the destination on the
   device (`parseSparkDestination`: plain Spark address or BOLT11 invoice of the session's network, the two
   destinations wallet-api accepts; a destination of the other network, Lightning addresses, LNURL strings, Bitcoin
   addresses, Spark invoices and BIP-21 URIs are refused, as wallet-api refuses them), creates the send, waits until the sync service has prepared it, and checks the
@@ -356,8 +356,8 @@ seed, and only as ciphertext (section "Imported seeds").
     signature after its transfer signature is a question for the sync service.
 - **History:** `payments({ offset?, limit? })` reads `GET payments`, the history list of the wallet, and answers it
   unchanged (`WalletSparkPayments` of `@dfx.swiss/core`): `{ payments: [{ id, direction: 'in' | 'out', kind:
-  'lightning' | 'spark', status: 'pending' | 'completed' | 'failed', amountSats, feeSats, time, invoice, address,
-  description }] }`, newest first, every field always present (`invoice`, `address` and `description` are `null`
+'lightning' | 'spark', status: 'pending' | 'completed' | 'failed', amountSats, feeSats, time, invoice, address,
+description }] }`, newest first, every field always present (`invoice`, `address` and `description` are `null`
   where there is none). `offset` 0 to 10000 (default 0), `limit` 1 to 100 (default 20); a page shorter than `limit`
   is the last one. The device derives nothing from it. `paymentId` of a send and of a paid receive is the `id` of its
   payment in this list, and the payment of a published send stays here after wallet-api removed the send itself.
@@ -391,9 +391,13 @@ await spark.disconnect();
 ### Claim signature rule
 
 Owner decision of 2026-12-14, binding: **the device signs only the claim message it built itself, and rejects
-everything else.** This section and one test file, `src/__tests__/spark/spark-claim-rule.test.ts`, are the whole rule;
-the code is `SparkClaimRule` (`src/spark/device/spark-claim-rule.ts`), `sparkClaimSigningPayload`
-(`spark-claim-payload.ts`), the `signMessage` branch of `decideSignRequest` (`spark-sign-policy.ts`) and `handle` of
+everything else.** This section is the rule. Its tests are two files: `src/__tests__/spark/spark-claim-rule.test.ts`
+(the rule end to end, through the real session, policy and rule) and `src/__tests__/spark/spark-claim-payload.test.ts`
+(which requests and answers give a message at all: the shape rejections and the size limit). The operator pins have
+their own file, `spark-operators.test.ts`, and the facts about the SDK's signer are shown with the real SDK in
+`spark-real-sdk.test.ts`. The code is `SparkClaimRule` (`src/spark/device/spark-claim-rule.ts`),
+`sparkClaimSigningPayload` (`spark-claim-payload.ts`), `checkSparkClaimRequest` (`spark-operators.ts`), the
+`prepareClaim` and `signMessage` branches of `decideSignRequest` (`spark-sign-policy.ts`) and `handle` of
 `SparkDeviceSession`.
 
 **Why a rule.** `signMessage` signs given bytes with the Spark identity key (ECDSA over SHA-256). It is the one
@@ -401,44 +405,98 @@ signer call that could sign anything: a login text, a statement, a message for a
 needs it for exactly one thing: it ends every claim of a transfer with a signature over the signing payload of the
 claim package, which the operators check. Without that signature nothing is received.
 
-**The rule.** The device never reads the message of a sign request.
+**The rule.** The device never signs a message because a sign request carries it. It reads the message for two
+things only: to compare it, byte for byte, with a message it built itself, and (before anything else, for every call
+that signs given bytes) to refuse bytes that contain the title of the identity proof.
 
-1. When the device has answered a `prepareClaim` (allowed only in the job `claim`, and in a `send` this device
-   started: the leaf swap of a send ends with the claim of the leaves that come back), it builds the message of that
-   claim itself, from the request it answered and from its own answer, and keeps it as an *open claim* together with
-   the job it was prepared in.
-2. A `signMessage` is signed only when all of this holds, and is refused with `policy` otherwise:
-   - its bytes are an open claim: equal in every byte and in length, nothing before, between or after;
-   - it comes in the job the claim was prepared in: `claim` (which has no reference), or the same send (`send` with
-     the id of that send, which must be a send of this device);
-   - the call has exactly one argument, and it is bytes.
-3. Once per claim: the open claim is used up before the signer is called. The same message again is refused, also
-   when the signer failed or the answer with the signature did not reach wallet-api; a new signature needs a new
-   `prepareClaim` answered by the device.
+1. **Which `prepareClaim` the device answers.** Only in the job `claim`, and in a `send` this device started (the
+   leaf swap of a send ends with the claim of the leaves that come back), and only when the request
+   - has the shape of the SDK's request: a transfer id as a lower-case UUID, the sender's identity key as bytes, at
+     least one leaf with its node id, sender signature and key ciphertext as bytes (`invalid-request` otherwise);
+   - names exactly the pinned operators: the pinned number of recipients, each pinned operator once, each with its
+     pinned id, identifier and public key (`policy` otherwise), and the pinned threshold (`policy` otherwise).
+     See "Pinned operators" below for why.
+2. **The open claim.** When the device has answered such a `prepareClaim`, it builds the message of that claim
+   itself, from the request it answered and from its own answer, and keeps it as the _open claim_ of that transfer,
+   together with the job it was prepared in. There is one open claim per transfer: a new `prepareClaim` for the same
+   transfer replaces it (the older message can no longer be signed, whatever job it was prepared in), and an answer
+   that gives no message closes it.
+3. **Which `signMessage` the device signs.** Only when all of this holds:
+   - its bytes are the open claim of a transfer: equal in every byte and in length, nothing before, between or
+     after (`policy` otherwise);
+   - it comes in the job the claim was prepared in: `claim`, which has no reference, or the same send, `send` with
+     the id of that send, which must be a send of this device. Another kind of job, a send of another device and a
+     claim prepared in another job are refused with `policy`; a job reference that does not fit its job (`claim` with
+     a reference, `send` without one) with `invalid-request`;
+   - the call has exactly one argument (`invalid-request` otherwise), and it is bytes (`policy` otherwise).
+4. **Once.** The open claim is used up before the signer is called. The same message again is refused, also when the
+   signer failed or the answer with the signature did not reach wallet-api. A new signature needs a new
+   `prepareClaim` answered by the device. That is also what the SDK does: it tries a failed claim again up to five
+   times, and every attempt prepares the claim and asks for its signature anew (`claim_transfer_with_retries` and
+   `prepare_claim_package` in `crates/spark/src/services/transfer.rs` of the SDK, tag 0.28.3, commit `a2732768`), so a
+   transfer whose message was signed can be prepared and signed again; what cannot happen is two signed messages
+   from one prepared claim, or a signature for a message that a newer one replaced.
+5. **Open claims end with their signer and their session.** They live in the session object, and the session
+   starts with a new, empty rule whenever it closes its signer (`disconnect`; `connect`, which disconnects first,
+   also with another key ring on the same object; a pause while the page is hidden or offline; a stop) and whenever
+   a round failed and the session is announced again with the signer kept. A claim prepared with one signer, key
+   ring or announced session is never signed with another.
+
+**What is not checked, and cannot be.** The transfer id and the leaves of a `prepareClaim` are the server's word. The
+device talks to no operator, so it knows no transfer before it is asked to claim it and cannot tell a real transfer
+id from another one; "the claim message the device built itself" therefore means a message for the transfer the
+server named. What bounds a wrong one: a leaf key is usable only if its ciphertext was encrypted to this wallet's
+identity key (the signer decrypts it with that key), the shares of its tweak go to the pinned operators only, and the
+signature is over a message that names that transfer id and those packages and nothing else. The sender's signature
+of a leaf is not checked by the SDK's signer either.
+
+**Pinned operators.** `prepareClaim`, `prepareTransfer` and `prepareLightningReceive` take `operatorRecipients`
+(`{ id, identifier, publicKey }` per operator) and a `threshold` from their request. The signer of SDK 0.28.3 splits a
+secret with that threshold (the key tweak of each leaf, or the preimage of a Lightning receive) and encrypts one
+share to each public key it is given. It checks none of it: any keys, any number of recipients and any threshold are
+answered, which `spark-real-sdk.test.ts` shows with the real signer (a key made up in the test decrypts the package of
+a claim). In the SDK the values come from its own configuration; on the device they arrive from the server. So the
+device pins the operator set per network, `SPARK_NETWORKS[network].operators` (`{ threshold, operators: [{ id,
+identifier, identityPublicKey }] }`), read from `defaultConfig(network).sparkConfig` of SDK 0.28.3 and compared with
+the installed SDK by the same test: three operators with threshold 2, the same for mainnet and regtest. All three
+calls are answered only for exactly that set and threshold (`checkSparkOperatorRecipients`), as sign requests and for
+the transfer the device signs for its own send (`checkSparkSend`, mismatch `operators`).
+
+A **local Spark network** (a full-stack test) runs operators of its own, whose keys exist only in that run, so they
+cannot be pinned in the client and can only come from the server, exactly as its SSP. They are accepted under the same
+condition and no other: `sparkLocalOperatorsOf(config, { env })` reads `sparkLocalOperators` of wallet-api's
+`GET /v1/wallet/config` (`{ threshold, operators: [{ id, identifier, identityPublicKey }] }`, type
+`WalletSparkLocalOperators` of `@dfx.swiss/core`), which is given to the session as `localOperators`. It is taken
+only in a `loc` build on regtest; in a DEV, STG or PRD build, on mainnet and without an environment the helpers and
+the session constructor throw `network-not-allowed` as soon as a set is named, and `invalid-network` for a malformed
+one. A local network needs the field: without it the pinned operators apply, and every claim, transfer and
+Lightning receive of the local network is refused.
 
 **The message**, every field in order; every length is 8 bytes, big-endian:
 
-| #   | Field             | Bytes       | Source                                                                        |
-| --- | ----------------- | ----------- | ----------------------------------------------------------------------------- |
-| 1   | tag               | 32          | constant: SHA-256 of the words `spark`, `claim`, `signing payload`, each with its length before it (`2c808446…b808de`) |
-| 2   | tag               | 32          | the same constant again                                                       |
-| 3   | length of field 4 | 8           | 16                                                                            |
-| 4   | transfer id       | 16          | `transferId` of the `prepareClaim` request the device answered, a lower-case UUID, as its 16 bytes |
-| 5   | length of field 6 | 8           | 8                                                                             |
-| 6   | operator count    | 8           | number of `operatorPackages` in the device's own answer (at least 1)          |
-|     |                   |             | then fields 7 to 10 once per operator, sorted by field 8                      |
-| 7   | length of field 8 | 8           | 64                                                                            |
-| 8   | operator id       | 64          | `operatorIdentifier.bytes` of the answer (32 bytes, each operator once) as lower-case hex text |
-| 9   | length of field 10 | 8          | length of the package                                                         |
-| 10  | encrypted package | as answered | `encryptedPackage` of the answer                                              |
+| #   | Field              | Bytes       | Source                                                                                                                 |
+| --- | ------------------ | ----------- | ---------------------------------------------------------------------------------------------------------------------- |
+| 1   | tag                | 32          | constant: SHA-256 of the words `spark`, `claim`, `signing payload`, each with its length before it (`2c808446…b808de`) |
+| 2   | tag                | 32          | the same constant again                                                                                                |
+| 3   | length of field 4  | 8           | 16                                                                                                                     |
+| 4   | transfer id        | 16          | `transferId` of the `prepareClaim` request the device answered, a lower-case UUID, as its 16 bytes                     |
+| 5   | length of field 6  | 8           | 8                                                                                                                      |
+| 6   | operator count     | 8           | number of `operatorPackages` in the device's own answer (at least 1)                                                   |
+|     |                    |             | then fields 7 to 10 once per operator, sorted by field 8                                                               |
+| 7   | length of field 8  | 8           | 64                                                                                                                     |
+| 8   | operator id        | 64          | `operatorIdentifier.bytes` of the answer (32 bytes, each operator once) as lower-case hex text                         |
+| 9   | length of field 10 | 8           | length of the package                                                                                                  |
+| 10  | encrypted package  | as answered | `encryptedPackage` of the answer                                                                                       |
 
 A request or answer of another shape (no UUID, no package, an identifier that is not 32 bytes, an operator twice,
-values that are no bytes) gives no message and opens no claim. The message carries no amount and no network of its
-own: the amount of a claim is in its leaves, and other leaves give other packages (field 10); open claims belong to
-one `SparkDeviceSession`, which has one network and one signer, and are gone with it. At most
-`SPARK_MAX_OPEN_CLAIMS` (50) claims are open; the oldest is dropped and then never signed. A `prepareClaim` whose
-answer wallet-api did not take (413) opens none. Independent of this rule, no `signMessage` ever signs bytes that
-contain the title of the identity proof.
+values that are no bytes) gives no message and opens no claim; `spark-claim-payload.test.ts` pins each of them. So
+does an answer whose encrypted packages are larger than 512 KiB in total (`SPARK_MAX_ANSWER_BYTES`): that is the
+limit wallet-api stores an answer up to, so packages beyond it never reached wallet-api and no claim for them needs a
+signature. The message carries no amount and no network of its own: the amount of a claim is in its leaves, and other
+leaves give other packages (field 10); open claims belong to one session, which has one network and one signer. At
+most `SPARK_MAX_OPEN_CLAIMS` (16) transfers have an open claim; beyond that the one prepared longest ago is dropped
+and then never signed (preparing a transfer again makes it the newest). The proxy signer of wallet-api's sync service
+keeps the same number. A `prepareClaim` whose answer wallet-api did not take (413) opens none.
 
 **The tests** (`spark-claim-rule.test.ts`) run the real session, policy and rule; only wallet-api and the SDK's signer
 are fakes, and the expected message is built in the test with Node's own primitives. They cover: the message of a
@@ -446,27 +504,43 @@ real claim recorded from SDK 0.28.3; every field changed in turn, left out, or w
 id; another amount (the packages of other leaves); operators in another order, one missing, one more; an extra field,
 a trailing byte, the message twice, every proper prefix of the message and the message with more bytes after it; a
 second use; the message of another claim; the claim of one job in another job, of one send in another send, in a
-send of another device and in the jobs `session` and `receive`; another session and another network.
+send of another device and in the jobs `session` and `receive`; a transfer prepared again (the older message), many
+times, and across jobs; a `prepareClaim` with another operator key, identifier, id, count or threshold, or of another
+shape; a reconnect, a second key ring on the same session object, a pause and a failed round; another session and
+another network.
 
-Each test must fail when the rule is loosened, not only when it is removed. Measured on this code (the four test
-files of the claim, 351 tests; red tests per loosened version, each applied alone):
+Each test must fail when the rule is loosened, not only when it is removed. Measured on this code (six test files:
+`spark-claim-rule`, `spark-claim-payload`, `spark-operators`, `spark-sign-policy`, `spark-device-session-too-large` and
+`spark-real-sdk`, 519 tests; red tests per loosened version, each applied alone):
 
-| Loosened version                                                                  | Red tests |
-| --------------------------------------------------------------------------------- | --------- |
-| compare only a prefix: the message is the start of an open claim                  | 5    |
-| compare only a prefix: the message starts with an open claim                      | 4    |
-| compare only the first 80 bytes (tags and transfer id)                            | 21    |
-| skip a field of the built message: second tag / transfer id / operator count      | 41 / 42 / 41 |
-| skip a field: operator ids / encrypted packages / length prefixes                 | 42 / 42 / 42 |
-| do not sort the operators                                                         | 2    |
-| allow reuse: the session does not use the claim up / using up does nothing        | 5 / 5 |
-| allow reuse: the claim is used up only after the signer answered                  | 1    |
-| accept any job: the rule does not compare the job / compares only its kind        | 3 / 1 |
-| accept any job: the policy does not check the kind of job / does not bind the job | 6 / 6 |
-| accept any job: all three checks of the job removed together                      | 19    |
-| open a claim in any job                                                           | 1    |
-| accept every `signMessage`                                                        | 48    |
-| open a claim for a `prepareClaim` the device refused                              | 2    |
+| Loosened version                                                                                | Red tests    |
+| ----------------------------------------------------------------------------------------------- | ------------ |
+| compare only a prefix: the message is the start of an open claim                                | 5            |
+| compare only a prefix: the message starts with an open claim                                    | 4            |
+| compare only the first 80 bytes (tags and transfer id)                                          | 25           |
+| skip a field of the built message: second tag / transfer id / operator count                    | 50 / 51 / 50 |
+| skip a field: operator ids / encrypted packages / length prefixes                               | 51 / 51 / 51 |
+| do not sort the operators                                                                       | 2            |
+| allow reuse: the session does not use the claim up / using up does nothing                      | 5 / 6        |
+| allow reuse: the claim is used up only after the signer answered                                | 1            |
+| accept any job: the rule does not compare the job / compares only its kind                      | 5 / 1        |
+| accept any job: the policy does not check the kind of job / does not bind the job               | 6 / 6        |
+| accept any job: all three checks of the job removed together                                    | 21           |
+| open a claim in any job                                                                         | 1            |
+| accept every `signMessage`                                                                      | 74           |
+| open a claim for a `prepareClaim` the device refused                                            | 14           |
+| operators: do not compare the public key / the identifier / the id                              | 14 / 2 / 3   |
+| operators: do not compare the number of recipients                                              | 3            |
+| operators: do not compare the threshold                                                         | 18           |
+| operators: do not check them for `prepareClaim` / `prepareTransfer` / `prepareLightningReceive` | 27 / 6 / 4   |
+| operators: do not check them for the transfer of the device's own send                          | 5            |
+| operators: take a server's set outside a local build / on mainnet                               | 6 / 2        |
+| claim request: do not check its shape (transfer id, sender, leaves)                             | 16           |
+| keep open claims when the signer is closed / when a round failed                                | 3 / 1        |
+| one per transfer: keep the older message open next to the newer one                             | 7            |
+| one per transfer: do not close the open claim first when the transfer is prepared again         | 3            |
+| bound: do not drop the oldest claim / keep 50 instead of 16                                     | 2 / 1        |
+| size: build a message for packages beyond 512 KiB                                               | 2            |
 
 No loosened version passes all tests.
 
@@ -490,7 +564,7 @@ The Spark network is not compiled into the app: the device follows wallet-api, w
   or another spelling); nothing is loaded, derived or sent then. So a production build never signs on a test network,
   whatever a server answers.
 - **One network per session:** a session reads only destinations of its network (`parseSparkDestination(text,
-  network)`), checks a prepared package against it (`checkSparkSend(..., { network })`: mismatch `network` for a
+network)`), checks a prepared package against it (`checkSparkSend(..., { network })`: mismatch `network` for a
   confirmed destination of the other network, `receiver` for a Lightning transfer to the SSP of the other network)
   and signs a leaf swap only to the SSP of its network (`decideSignRequest` with `network` in its context).
 - **A local Spark network:** a full-stack test runs operators and an SSP of its own on regtest, so its SSP is not
@@ -825,12 +899,7 @@ assertion made for exactly that payment, and this package asks for it before the
 screen.
 
 ```typescript
-import {
-  BitcoinSend,
-  PAYMENT_CONFIRMATION_DISABLED,
-  PaymentConfirmation,
-  SparkDeviceSession,
-} from '@dfx.swiss/wallet';
+import { BitcoinSend, PAYMENT_CONFIRMATION_DISABLED, PaymentConfirmation, SparkDeviceSession } from '@dfx.swiss/wallet';
 
 // The option is required. An app that offers the feature:
 const paymentConfirmation = new PaymentConfirmation({

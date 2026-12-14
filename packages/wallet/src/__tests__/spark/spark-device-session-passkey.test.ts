@@ -33,7 +33,16 @@ import {
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
-import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  apiError,
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+} from './fake-signers';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -70,7 +79,13 @@ function sendRow(status: string, change: Partial<WalletSparkSend> = {}, transfer
   const ready = status === 'prepared';
   const pkg = {
     type: 'transfer',
-    prepareTransfer: { transferId, receiverPublicKey: RECEIVER_KEY, leaves: [], operatorRecipients: [], threshold: 2 },
+    prepareTransfer: {
+      transferId,
+      receiverPublicKey: RECEIVER_KEY,
+      leaves: [],
+      operatorRecipients: OPERATOR_RECIPIENTS,
+      threshold: 2,
+    },
     amountSat: 1000,
     feeSat: 5,
     target: { type: 'spark', address: RECEIVER.address },
@@ -123,7 +138,9 @@ function swapRequest(): WalletSparkSignRequest {
     jobRef: 's-1',
     signer: 'spark',
     method: 'prepareTransfer',
-    request: { args: [{ transferId: 'u', receiverPublicKey: SSP }] },
+    request: {
+      args: [{ transferId: 'u', receiverPublicKey: SSP, operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }],
+    },
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
   };

@@ -28,7 +28,8 @@ import type {
   WalletSparkState,
 } from '@dfx.swiss/core';
 import type { SparkNetwork } from '../../config/environment';
-import { checkSparkLocalSsp, checkSparkNetwork } from '../../config/spark-network';
+import { checkSparkLocalOperators, checkSparkLocalSsp, checkSparkNetwork } from '../../config/spark-network';
+import type { SparkOperatorSet } from '../../config/spark-network';
 import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
 import {
@@ -140,6 +141,16 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
    * only to this key.
    */
   localSspIdentityPublicKey?: string;
+  /**
+   * The signing operators of a local Spark network, instead of the ones pinned for {@link network}: pass
+   * `sparkLocalOperatorsOf(config, { env })` of wallet-api's `GET /v1/wallet/config`, which is `undefined` for every
+   * deployed wallet-api. Accepted only with `env` `loc` and `network` `regtest`; the constructor throws
+   * `network-not-allowed` otherwise and `invalid-network` for a malformed set (`checkSparkLocalOperators`). The
+   * session then lets its signer encrypt key shares only to these operators, with this threshold. A local network
+   * needs it: its operators are not the pinned ones, so without it every claim, transfer and Lightning receive is
+   * refused there.
+   */
+  localOperators?: SparkOperatorSet;
   /**
    * The Spark switch; anything but `true` is off. Pass `families.spark` of wallet-api's `GET /v1/wallet/config`.
    * While it is off, `connect` stops at once with `disabled`: nothing is loaded, the mnemonic is not read and no
@@ -395,8 +406,13 @@ export class SparkDeviceSession implements SparkWalletSession {
   private readonly receives = new Map<string, StartedReceive>();
   /** Sends the user confirmed in this session; only their sign requests are answered. */
   private readonly confirmedSends = new Map<string, true>();
-  /** The claims this device prepared and has not signed yet: the only messages `signMessage` signs. */
-  private readonly claims = new SparkClaimRule();
+  /**
+   * The claims this device prepared and has not signed yet: the only messages `signMessage` signs. They belong to
+   * one signer and one announced session: {@link forgetClaims} replaces the rule whenever the signer is closed
+   * (`release`: disconnect, a new `connect`, a pause, a stop) and whenever a round failed and the session is
+   * announced again, so no claim prepared with one signer, key ring or session is ever signed with another.
+   */
+  private claims = new SparkClaimRule();
   /** Sign requests whose answer wallet-api refused as too large (413) and whose refusal has not arrived yet. */
   private readonly tooLarge = new Map<string, true>();
 
@@ -404,10 +420,16 @@ export class SparkDeviceSession implements SparkWalletSession {
   readonly network: SparkNetwork;
   /** The SSP of a local Spark network (`localSspIdentityPublicKey`); undefined where the pin of the network applies. */
   private readonly localSsp: string | undefined;
+  /** The operators of a local Spark network (`localOperators`); undefined where the pin of the network applies. */
+  private readonly localOperators: SparkOperatorSet | undefined;
 
   constructor(private readonly options: SparkDeviceSessionOptions) {
     this.network = checkSparkNetwork(options.network, { env: options.env, regtestEnvs: options.regtestEnvs });
     this.localSsp = checkSparkLocalSsp(options.localSspIdentityPublicKey, this.network, {
+      env: options.env,
+      regtestEnvs: options.regtestEnvs,
+    });
+    this.localOperators = checkSparkLocalOperators(options.localOperators, this.network, {
       env: options.env,
       regtestEnvs: options.regtestEnvs,
     });
@@ -433,13 +455,25 @@ export class SparkDeviceSession implements SparkWalletSession {
     return this.emitter.on(event, listener);
   }
 
-  /** The pinned SSP of the checks: the local network's when the session has one, else the network's own. */
-  private ssp(): { sspIdentityPublicKey?: string } {
-    return this.localSsp === undefined ? {} : { sspIdentityPublicKey: this.localSsp };
+  /**
+   * The pins of the checks that a local network replaces: its SSP and its operators when the session was given them,
+   * else nothing (the pins of the network apply).
+   */
+  private ssp(): { sspIdentityPublicKey?: string; operators?: SparkOperatorSet } {
+    return {
+      ...(this.localSsp === undefined ? {} : { sspIdentityPublicKey: this.localSsp }),
+      ...(this.localOperators === undefined ? {} : { operators: this.localOperators }),
+    };
+  }
+
+  /** Closes every open claim: a new, empty rule. */
+  private forgetClaims(): void {
+    this.claims = new SparkClaimRule();
   }
 
   /** Starts the session for `keys`; the newest `connect`/`disconnect` call wins. Returns once the loop runs. */
   async connect(keys: KeyRing): Promise<void> {
+    // Ends what ran before, also its open claims (`release`): another key ring may follow on the same object.
     await this.disconnect();
     const generation = ++this.generation;
     if (this.options.enabled !== true) {
@@ -996,6 +1030,9 @@ export class SparkDeviceSession implements SparkWalletSession {
         if (stop) return this.stop(generation, stop);
         attempt++;
         this.sessionOpen = false;
+        // The round failed and the session is announced again, with the signer kept: the jobs of the session
+        // before are gone at wallet-api, and so are the claims that were open for them.
+        this.forgetClaims();
         // An ended session (e.g. not seen for a minute) is announced again at once, the first time.
         if (attempt === 1 && codeOf(error) === 'SparkSessionRequired') continue;
         this.setState({ status: 'retrying', attempt });
@@ -1077,7 +1114,9 @@ export class SparkDeviceSession implements SparkWalletSession {
     try {
       // Claim signature rule: the policy allowed this `signMessage` because it is an open claim of this job. The
       // claim is used up before the signer is called, so it is signed at most once, whatever happens next.
-      if (request.method === 'signMessage') this.claims.use(sparkProofBytes((args as unknown[])[0]) as Uint8Array);
+      if (request.method === 'signMessage') {
+        this.claims.use(request.job, request.jobRef, sparkProofBytes((args as unknown[])[0]) as Uint8Array);
+      }
       result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
       // A `prepareClaim` this device answered opens one claim: the payload built from the request and this answer.
@@ -1102,7 +1141,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       // and reports a claim as `claim-answer-too-large` in the wallet state), so the job that waits for it ends now
       // and not at its expiry, and what the answer would have allowed (the signature of a claim) is taken back.
       remember(this.tooLarge, request.id, true);
-      if (request.method === 'prepareClaim') this.claims.withdraw((args as unknown[])[0], result);
+      if (request.method === 'prepareClaim') this.claims.withdraw((args as unknown[])[0]);
       await this.answer(request, { refuse: 'answer-too-large' });
     }
     return false;
@@ -1157,6 +1196,8 @@ export class SparkDeviceSession implements SparkWalletSession {
     const signer = this.signer;
     this.signer = undefined;
     signer?.close();
+    // The claims prepared with this signer end with it.
+    this.forgetClaims();
     if (this.sessionOpen) {
       this.sessionOpen = false;
       await this.options.api.sparkEndSession(this.options.token).catch(() => undefined);

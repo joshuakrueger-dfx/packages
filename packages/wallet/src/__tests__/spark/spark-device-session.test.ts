@@ -23,6 +23,7 @@ import {
   KAT_IDENTITY,
   katKeys,
   OTHER_IDENTITY,
+  OPERATOR_RECIPIENTS,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -207,7 +208,12 @@ describe('SparkDeviceSession: loop', () => {
     ['broken tagged bytes', { request: { args: [{ $bytes: 'XYZ' }] } }, 'invalid-request'],
     [
       'a receive this device did not start',
-      { job: 'receive', jobRef: 'r-x', method: 'prepareLightningReceive', request: { args: [{}] } },
+      {
+        job: 'receive',
+        jobRef: 'r-x',
+        method: 'prepareLightningReceive',
+        request: { args: [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }] },
+      },
       'policy',
     ],
   ])('refuses %s without signing', async (_label, change, code) => {
@@ -566,7 +572,12 @@ describe('SparkDeviceSession: helpers', () => {
     await flush();
     expect(api.sparkCreateReceive).toHaveBeenCalledWith({ method: 'bolt11', amountSats: 1000 }, 'tok');
     await poll.respond([
-      signRequest({ job: 'receive', jobRef: 'r-1', method: 'prepareLightningReceive', request: { args: [{}] } }),
+      signRequest({
+        job: 'receive',
+        jobRef: 'r-1',
+        method: 'prepareLightningReceive',
+        request: { args: [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }] },
+      }),
     ]);
     expect(signers.sparkSigner.prepareLightningReceive).toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(SPARK_REQUEST_POLL_MS);
@@ -583,7 +594,7 @@ describe('SparkDeviceSession: helpers', () => {
       job: 'receive',
       jobRef: 'r-2',
       method: 'prepareLightningReceive',
-      request: { args: [{}] },
+      request: { args: [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }] },
     });
     await poll.respond([request]);
     expect(api.sparkRefuseSignRequest).not.toHaveBeenCalled();
@@ -620,13 +631,13 @@ describe('SparkDeviceSession: helpers', () => {
       job: 'receive',
       jobRef: 'r-0',
       method: 'prepareLightningReceive',
-      request: { args: [{}] },
+      request: { args: [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }] },
     });
     const newest = signRequest({
       job: 'receive',
       jobRef: `r-${SPARK_MAX_STARTED}`,
       method: 'prepareLightningReceive',
-      request: { args: [{}] },
+      request: { args: [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }] },
     });
     await poll.respond([oldest, newest]);
     expect(api.sparkRefuseSignRequest).toHaveBeenCalledWith(oldest.id, { code: 'policy' }, 'tok');

@@ -11,7 +11,15 @@ import {
 } from '../../spark/device/spark-device-session';
 import { SPARK_SIGNER_CALL_TIMEOUT_MS, SparkDeviceSigner } from '../../spark/device/spark-device-signer';
 import { hexToBytes } from '../../util/bytes';
-import { FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+} from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -229,7 +237,7 @@ describe('SparkDeviceSession: a signer call that hangs', () => {
         transferId: 't',
         receiverPublicKey: Array.from(hexToBytes(RECEIVER.identityPublicKey)),
         leaves: [],
-        operatorRecipients: [],
+        operatorRecipients: OPERATOR_RECIPIENTS,
         threshold: 2,
       },
       amountSat: 1000,
