@@ -1,4 +1,5 @@
 import type {
+  WalletDestination,
   WalletSparkAmountFiat,
   WalletSparkCreateReceiveRequest,
   WalletSparkPayments,
@@ -6,6 +7,8 @@ import type {
   WalletSparkRate,
   WalletSparkReceive,
   WalletSparkSend,
+  WalletSparkSends,
+  WalletSparkSendsQuery,
   WalletSparkState,
 } from './wallet-api';
 
@@ -150,6 +153,90 @@ export interface SparkWalletSendOptions {
   onProgress?: (progress: SparkWalletSendProgress) => void;
 }
 
+/**
+ * What can be done with a send of `GET /wallet/spark/sends` after a reload, by its row alone:
+ * - `follow`: the device signed it (`signed`, `publishing`, `unknown`, or any row with `signedAt`). It is only read to
+ *   its end (`followSend`); it is never signed, renewed or declined again, and never paid again while it is not final.
+ *   A status this client does not know counts as this.
+ * - `takeUp`: not signed yet (`requested`, `prepared`) and the row names its `clientRequestId`: `send()` with
+ *   {@link sparkSendRequestOfSend} takes the same send up, prepares, checks and confirms it again. The user may
+ *   decline it instead.
+ * - `declineOnly`: not signed yet, but the row has no `clientRequestId` (a send made without one): it cannot be taken
+ *   up through `send()`; it is declined or left to expire.
+ * - `final`: `published`, `failed`, `refused`, `expired`.
+ */
+export type SparkWalletSendResume = 'follow' | 'takeUp' | 'declineOnly' | 'final';
+
+const FINAL_SEND_STATUSES: readonly string[] = ['published', 'failed', 'refused', 'expired'];
+const UNSIGNED_SEND_STATUSES: readonly string[] = ['requested', 'prepared'];
+
+export function sparkSendResume(
+  send: Pick<WalletSparkSend, 'status' | 'signedAt' | 'clientRequestId'>,
+): SparkWalletSendResume {
+  if (FINAL_SEND_STATUSES.includes(send.status)) return 'final';
+  if (send.signedAt !== null || !UNSIGNED_SEND_STATUSES.includes(send.status)) return 'follow';
+  return typeof send.clientRequestId === 'string' && send.clientRequestId ? 'takeUp' : 'declineOnly';
+}
+
+/**
+ * The request that takes an unsigned send of the list up again, from its row alone: the destination as stored, the
+ * amount as it was entered (`amountFiat` when the amount was entered in fiat, else `amountSats`) and the
+ * `clientRequestId` of the payment intent, which makes wallet-api answer the same send. `undefined` unless the row is
+ * `takeUp` ({@link sparkSendResume}). Nothing else is needed, so a reloaded app stores nothing.
+ */
+export function sparkSendRequestOfSend(
+  send: Pick<WalletSparkSend, 'status' | 'signedAt' | 'clientRequestId' | 'destination' | 'amountSats' | 'amountFiat'>,
+): SparkWalletSendRequest | undefined {
+  if (sparkSendResume(send) !== 'takeUp') return undefined;
+  const { destination, amountFiat, amountSats } = send;
+  const clientRequestId = send.clientRequestId as string;
+  if (amountFiat) {
+    return { destination, amountFiat: { amount: amountFiat.amount, currency: amountFiat.currency }, clientRequestId };
+  }
+  return { destination, ...(typeof amountSats === 'number' ? { amountSats } : {}), clientRequestId };
+}
+
+/**
+ * The Spark send of a destination answer (`POST /wallet/destination`), or `undefined` when the Spark family does not
+ * pay it (a Bitcoin address, an unknown kind). The amount follows `amountSource`:
+ * - `invoice`: the invoice fixes the amount, the send goes without one (what the user entered is not used);
+ * - `uri`: the destination itself fixes none and the BIP-21 URI names one: it is sent as `amountSats` (owner decision
+ *   of 2026-12-11; the user sees it in the confirmation of the prepared send);
+ * - no amount in the answer: the amount the user entered, in sats or in fiat.
+ */
+export function sparkSendRequestOfDestination(
+  destination: Pick<WalletDestination, 'kind' | 'family' | 'normalized' | 'amountSats' | 'amountSource'>,
+  entered: { amountSats?: number; amountFiat?: WalletSparkAmountFiat } = {},
+): SparkWalletSendRequest | undefined {
+  if (destination.family !== 'spark' || !['bolt11', 'sparkAddress'].includes(destination.kind)) return undefined;
+  const request: SparkWalletSendRequest = { destination: destination.normalized };
+  if (destination.amountSource === 'invoice') return request;
+  if (destination.amountSats !== undefined) return { ...request, amountSats: destination.amountSats };
+  if (entered.amountFiat) return { ...request, amountFiat: entered.amountFiat };
+  return { ...request, ...(entered.amountSats === undefined ? {} : { amountSats: entered.amountSats }) };
+}
+
+/**
+ * How following a receive ended: `paid`; `expired` (the invoice ran out unpaid); `stopped` (the caller stopped it);
+ * `none` (nothing to follow: a Spark address, a receive that failed or is not ready, or a wallet-api that does not
+ * answer `paid` yet).
+ */
+export type SparkWalletReceiveOutcome = 'paid' | 'expired' | 'stopped' | 'none';
+
+export interface SparkWalletReceiveResult {
+  receive: WalletSparkReceive;
+  outcome: SparkWalletReceiveOutcome;
+}
+
+export interface SparkWalletFollowReceiveOptions {
+  /** How often the receive is read. */
+  intervalMs?: number;
+  /** Asked before every read: `true` ends the follow (`stopped`), for example when the screen is gone. */
+  stopped?: () => boolean;
+  /** Called with every answer, the first included. */
+  onUpdate?: (receive: WalletSparkReceive) => void;
+}
+
 /** The session of a Spark wallet on this device, as far as a screen uses it. */
 export interface SparkWalletSession {
   readonly sessionState: SparkWalletSessionState;
@@ -158,6 +245,16 @@ export interface SparkWalletSession {
   state(): Promise<WalletSparkState>;
   payments(query?: WalletSparkPaymentsQuery): Promise<WalletSparkPayments>;
   receive(request: WalletSparkCreateReceiveRequest, options?: { timeoutMs?: number }): Promise<WalletSparkReceive>;
+  /**
+   * Reads a BOLT11 receive (`GET /wallet/spark/receive/:id`) again and again until it is paid, its invoice has
+   * expired, or the caller stops it; it reads nothing while the page is hidden or offline.
+   */
+  followReceive(id: string, options?: SparkWalletFollowReceiveOptions): Promise<SparkWalletReceiveResult>;
+  /**
+   * The sends wallet-api lists for the account (`GET /wallet/spark/sends`): the open ones and those that ended in the
+   * last 24 hours. The source of truth for an unfinished payment; see {@link sparkSendResume}.
+   */
+  sends(query?: WalletSparkSendsQuery): Promise<WalletSparkSends>;
   /**
    * Creates (or, for a known `clientRequestId`, takes up) the send, lets the user confirm the prepared package,
    * signs and follows the payment to its end.
@@ -173,4 +270,6 @@ export interface SparkWalletSession {
   followSend(id: string, options?: { timeoutMs?: number }): Promise<SparkWalletSendResult>;
   /** Sends an unsigned send back to be prepared again. */
   renewSend(id: string): Promise<WalletSparkSend>;
+  /** The user declines a prepared send that is not signed: it is closed as refused (`user-declined`). */
+  declineSend(id: string): Promise<WalletSparkSend>;
 }

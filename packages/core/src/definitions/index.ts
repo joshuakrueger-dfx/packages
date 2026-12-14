@@ -481,6 +481,7 @@ export type {
   WalletCredentialDescriptorJSON,
   WalletDestination,
   WalletDestinationFamily,
+  WalletDestinationAmountSource,
   WalletDestinationKind,
   WalletDestinationRequest,
   WalletDiagnostic,
@@ -520,6 +521,9 @@ export type {
   WalletSparkSendKind,
   WalletSparkSendSignatureRequest,
   WalletSparkSendStatus,
+  WalletSparkSends,
+  WalletSparkSendsQuery,
+  WalletSparkBalanceFiat,
   WalletSparkSessionView,
   WalletSparkSignerKind,
   WalletSparkSignRequest,
@@ -544,7 +548,12 @@ export type {
   SparkWalletSessionStatus,
   SparkWalletStopReason,
   WalletPaymentConfirmationControl,
+  SparkWalletFollowReceiveOptions,
+  SparkWalletReceiveOutcome,
+  SparkWalletReceiveResult,
+  SparkWalletSendResume,
 } from './spark-wallet';
+export { sparkSendRequestOfDestination, sparkSendRequestOfSend, sparkSendResume } from './spark-wallet';
 export type {
   WalletPaymentConfirmation,
   WalletPaymentConfirmationBeginRequest,

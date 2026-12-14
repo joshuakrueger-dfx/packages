@@ -101,6 +101,7 @@ describe('wallet client rule: WalletApi addresses wallet-api only', () => {
         'sparkSignSend',
         'sparkRefuseSend',
         'sparkRenewSend',
+        'sparkSends',
       ].sort(),
     );
     const calls = (await requestedUrls(fetchFn, ['0193002d-0000-7000-8000-000000000042', {}, 'token'])).filter(
