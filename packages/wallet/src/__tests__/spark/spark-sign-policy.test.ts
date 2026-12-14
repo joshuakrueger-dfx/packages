@@ -7,7 +7,7 @@ import {
   SPARK_SIGN_JOBS,
 } from '../../spark/device/spark-sign-policy';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
-import { hexToBytes } from '../../util/bytes';
+import { hexToBytes, utf8ToBytes } from '../../util/bytes';
 import { OTHER_IDENTITY } from './fake-signers';
 
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
@@ -201,6 +201,113 @@ describe('Spark sign policy: details', () => {
     ['a Spark invoice without kind', request('receive sparkAddress', 'signSparkInvoice', [{ kind: 1 }])],
   ])('refuses %s as invalid-request', (_label, decoded) => {
     expect(decideSignRequest(decoded, context)).toMatchObject({ allow: false, code: 'invalid-request' });
+  });
+});
+
+describe('Spark sign policy: no sign request yields an identity proof', () => {
+  const TITLE = utf8ToBytes('DFX wallet: prove Spark identity');
+  const PROOF = utf8ToBytes(
+    `DFX wallet: prove Spark identity\npurpose: session\naccount: other-account\nidentity: ${OTHER_IDENTITY}\nchallenge: ${'ab'.repeat(32)}`,
+  );
+  const EMBEDDED = Uint8Array.from([0, 255, ...TITLE, 10, 1]);
+
+  /** The five methods that sign given bytes with the identity key in the proof's scheme, and where the bytes are. */
+  const METHODS: [string, JobName, (bytes: unknown) => unknown[]][] = [
+    ['signMessage', 'session', (bytes) => [bytes]],
+    ['signAuthenticationChallenge', 'session', (bytes) => [bytes]],
+    ['prepareStaticDepositClaim', 'claim', (bytes) => [{ index: 0, userStatement: bytes }]],
+    ['startStaticDepositRefund', 'claim', (bytes) => [{ index: 0, userStatement: bytes }]],
+    ['startWatchtowerExitRecovery', 'claim', (bytes) => [{ leafId: { id: 'leaf' }, userStatement: bytes }]],
+  ];
+
+  const titled: [string, unknown][] = [
+    ['a whole proof message', PROOF],
+    ['the title alone', TITLE],
+    ['the title inside other bytes', EMBEDDED],
+    ['the title as an array of integers', Array.from(TITLE)],
+    ['a proof message as an array of integers', Array.from(PROOF)],
+  ];
+
+  it.each(
+    METHODS.flatMap(([method, job, args]) =>
+      titled.map(([label, bytes]) => [method, label, job, args(bytes)] as const),
+    ),
+  )('refuses %s with %s in every job', (method, _label, _job, args) => {
+    for (const job of ALL_JOBS) {
+      expect(decideSignRequest(request(job, method, args), context)).toEqual({
+        allow: false,
+        code: 'policy',
+        reason: 'identity-proof',
+      });
+    }
+  });
+
+  const unreadable: [string, unknown][] = [
+    ['an array-like object', { 0: 68, 1: 70, length: 2 }],
+    ['text', 'DFX wallet: prove Spark identity'],
+    ['an array with a value above 255', [68, 256]],
+    ['an array with a fraction', [1.5]],
+    ['an array of digits as text', ['68']],
+    ['nothing', undefined],
+    ['null', null],
+    ['a number', 7],
+    ['an ArrayBuffer', TITLE.buffer],
+  ];
+
+  it.each(
+    METHODS.flatMap(([method, job, args]) =>
+      unreadable.map(([label, bytes]) => [method, label, job, args(bytes)] as const),
+    ),
+  )('refuses %s with bytes it cannot check: %s', (method, _label, job, args) => {
+    expect(decideSignRequest(request(job, method, args), context)).toEqual({
+      allow: false,
+      code: 'policy',
+      reason: 'not-bytes',
+    });
+  });
+
+  it('refuses the three request methods without a request object as bytes it cannot check', () => {
+    for (const method of ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery']) {
+      for (const args of [[], [null], [[]], ['text']]) {
+        expect(decideSignRequest(request('claim', method, args), context)).toMatchObject({ reason: 'not-bytes' });
+      }
+    }
+  });
+
+  it('decides bytes without the title as before', () => {
+    // An operator challenge is signed in the session job only.
+    expect(decideSignRequest(request('session', 'signAuthenticationChallenge', [BYTES]), context)).toEqual({
+      allow: true,
+    });
+    expect(decideSignRequest(request('claim', 'signAuthenticationChallenge', [BYTES]), context)).toMatchObject({
+      reason: 'wrong-job',
+    });
+    // An array of integers is checked for the title, then refused as before: a challenge travels as bytes.
+    expect(decideSignRequest(request('session', 'signAuthenticationChallenge', [[1, 2]]), context)).toMatchObject({
+      code: 'invalid-request',
+      reason: 'invalid-args',
+    });
+    // The other four stay refused whatever the bytes are.
+    expect(decideSignRequest(request('session', 'signMessage', [BYTES]), context)).toMatchObject({
+      reason: 'method-not-allowed',
+    });
+    for (const method of ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery']) {
+      expect(decideSignRequest(request('claim', method, [{ userStatement: BYTES }]), context)).toMatchObject({
+        code: 'policy',
+        reason: 'method-not-allowed',
+      });
+    }
+  });
+
+  it('checks the title before the job, so a request of an unknown job gets the same refusal', () => {
+    const decoded = {
+      job: 'deposit',
+      jobRef: null,
+      signer: 'spark',
+      method: 'signAuthenticationChallenge',
+      args: [PROOF],
+    };
+    expect(decideSignRequest(decoded, context)).toMatchObject({ code: 'policy', reason: 'identity-proof' });
   });
 });
 

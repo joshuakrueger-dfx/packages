@@ -7,6 +7,8 @@
  * The wallet's SDK types are structural copies and the build cannot see a change of the SDK's API, so the tests here
  * also compare the method lists of the device signer with the signers of the installed SDK.
  */
+import { secp256k1 } from '@noble/curves/secp256k1';
+import { sha256 } from '@noble/hashes/sha2';
 import * as net from 'net';
 import { SPARK_NETWORK_NAMES, SPARK_NETWORKS } from '../../config/spark-network';
 import { encodeSparkAddress } from '../../derivation/spark-keys';
@@ -15,8 +17,25 @@ import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS, SparkDeviceSigner } from '.
 import { decideSignRequest } from '../../spark/device/spark-sign-policy';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { SparkSdkLoader } from '../../spark/loader';
-import { bytesToHex, hexToBytes } from '../../util/bytes';
-import { KAT, katKeys, KAT_MNEMONIC } from './fake-signers';
+import { bytesToHex, hexToBytes, utf8ToBytes } from '../../util/bytes';
+import { proveSparkIdentity, sparkIdentitySignatureHex } from '../../spark/device/spark-identity-proof';
+import {
+  FAKE_ACCOUNT_ID,
+  FAKE_CHALLENGE,
+  identityChallenges,
+  KAT,
+  katKeys,
+  katSignMessage,
+  KAT_MNEMONIC,
+  serverProofMessage,
+} from './fake-signers';
+
+/**
+ * Known answer: the signature of the KAT vector `prf-00-1f` for the identity proof message of purpose `session`,
+ * account {@link FAKE_ACCOUNT_ID} and challenge {@link FAKE_CHALLENGE}, as SDK 0.28.3 `signMessage` answers it.
+ */
+const KNOWN_PROOF_SIGNATURE =
+  'd4e43faa09802b5ea8c18515d0a320b8aca35d7672f02ad37f275c5b7812bd7e779d48154e580409fd42c70bd55c4b1be25d8724d008e2005c4841b21fd18b25';
 
 const GLOBALS = ['fetch', 'WebSocket', 'XMLHttpRequest', 'EventSource'] as const;
 const calls: string[] = [];
@@ -139,6 +158,41 @@ describe('device signer with the real Breez SDK Spark', () => {
     expect(bytesToHex(Uint8Array.from((message as { bytes: number[] }).bytes))).toBe(KNOWN_SIGNATURE);
     // The answer travels as plain JSON: the SDK's byte wrappers are number[] fields.
     expect(encodeSparkJson(auth)).toEqual(auth);
+
+    signer.close();
+    noConnection();
+  });
+
+  it('signs an identity proof as wallet-api verifies it: 64 bytes r || s over SHA-256, by the identity key', async () => {
+    const loader = new SparkSdkLoader(async () => sdk);
+    const signer = await SparkDeviceSigner.open({ enabled: true, keys: katKeys(), loader });
+    const message = serverProofMessage('session', FAKE_ACCOUNT_ID, KAT.spark.identityPublicKey, FAKE_CHALLENGE);
+    const bytes = utf8ToBytes(message);
+
+    // What the real SDK 0.28.3 answers: `{ bytes: number[] }` of exactly 64 bytes, no DER, no recovery byte.
+    const answer = (await signer.call('spark', 'signMessage', [bytes])) as { bytes: number[] };
+    expect(Object.keys(answer)).toEqual(['bytes']);
+    expect(Array.isArray(answer.bytes)).toBe(true);
+    expect(answer.bytes).toHaveLength(64);
+
+    // Known answer, verified by an implementation independent of the SDK (@noble/curves): the signature is valid
+    // for SHA-256 of the UTF-8 text under the identity key, has a low s, and is the RFC 6979 signature of that key.
+    const hex = sparkIdentitySignatureHex(answer, bytes, KAT.spark.identityPublicKey);
+    expect(hex).toBe(KNOWN_PROOF_SIGNATURE);
+    const identity = hexToBytes(KAT.spark.identityPublicKey);
+    expect(secp256k1.verify(hexToBytes(hex), sha256(bytes), identity, { lowS: true })).toBe(true);
+    expect(secp256k1.verify(hexToBytes(hex), sha256(utf8ToBytes(`${message}\n`)), identity)).toBe(false);
+    expect(katSignMessage(bytes)).toEqual(answer);
+
+    // The whole foreground flow with the real signer gives the proof wallet-api would accept.
+    const proof = await proveSparkIdentity({
+      api: { sparkIdentityChallenge: identityChallenges() },
+      accountId: FAKE_ACCOUNT_ID,
+      identityPublicKey: signer.identityPublicKey,
+      purpose: 'session',
+      sign: (text) => signer.call('spark', 'signMessage', [text]),
+    });
+    expect(proof).toEqual({ challenge: FAKE_CHALLENGE, signature: KNOWN_PROOF_SIGNATURE });
 
     signer.close();
     noConnection();

@@ -26,7 +26,7 @@ import * as wallet from '../../index';
 import { SparkDeviceSession, SparkDeviceState } from '../../spark/device/spark-device-session';
 import { SparkDeviceSigner } from '../../spark/device/spark-device-signer';
 import { WalletError } from '../../util/errors';
-import { fakeWalletApi, katKeys } from './fake-signers';
+import { FAKE_ACCOUNT_ID, fakeWalletApi, katKeys } from './fake-signers';
 
 type Spy = jest.Mock<never, unknown[]>;
 
@@ -194,7 +194,7 @@ describe('Spark switch, control', () => {
   it('loads the SDK once Spark is switched on, so the checks above would see a load', async () => {
     const api = fakeWalletApi();
     api.sparkSignRequests.mockReturnValue(new Promise(() => undefined));
-    const session = new SparkDeviceSession({ enabled: true, api, environment: visible });
+    const session = new SparkDeviceSession({ enabled: true, api, environment: visible, accountId: FAKE_ACCOUNT_ID });
     await session.connect(katKeys());
     for (let tick = 0; tick < 100 && api.sparkSignRequests.mock.calls.length === 0; tick++) {
       await new Promise((resolve) => setTimeout(resolve, 0));

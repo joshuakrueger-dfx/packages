@@ -32,7 +32,7 @@ import {
 import type { SparkNetwork, SparkNetworkGate, SparkNetworkParams, WalletEnv } from '../../index';
 import { bytesToHex, hexToBytes } from '../../util/bytes';
 import { BOLT11_250K, invoiceWithPrefix } from './bolt11-vectors';
-import { fakeLoader, fakeModule, fakeSigners, fakeWalletApi, KAT, katKeys } from './fake-signers';
+import { FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, KAT, katKeys } from './fake-signers';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -473,6 +473,7 @@ describe('SparkDeviceSession on a network', () => {
       loader: fakeLoader(module),
       environment: { visible: () => true, online: () => true, subscribe: () => () => undefined },
       token: 'tok',
+      accountId: FAKE_ACCOUNT_ID,
       ...(network === undefined ? {} : { network }),
       ...gate,
     });
@@ -562,7 +563,15 @@ describe('SparkDeviceSession on a network', () => {
     expect(session.sessionState.status).toBe('running');
     expect(module.defaultExternalSigners).toHaveBeenCalledWith(keys.mnemonic(), null, expected, 1);
     // The identity announced to wallet-api does not depend on the network.
-    expect(api.sparkStartSession).toHaveBeenCalledWith({ identityPublicKey: KAT.spark.identityPublicKey }, 'tok');
+    expect(api.sparkStartSession).toHaveBeenCalledWith(
+      expect.objectContaining({ identityPublicKey: KAT.spark.identityPublicKey }),
+      'tok',
+    );
+    // The identity proof is the same on every network: the key and the message do not name one.
+    expect(api.sparkIdentityChallenge).toHaveBeenCalledWith(
+      { identityPublicKey: KAT.spark.identityPublicKey, purpose: 'session' },
+      'tok',
+    );
     await session.disconnect();
   });
 

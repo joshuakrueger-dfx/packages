@@ -29,6 +29,9 @@ import type {
 } from '../passkey/ceremonies';
 import { normalizeWalletName } from '../passkey/wallet-name';
 import { SlotKey, deriveSlotKey } from '../encrypted-secret/encrypted-secret';
+import { SparkDeviceSigner } from '../spark/device/spark-device-signer';
+import type { SparkSdkLoaderLike } from '../spark/device/spark-device-signer';
+import { proveSparkIdentity, withSparkIdentityProof } from '../spark/device/spark-identity-proof';
 import { base64UrlDecode, base64UrlEncode, equalBytes, wipeBytes } from '../util/bytes';
 import { WalletError } from '../util/errors';
 import type { WalletState } from './passkey-auth';
@@ -44,6 +47,11 @@ export interface WalletApiAuthDeps {
   bitcoinNetwork?: BitcoinNetwork;
   /** Environments that may use regtest; default `DEFAULT_REGTEST_ENVS`. */
   regtestEnvs?: readonly WalletEnv[];
+  /**
+   * Loads the Breez SDK's signer module for the proof of the Spark identity, which a Spark address is stored with;
+   * default the shared loader. Used only while the spark family is on and a Spark address has to be stored.
+   */
+  sparkLoader?: SparkSdkLoaderLike;
 }
 
 /**
@@ -224,7 +232,7 @@ export class WalletApiAuth {
         return { ...session, families, keys, state: 'seed-mismatch', addresses: stored };
       }
     }
-    const sync = await this.trySync(session.token, keys, families, stored);
+    const sync = await this.trySync(session.token, keys, families, stored, session.accountId);
     this.cacheCredential(created.credentialId, keys, families);
     return { ...session, families, keys, state: 'unlocked', ...sync, ...(slotKey ? { slotKey } : {}) };
   }
@@ -276,7 +284,7 @@ export class WalletApiAuth {
     if (this.foreignAddress(stored, keys)) {
       return { ...session, families, keys, state: 'seed-mismatch', addresses: stored };
     }
-    const sync = await this.trySync(session.token, keys, families, stored);
+    const sync = await this.trySync(session.token, keys, families, stored, session.accountId);
     this.cacheCredential(assertion.credentialId, keys, families, assertion.backupEligible);
     return { ...session, families, keys, state: 'unlocked', ...sync, ...(slotKey ? { slotKey } : {}) };
   }
@@ -314,8 +322,16 @@ export class WalletApiAuth {
    * `GET /wallet/config` enables, never turn a family on. The account's addresses are always read from wallet-api
    * first and, as in {@link login}, a stored address of another seed (any family, any Bitcoin network) throws a
    * `seed-mismatch` `WalletError` before anything is registered. A disabled family is derived only for that check.
+   * `accountId` is the wallet account of the session (`accountId` of the login or registration answer); a Spark
+   * address is stored only with it, because the proof of the Spark identity names the account
+   * (`spark-account-missing` otherwise).
    */
-  async syncAddresses(token: string, keys: KeyRing, families?: WalletFamilies): Promise<WalletAddress[]> {
+  async syncAddresses(
+    token: string,
+    keys: KeyRing,
+    families?: WalletFamilies,
+    accountId?: string,
+  ): Promise<WalletAddress[]> {
     const configured = await this.families();
     const enabled: WalletFamilies = families
       ? {
@@ -329,7 +345,7 @@ export class WalletApiAuth {
       throw new WalletError('seed-mismatch', 'wallet-api holds an address of another seed for this account');
     }
     const result = [...current];
-    await this.upsertMissing(token, keys, enabled, result);
+    await this.upsertMissing(token, keys, enabled, result, accountId);
     return result;
   }
 
@@ -551,10 +567,11 @@ export class WalletApiAuth {
     keys: KeyRing,
     families: WalletFamilies,
     stored: WalletAddress[],
+    accountId: string,
   ): Promise<{ addresses: WalletAddress[]; addressSyncError?: unknown }> {
     const progress = [...stored];
     try {
-      await this.upsertMissing(token, keys, families, progress);
+      await this.upsertMissing(token, keys, families, progress, accountId);
       return { addresses: progress };
     } catch (addressSyncError) {
       // A failed upsert may still have been stored (lost answer): re-read the server state. If that fails too,
@@ -574,10 +591,14 @@ export class WalletApiAuth {
     keys: KeyRing,
     enabled: WalletFamilies,
     result: WalletAddress[],
+    accountId: string | undefined,
   ): Promise<void> {
     for (const wanted of this.localAddresses(keys, enabled)) {
       if (result.some((entry) => sameAddress(entry, wanted))) continue;
-      const saved = await this.deps.api.upsertAddress(wanted, token);
+      const saved =
+        wanted.chain === 'spark'
+          ? await this.upsertSparkAddress(wanted, token, keys, accountId)
+          : await this.deps.api.upsertAddress(wanted, token);
       const index = result.findIndex((entry) => entry.chain === wanted.chain);
       const record: WalletAddress =
         saved && typeof saved === 'object' && typeof saved.address === 'string'
@@ -585,6 +606,47 @@ export class WalletApiAuth {
           : { chain: wanted.chain, address: wanted.address };
       if (index >= 0) result[index] = record;
       else result.push(record);
+    }
+  }
+
+  /**
+   * Stores the Spark address with the proof that this device holds its identity key (wallet-api docs/spark-spike.md,
+   * section 9): a challenge for this account and the purpose `address`, signed by the Spark signer's `signMessage`.
+   * The signer is opened only for this (the spark family is on, or nothing is registered) and closed right after. A
+   * proof wallet-api refuses as invalid is repeated once with a fresh challenge. Every failure, also a missing
+   * account id (`spark-account-missing`) or a challenge that is not this device's
+   * (`spark-identity-challenge-invalid`), is the `addressSyncError` of the flow; the session stays valid.
+   */
+  private async upsertSparkAddress(
+    wanted: WalletUpsertAddressRequest,
+    token: string,
+    keys: KeyRing,
+    accountId: string | undefined,
+  ): Promise<WalletAddress> {
+    const { api, env, regtestEnvs } = this.deps;
+    const signer = await SparkDeviceSigner.open({
+      enabled: true,
+      keys,
+      loader: this.deps.sparkLoader,
+      network: this.checkedSparkNetwork(this.configuredSparkNetwork),
+      env,
+      regtestEnvs,
+    });
+    try {
+      return await withSparkIdentityProof(
+        () =>
+          proveSparkIdentity({
+            api,
+            token,
+            accountId,
+            identityPublicKey: signer.identityPublicKey,
+            purpose: 'address',
+            sign: (message) => signer.call('spark', 'signMessage', [message]),
+          }),
+        (proof) => api.upsertAddress({ ...wanted, ...proof }, token),
+      );
+    } finally {
+      signer.close();
     }
   }
 
