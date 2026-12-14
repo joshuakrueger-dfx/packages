@@ -61,6 +61,73 @@ export function identityChallenges(accountId = FAKE_ACCOUNT_ID, challenge = FAKE
   }));
 }
 
+/** A whole number as a protobuf varint in its shortest form. */
+export function varint(value: number): Buffer {
+  const out: number[] = [];
+  let rest = BigInt(value);
+  do {
+    const group = Number(rest & BigInt(0x7f));
+    rest >>= BigInt(7);
+    out.push(rest > BigInt(0) ? group | 0x80 : group);
+  } while (rest > BigInt(0));
+  return Buffer.from(out);
+}
+
+export interface LoginChallengeFields {
+  /** Unix seconds. */
+  timestamp: number;
+  /** Hex; default 32 bytes of `0xa5`. */
+  nonce?: string;
+  /** Hex; default the identity of the known-answer wallet. */
+  publicKey?: string;
+  /** Hex; default 32 bytes of `0x5a` (SSP form only). */
+  hmac?: string;
+}
+
+/**
+ * The login challenge of a Spark operator, `spark_authn.Challenge`, written out field by field with Node's Buffer
+ * (never by the code under test): `08 01`, `10` timestamp, `1a 20` nonce, `22 21` public key.
+ */
+export function operatorLoginChallenge(fields: LoginChallengeFields): Buffer {
+  return Buffer.concat([
+    Buffer.from([0x08, 0x01, 0x10]),
+    varint(fields.timestamp),
+    Buffer.from([0x1a, 0x20]),
+    Buffer.from(fields.nonce ?? 'a5'.repeat(32), 'hex'),
+    Buffer.from([0x22, 0x21]),
+    Buffer.from(fields.publicKey ?? KAT_IDENTITY, 'hex'),
+  ]);
+}
+
+/**
+ * The login challenge of the SSP, `ssp_authn.ProtectedChallenge`, written out field by field: `08 01`, `52` length
+ * { `08 01`, `50` timestamp, `a2 01 20` nonce, `f2 01 21` public key }, `a2 01 20` HMAC.
+ */
+export function sspLoginChallenge(fields: LoginChallengeFields): Buffer {
+  const inner = Buffer.concat([
+    Buffer.from([0x08, 0x01, 0x50]),
+    varint(fields.timestamp),
+    Buffer.from([0xa2, 0x01, 0x20]),
+    Buffer.from(fields.nonce ?? 'a5'.repeat(32), 'hex'),
+    Buffer.from([0xf2, 0x01, 0x21]),
+    Buffer.from(fields.publicKey ?? KAT_IDENTITY, 'hex'),
+  ]);
+  return Buffer.concat([
+    Buffer.from([0x08, 0x01, 0x52, inner.length]),
+    inner,
+    Buffer.from([0xa2, 0x01, 0x20]),
+    Buffer.from(fields.hmac ?? '5a'.repeat(32), 'hex'),
+  ]);
+}
+
+/**
+ * A login challenge the known-answer wallet signs now (`Date.now()`, which a test with fake timers fixes): an
+ * operator challenge issued to its identity, as the hex of the wire's `$bytes`.
+ */
+export function katLoginChallengeHex(nowMs: number = Date.now()): string {
+  return operatorLoginChallenge({ timestamp: Math.floor(nowMs / 1000) }).toString('hex');
+}
+
 export type FakeHandle = Record<string, jest.Mock> & { free: jest.Mock };
 
 /**

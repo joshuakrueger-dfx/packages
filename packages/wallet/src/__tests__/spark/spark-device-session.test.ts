@@ -22,6 +22,7 @@ import {
   fakeWalletApi,
   KAT_IDENTITY,
   katKeys,
+  katLoginChallengeHex,
   OTHER_IDENTITY,
   OPERATOR_RECIPIENTS,
 } from './fake-signers';
@@ -56,7 +57,8 @@ function signRequest(change: Partial<WalletSparkSignRequest> = {}): WalletSparkS
     jobRef: null,
     signer: 'spark',
     method: 'signAuthenticationChallenge',
-    request: { args: [{ $bytes: '0707' }] },
+    // A login challenge of an operator for this wallet, of now: the one thing this method signs.
+    request: { args: [{ $bytes: katLoginChallengeHex() }] },
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
     ...change,
@@ -183,7 +185,9 @@ describe('SparkDeviceSession: loop', () => {
     signers.sparkSigner.signAuthenticationChallenge.mockResolvedValue({ value: BigInt(5), raw: new Uint8Array([1]) });
     const request = signRequest();
     await poll.respond([request]);
-    expect(signers.sparkSigner.signAuthenticationChallenge).toHaveBeenCalledWith(new Uint8Array([7, 7]));
+    expect(signers.sparkSigner.signAuthenticationChallenge).toHaveBeenCalledWith(
+      Uint8Array.from(Buffer.from(katLoginChallengeHex(NOW), 'hex')),
+    );
     expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(
       request.id,
       { answer: { value: { $bigint: '5' }, raw: { $bytes: '01' } } },

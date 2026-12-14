@@ -172,7 +172,8 @@ seed, and only as ciphertext (section "Imported seeds").
   signer. Other errors back off from 2 s to 60 s with ±20 % jitter. The newest `connect`/`disconnect` call wins. Call
   `disconnect()` when the wallet locks; otherwise the session notices the wiped key ring at its next round.
 - **Policy (spike 6.2):** every sign request names the job of the sync service that caused it. The device signs
-  `signAuthenticationChallenge` only for job `session`, `prepareClaim` only for `claim` and for a `send` of this device
+  `signAuthenticationChallenge` only for job `session` and only for a login challenge of this identity
+  ([Login challenge rule](#login-challenge-rule)), `prepareClaim` only for `claim` and for a `send` of this device
   (whose leaf swap with the SSP ends with the claim of the leaves that come back), `prepareLightningReceive`
   (BOLT11) and `signSparkInvoice` (Spark address, sats only) only for a `receive` the user started on this device,
   `prepareTransfer` only as a leaf swap whose receiver is the pinned SSP identity, and `signFrost` and
@@ -543,6 +544,97 @@ Each test must fail when the rule is loosened, not only when it is removed. Meas
 | size: build a message for packages beyond 512 KiB                                               | 2            |
 
 No loosened version passes all tests.
+
+### Login challenge rule
+
+**The device signs with `signAuthenticationChallenge` only a login challenge of a Spark operator or of the SSP, in
+its one encoding, issued to the identity key of its own session, with a timestamp of now. Everything else is refused
+with `policy`.** The code is `sparkLoginChallengeRefusal` (`src/spark/device/spark-login-challenge.ts`) and the
+`signAuthenticationChallenge` branch of `decideSignRequest`; the tests are
+`src/__tests__/spark/spark-login-challenge.test.ts`, and `spark-real-sdk.test.ts` for the real signer.
+
+**Why a rule.** `signAuthenticationChallenge` signs the bytes it is given with the Spark identity key, ECDSA over
+SHA-256: the scheme of `signMessage` and of the identity proof. Whoever chooses the bytes chooses what the identity
+key signs, and a sign request comes from the server. Breez SDK Spark 0.28.3 calls it in exactly two places:
+
+- **Login at a Spark operator** (`crates/spark/src/operator/rpc/auth.rs` of the SDK): the SDK asks `get_challenge`
+  and signs the protobuf encoding of `protected_challenge.challenge`, the message `spark_authn.Challenge`
+  (`protos/spark_authn.proto` of buildonspark/spark, commit `467d3893`). The operator verifies the signature over
+  `proto.Marshal` of the same message and refuses another version and a challenge older than its timeout
+  (`spark/so/grpc/spark_authn_server.go`).
+- **Login at the service provider** (`crates/spark/src/ssp/auth.rs`): the SDK signs the bytes of the SSP's
+  `protected_challenge` as they came, the message `ssp_authn.ProtectedChallenge`
+  (`crates/spark/protos/ssp/ssp_authn.proto` of the SDK).
+
+**The two forms.** Numbers are protobuf varints in their shortest form; `T` is the timestamp, 5 bytes today.
+
+An operator challenge, 72 bytes plus `T`:
+
+| Bytes (hex)  | Field           | Value                                                               |
+| ------------ | --------------- | ------------------------------------------------------------------- |
+| `08 01`      | 1, `version`    | the number 1                                                        |
+| `10` `T`     | 2, `timestamp`  | Unix time in seconds, at most 300 seconds from the device's clock   |
+| `1a 20` + 32 | 3, `nonce`      | 32 bytes of the operator's choice                                   |
+| `22 21` + 33 | 4, `public_key` | the identity public key of this session, compressed, 33 bytes       |
+
+An SSP challenge, 113 bytes plus `T`:
+
+| Bytes (hex)     | Field                         | Value                                                             |
+| --------------- | ----------------------------- | ----------------------------------------------------------------- |
+| `08 01`         | 1, `version`                  | the number 1                                                      |
+| `52` `L`        | 10, `challenge`               | `L`, one byte: the length of the next four rows (74 plus `T`)     |
+| `08 01`         | 1, `version` of the challenge | the number 1                                                      |
+| `50` `T`        | 10, `timestamp`               | Unix time in seconds, at most 300 seconds from the device's clock |
+| `a2 01 20` + 32 | 20, `nonce`                   | 32 bytes of the SSP's choice                                      |
+| `f2 01 21` + 33 | 30, `public_key`              | the identity public key of this session, compressed, 33 bytes     |
+| `a2 01 20` + 32 | 20, `server_hmac`             | 32 bytes of the SSP's choice (its HMAC over the challenge)        |
+
+The fields come in exactly this order, each once, with nothing before, between or after them. Refused: another
+field, order, version or length, a number that is not in its shortest form or is zero, a public key that is not
+compressed, a missing or an extra byte (reason `login-challenge`); a challenge issued to another public key than
+the one of this session's signer, compared as its 33 bytes (`login-identity`); a timestamp more than
+`SPARK_LOGIN_CHALLENGE_MAX_SKEW_SECONDS` (300) from the device's clock, earlier or later (`login-stale`); any
+challenge in another job than `session` (`wrong-job`). The refusal code of all of them is `policy`. The parser is
+written out in this package, without a protobuf library, and accepts the same bytes as the proxy signer of
+wallet-api's sync service (`src/sync/spark/login-challenge.ts` there), which applies the rule before it writes a
+sign request; both are tested against the same captured challenges.
+
+**The window.** The operators accept a challenge for 60 seconds, and the proxy signer forwards one only within 120
+seconds of its own clock. Both judge by clocks that are kept right; the clock of the device is the user's. A device
+that refuses a login for its own wrong clock has no Spark at all, so the device allows five minutes either way, the
+usual allowance for a client clock. The window is not what makes a signed challenge harmless (an operator refuses an
+old one itself, and the form below does that work); it removes the server's choice of the timestamp bytes beyond
+these seconds and refuses a challenge kept from another day. A device whose clock is off by more than five minutes
+refuses every login until the clock is set.
+
+**Why such bytes are nothing else.** In a challenge the device signs, a server chooses the nonce, 32 bytes, in the
+SSP form the HMAC, 32 more, and the second within the window. Every other bit is fixed by the form, the identity key
+and the clock (`spark-login-challenge.test.ts` changes every bit of both forms in turn). The bytes begin with `08 01`
+and name the wallet's own key, and so they are none of the other messages a Spark identity key signs or a service
+verifies:
+
+| Message                                  | Begins with                                   | Length                    | A challenge (77 or 118 bytes, begins `08 01`)      |
+| ---------------------------------------- | --------------------------------------------- | ------------------------- | --------------------------------------------------- |
+| claim message (Claim signature rule)     | the 32-byte tag `2c 80 84 46 …`, twice        | at least 184 bytes        | other first byte, shorter                           |
+| identity proof                           | the text `DFX wallet: prove Spark identity`   | text                      | other first byte; `08` and `01` are no text         |
+| LNURL statement of a Breez LNURL server  | `breez-lnurl:`, or a name, `transfer:`, …     | text                      | other first byte; `08` and `01` are no text         |
+| DFX login text                           | `By_signing_this_message,…` or `[env]_By_…`   | text                      | other first byte; `08` and `01` are no text         |
+| transfer payload (leaf id, transfer id…) | the text of a UUID (hex digits)               | 72 bytes plus ciphertext  | other first byte                                    |
+
+A signed challenge opens a session of this wallet at the operator or the SSP that issued it and nothing else; such a
+session moves no funds without the transfer signatures the other rules guard. What the device cannot check is who
+issued a challenge: the HMAC is the issuer's own, and the nonce is random.
+
+**The tests.** `spark-login-challenge.test.ts` runs the policy and, for the inputs a review got signed before this
+rule, the real session: a claim message forged for a made-up transfer, an LNURL registration, a DFX login text, a
+legacy `transfer:` text and bytes shaped like a transfer payload are refused and the signer is not called. The
+fixture `src/__tests__/fixtures/spark-login-challenge.json` holds what SDK 0.28.3 asked its signer to sign at one
+login on the hosted Spark regtest (three operators and the SSP; a fresh wallet without funds) and the two SSP
+challenges the SDK pins in its source; each is accepted for the identity it was issued to at its time, and refused
+for another identity or another time. Every field of both forms is changed, left out, doubled, moved, given another
+length or a longer encoding; a field, a byte before and a byte after are added; every proper prefix is tried.
+`spark-real-sdk.test.ts` lets the real signer sign an accepted challenge and verifies the signature with
+`@noble/curves`.
 
 ### Spark network
 

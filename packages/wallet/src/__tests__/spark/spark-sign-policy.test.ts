@@ -8,11 +8,20 @@ import {
 } from '../../spark/device/spark-sign-policy';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '../../util/bytes';
-import { OTHER_IDENTITY, OPERATOR_RECIPIENTS, claimRequest } from './fake-signers';
+import {
+  KAT_IDENTITY,
+  OTHER_IDENTITY,
+  OPERATOR_RECIPIENTS,
+  claimRequest,
+  operatorLoginChallenge,
+} from './fake-signers';
 
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
 const OTHER = Array.from(hexToBytes(OTHER_IDENTITY));
 const BYTES = new Uint8Array([1, 2, 3]);
+const NOW = Date.parse('2026-12-01T12:00:00.000Z');
+/** A login challenge of an operator for the identity of the context, of now. */
+const CHALLENGE = Uint8Array.from(operatorLoginChallenge({ timestamp: NOW / 1000 }));
 
 const context: SparkSignContext = {
   receives: new Map([
@@ -20,6 +29,8 @@ const context: SparkSignContext = {
     ['r-spark', { method: 'sparkAddress' }],
   ]),
   sends: new Set(['s-1']),
+  identityPublicKey: KAT_IDENTITY,
+  now: NOW,
 };
 
 /** The jobs as the sync service names them, each bound to a request of this device where it needs one. */
@@ -41,7 +52,7 @@ const ARGS: Record<string, unknown[]> = {
   getIdentityPublicKey: [],
   getPublicKeyForLeaf: [{ id: 'leaf' }],
   getStaticDepositPublicKey: [0],
-  signAuthenticationChallenge: [BYTES],
+  signAuthenticationChallenge: [CHALLENGE],
   signMessage: [BYTES],
   signLeafRefundSpend: [{ id: 'leaf' }, BYTES],
   signFrost: [[{ ...LEAF_KEY, sighash: [1], verifyingKey: [2], adaptorV2: false }]],
@@ -332,12 +343,18 @@ describe('Spark sign policy: no sign request yields an identity proof', () => {
   });
 
   it('decides bytes without the title as before', () => {
-    // An operator challenge is signed in the session job only.
-    expect(decideSignRequest(request('session', 'signAuthenticationChallenge', [BYTES]), context)).toEqual({
+    // A login challenge of this wallet is signed in the session job only; other bytes never
+    // (`spark-login-challenge.test.ts`).
+    expect(decideSignRequest(request('session', 'signAuthenticationChallenge', [CHALLENGE]), context)).toEqual({
       allow: true,
     });
-    expect(decideSignRequest(request('claim', 'signAuthenticationChallenge', [BYTES]), context)).toMatchObject({
+    expect(decideSignRequest(request('claim', 'signAuthenticationChallenge', [CHALLENGE]), context)).toMatchObject({
       reason: 'wrong-job',
+    });
+    expect(decideSignRequest(request('session', 'signAuthenticationChallenge', [BYTES]), context)).toEqual({
+      allow: false,
+      code: 'policy',
+      reason: 'login-challenge',
     });
     // An array of integers is checked for the title, then refused as before: a challenge travels as bytes.
     expect(decideSignRequest(request('session', 'signAuthenticationChallenge', [[1, 2]]), context)).toMatchObject({

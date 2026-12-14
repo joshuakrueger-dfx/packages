@@ -23,6 +23,7 @@ import {
   identityChallenges,
   KAT_IDENTITY,
   katKeys,
+  katLoginChallengeHex,
   katSignMessage,
   serverProofMessage,
 } from './fake-signers';
@@ -45,7 +46,8 @@ function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRe
     jobRef: null,
     signer: 'spark',
     method: 'signAuthenticationChallenge',
-    request: { args: [{ $bytes: '0707' }] },
+    // A login challenge of an operator for this wallet, of now: the one thing this method signs.
+    request: { args: [{ $bytes: katLoginChallengeHex() }] },
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
     ...change,
@@ -333,7 +335,7 @@ describe('SparkDeviceSession: the foreground flow is the only path to a proof si
     await session.disconnect();
   });
 
-  it('still signs an operator challenge without the title in the session job', async () => {
+  it('still signs a login challenge of an operator for this wallet in the session job', async () => {
     const { api, signers, session, signRequests } = await start();
     const request = signRequest({});
 

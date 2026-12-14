@@ -1090,6 +1090,9 @@ export class SparkDeviceSession implements SparkWalletSession {
         sends: this.confirmedSends,
         claims: this.claims,
         network: this.network,
+        // A login challenge is signed only for the identity of this signer, at the time of this device.
+        identityPublicKey: signer.identityPublicKey,
+        now: this.now(),
         ...this.ssp(),
       },
     );

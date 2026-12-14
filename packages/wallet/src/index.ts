@@ -349,6 +349,12 @@ export {
 } from './spark/device/spark-identity-proof';
 export type { SparkIdentityProofRequest } from './spark/device/spark-identity-proof';
 export { SPARK_SIGN_JOBS, BREEZ_PATH_ALLOW_LIST, decideSignRequest } from './spark/device/spark-sign-policy';
+export {
+  SPARK_LOGIN_CHALLENGE_MAX_SKEW_SECONDS,
+  parseSparkLoginChallenge,
+  sparkLoginChallengeRefusal,
+} from './spark/device/spark-login-challenge';
+export type { SparkLoginChallenge, SparkLoginChallengeRefusal } from './spark/device/spark-login-challenge';
 export { SPARK_CLAIM_JOBS, SPARK_MAX_OPEN_CLAIMS, SparkClaimRule } from './spark/device/spark-claim-rule';
 export { SPARK_MAX_ANSWER_BYTES, sparkClaimSigningPayload } from './spark/device/spark-claim-payload';
 export { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark/device/spark-operators';

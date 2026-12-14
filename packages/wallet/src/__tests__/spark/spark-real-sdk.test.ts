@@ -31,7 +31,9 @@ import {
   katKeys,
   katSignMessage,
   KAT_MNEMONIC,
+  operatorLoginChallenge,
   serverProofMessage,
+  sspLoginChallenge,
 } from './fake-signers';
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { checkSparkClaimRequest } from '../../spark/device/spark-operators';
@@ -213,6 +215,42 @@ describe('device signer with the real Breez SDK Spark', () => {
     signer.close();
     noConnection();
   });
+
+  it.each([
+    ['an operator', operatorLoginChallenge],
+    ['the SSP', sspLoginChallenge],
+  ] as const)(
+    'signs a login challenge of %s that the policy accepts, and the signature verifies under the identity key',
+    async (_issuer, build) => {
+      const loader = new SparkSdkLoader(async () => sdk);
+      const signer = await SparkDeviceSigner.open({ enabled: true, keys: katKeys(), loader });
+      const now = Date.parse('2026-12-01T12:00:00.000Z');
+      const challenge = Uint8Array.from(build({ timestamp: now / 1000, publicKey: signer.identityPublicKey }));
+      const decide = (bytes: Uint8Array) =>
+        decideSignRequest(
+          { job: 'session', jobRef: null, signer: 'spark', method: 'signAuthenticationChallenge', args: [bytes] },
+          { ...context, identityPublicKey: signer.identityPublicKey, now },
+        );
+      expect(decide(challenge)).toEqual({ allow: true });
+
+      const answer = (await signer.call('spark', 'signAuthenticationChallenge', [challenge])) as { bytes: number[] };
+      expect(answer.bytes).toHaveLength(64);
+      // Verified by an implementation independent of the SDK: ECDSA over SHA-256 of exactly the challenge bytes.
+      const identity = hexToBytes(KAT.spark.identityPublicKey);
+      const signature = Uint8Array.from(answer.bytes);
+      expect(secp256k1.verify(signature, sha256(challenge), identity, { lowS: true })).toBe(true);
+      const other = Uint8Array.from(challenge);
+      other[other.length - 1] ^= 1;
+      expect(secp256k1.verify(signature, sha256(other), identity)).toBe(false);
+      // The scheme is the one of `signMessage`, which is why the bytes must be a login challenge and nothing else:
+      // the policy refuses the fixed input the known-answer tests above sign with the bare signer.
+      expect(katSignMessage(challenge)).toEqual(answer);
+      expect(decide(INPUT)).toEqual({ allow: false, code: 'policy', reason: 'login-challenge' });
+
+      signer.close();
+      noConnection();
+    },
+  );
 
   it('lists exactly the signer methods of the installed SDK', () => {
     const signers = sdk.defaultExternalSigners(KAT_MNEMONIC, null, 'mainnet', 1);

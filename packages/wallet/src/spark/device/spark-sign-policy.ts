@@ -9,6 +9,8 @@ import { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark-op
 import type { SparkOperatorMismatch } from './spark-operators';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from './spark-device-signer';
 import { containsSparkIdentityProofTitle, sparkProofBytes } from './spark-identity-proof';
+import { sparkLoginChallengeRefusal } from './spark-login-challenge';
+import type { SparkLoginChallengeRefusal } from './spark-login-challenge';
 
 /**
  * Policy of the device signer (wallet-api docs/spark-spike.md, section 6.2): decides per sign request, before
@@ -56,6 +58,16 @@ export interface SparkSignContext {
    * these, in that job, and nothing else; without it `signMessage` signs nothing.
    */
   claims?: { allows(job: string, jobRef: string | null, message: Uint8Array): boolean };
+  /**
+   * The identity public key of this session's signer: 33 bytes, compressed, as hex. `signAuthenticationChallenge`
+   * signs only a login challenge issued to exactly this key; without it, it signs nothing.
+   */
+  identityPublicKey?: string;
+  /**
+   * The time of the device in milliseconds, by which the timestamp of a login challenge is judged
+   * (`SPARK_LOGIN_CHALLENGE_MAX_SKEW_SECONDS`); without it `signAuthenticationChallenge` signs nothing.
+   */
+  now?: number;
 }
 
 /** A sign request with its arguments already decoded (`decodeSparkJson`). */
@@ -97,7 +109,12 @@ export type SparkRefusalReason =
   /** The bytes to sign contain the title of the identity proof. */
   | 'identity-proof'
   /** The bytes to sign are neither a `Uint8Array` nor an array of integers 0 to 255, so they cannot be checked. */
-  | 'not-bytes';
+  | 'not-bytes'
+  /**
+   * A `signAuthenticationChallenge` whose bytes are no login challenge (`login-challenge`), one issued to another
+   * identity key (`login-identity`), or one whose timestamp is not now (`login-stale`).
+   */
+  | SparkLoginChallengeRefusal;
 
 export type SparkSignDecision =
   | { allow: true }
@@ -271,8 +288,14 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
     case 'getIdentityPublicKey':
     case 'getPublicKeyForLeaf':
       return ALLOW; // public data
-    case 'signAuthenticationChallenge':
-      return job === 'session' ? ALLOW : refuse('policy', 'wrong-job');
+    case 'signAuthenticationChallenge': {
+      // The login challenge rule (README "Login challenge rule"): the call signs the bytes it is given with the
+      // identity key, so the device signs only a login challenge of an operator or of the SSP in its one encoding,
+      // issued to the identity key of this session, with a timestamp of now. Every other byte string is refused.
+      if (job !== 'session') return refuse('policy', 'wrong-job');
+      const reason = sparkLoginChallengeRefusal(args[0] as Uint8Array, context.identityPublicKey, context.now);
+      return reason ? refuse('policy', reason) : ALLOW;
+    }
     case 'prepareClaim':
       // `claim`, and a `send` of this device, whose leaf swap with the SSP ends with the claim of the leaves that
       // come back (wallet-api, sync service, `transferPackage`). A claim only ever brings leaves under the wallet's
