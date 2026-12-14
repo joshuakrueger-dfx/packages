@@ -1,0 +1,460 @@
+import type {
+  SparkWalletPreparedSend,
+  SparkWalletSendDecision,
+  SparkWalletSendRequest,
+  SparkWalletSendResult,
+  SparkWalletSendStage,
+  SparkWalletSession,
+  SparkWalletSessionState,
+  SparkWalletSessionStatus,
+  SparkWalletStopReason,
+} from '../definitions/spark-wallet';
+import type {
+  WalletDestination,
+  WalletDestinationRequest,
+  WalletSparkCreateReceiveRequest,
+  WalletSparkPayment,
+  WalletSparkReceive,
+} from '../definitions/wallet-api';
+
+/** How often balance and payments are read again while the session runs. */
+export const SPARK_WALLET_REFRESH_MS = 15_000;
+/** How many payments a refresh reads. */
+export const SPARK_WALLET_PAYMENTS_LIMIT = 20;
+
+export interface SparkWalletStoreOptions {
+  /**
+   * The Spark session of the device, for example `SparkDeviceSession` of `@dfx.swiss/wallet`. This package never
+   * imports that package: any object of this shape serves. Without one every action ends `failed` with
+   * `spark-session-missing`.
+   */
+  session?: SparkWalletSession;
+  /** `checkDestination` of `useWalletApi`: `POST wallet/destination`. */
+  checkDestination: (request: WalletDestinationRequest) => Promise<WalletDestination>;
+  /** The blockchain id of the Bitcoin routes for the destination check; wallet-api's default is `Bitcoin`. */
+  blockchain?: string;
+  /** Default {@link SPARK_WALLET_REFRESH_MS}; 0 switches the periodic refresh off. */
+  refreshMs?: number;
+  /** Default {@link SPARK_WALLET_PAYMENTS_LIMIT}. */
+  paymentsLimit?: number;
+  now?: () => number;
+}
+
+export interface SparkWalletSessionView {
+  status: SparkWalletSessionStatus;
+  /** Failed rounds in a row while `retrying`. */
+  attempt: number;
+  /** Why the session stopped for good, while `stopped`. */
+  stopReason?: SparkWalletStopReason;
+}
+
+export interface SparkWalletBalance {
+  sats: number | null;
+  /** The wallet's status at wallet-api, for example `idle` or `syncing`. */
+  walletStatus: string | null;
+  walletErrorCode: string | null;
+  /** When the sync service last synchronised the wallet (ISO 8601): how fresh `sats` is at the source. */
+  syncedAt: string | null;
+  /** When this screen last read it (milliseconds since the epoch). */
+  loadedAt: number | null;
+  loading: boolean;
+  /** The code of the last read that failed; the values above are then those of the read before. */
+  errorCode?: string;
+}
+
+export interface SparkWalletPaymentsView {
+  items: WalletSparkPayment[];
+  loadedAt: number | null;
+  loading: boolean;
+  errorCode?: string;
+}
+
+/** Why something failed, for the app to translate: `code` is a machine-readable code, never a sentence. */
+export interface SparkWalletFailure {
+  code: string;
+  /** For `spark-send-mismatch`: which part of the prepared send did not match. */
+  detail?: string;
+  /** wallet-api's sentence for the user, where it sends one. */
+  userMessage?: string;
+  /** wallet-api's hint whether the same request can succeed when it is sent again. */
+  retryable?: boolean;
+  /** For `spark-send-open` and `SparkInvoiceSendOpen`: the send that is on its way; follow it with `followSend`. */
+  openSendId?: string;
+}
+
+export type SparkWalletReceiving =
+  | { status: 'idle' }
+  | { status: 'pending'; request: WalletSparkCreateReceiveRequest }
+  | { status: 'ready'; request: WalletSparkCreateReceiveRequest; receive: WalletSparkReceive; paymentRequest: string }
+  | ({ status: 'failed'; request: WalletSparkCreateReceiveRequest } & SparkWalletFailure);
+
+export type SparkWalletDestinationCheck =
+  | { status: 'idle' }
+  | { status: 'checking'; input: string }
+  | { status: 'ready'; input: string; destination: WalletDestination }
+  | ({ status: 'failed'; input: string } & SparkWalletFailure);
+
+/**
+ * Where a send stands. `confirming` carries what the user must be shown (sats, fee, and for an amount in fiat the fiat
+ * amount and the price); the device signs exactly these sats after `confirmSend()`. `done` carries the final status:
+ * `result.outcome` `unknown` or `pending` must not be paid again (`result.mayPayAgain`).
+ */
+export type SparkWalletSending =
+  | { stage: 'idle' }
+  | {
+      stage: 'checking' | 'preparing' | 'signing' | 'following';
+      request?: SparkWalletSendRequest;
+      clientRequestId?: string;
+      sendId?: string;
+    }
+  | {
+      stage: 'confirming';
+      request: SparkWalletSendRequest;
+      clientRequestId: string;
+      sendId: string;
+      prepared: SparkWalletPreparedSend;
+    }
+  | {
+      stage: 'done';
+      request?: SparkWalletSendRequest;
+      clientRequestId?: string;
+      sendId: string;
+      result: SparkWalletSendResult;
+    }
+  | ({
+      stage: 'failed';
+      request?: SparkWalletSendRequest;
+      clientRequestId?: string;
+      sendId?: string;
+    } & SparkWalletFailure);
+
+export interface SparkWalletState {
+  session: SparkWalletSessionView;
+  balance: SparkWalletBalance;
+  payments: SparkWalletPaymentsView;
+  receiving: SparkWalletReceiving;
+  destination: SparkWalletDestinationCheck;
+  sending: SparkWalletSending;
+}
+
+const NO_SESSION = 'spark-session-missing';
+
+const STAGES: Readonly<
+  Record<Exclude<SparkWalletSendStage, 'confirming'>, 'checking' | 'preparing' | 'signing' | 'following'>
+> = {
+  creating: 'checking',
+  preparing: 'preparing',
+  signing: 'signing',
+  following: 'following',
+};
+
+function sessionView(state: SparkWalletSessionState): SparkWalletSessionView {
+  return { status: state.status, attempt: state.attempt, ...(state.error ? { stopReason: state.error } : {}) };
+}
+
+/** What the app can show of an error: its code and, where wallet-api or the device names them, the details. */
+function failureOf(error: unknown): SparkWalletFailure {
+  const fields = (typeof error === 'object' && error !== null ? error : {}) as Record<string, unknown>;
+  const { code, mismatch, userMessage, retryable, sendId } = fields;
+  return {
+    code: typeof code === 'string' && code ? code : 'unknown',
+    ...(typeof mismatch === 'string' ? { detail: mismatch } : {}),
+    ...(typeof userMessage === 'string' ? { userMessage } : {}),
+    ...(typeof retryable === 'boolean' ? { retryable } : {}),
+    ...(typeof sendId === 'string' ? { openSendId: sendId } : {}),
+  };
+}
+
+type Settled<T> = { value: T } | { error: unknown };
+
+function settle<T>(promise: Promise<T>): Promise<Settled<T>> {
+  return promise.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  );
+}
+
+/**
+ * The state of a Spark wallet screen, apart from React: session status, balance, payments, one receive, one
+ * destination check and one send at a time. `useSparkWallet` binds it to a component; it can be used without React
+ * as well (`subscribe`, `getSnapshot`). It changes state only between `start()` and `dispose()`.
+ */
+export class SparkWalletStore {
+  private state: SparkWalletState;
+  private readonly listeners = new Set<() => void>();
+  private active = false;
+  private unsubscribe?: () => void;
+  private timer?: ReturnType<typeof setInterval>;
+  private refreshRun = 0;
+  private receiveRun = 0;
+  private destinationRun = 0;
+  /** Answers the confirmation the session waits for, while a send is `confirming`. */
+  private decide?: (decision: SparkWalletSendDecision) => void;
+
+  constructor(private readonly options: SparkWalletStoreOptions) {
+    this.state = {
+      session: options.session ? sessionView(options.session.sessionState) : { status: 'idle', attempt: 0 },
+      balance: {
+        sats: null,
+        walletStatus: null,
+        walletErrorCode: null,
+        syncedAt: null,
+        loadedAt: null,
+        loading: false,
+      },
+      payments: { items: [], loadedAt: null, loading: false },
+      receiving: { status: 'idle' },
+      destination: { status: 'idle' },
+      sending: { stage: 'idle' },
+    };
+  }
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  readonly getSnapshot = (): SparkWalletState => this.state;
+
+  /** Follows the session, reads balance and payments, and reads them again while the session runs. */
+  start(): void {
+    if (this.active) return;
+    this.active = true;
+    const { session } = this.options;
+    if (!session) return;
+    this.set({ session: sessionView(session.sessionState) });
+    this.unsubscribe = session.on('state', (state) => {
+      const before = this.state.session.status;
+      this.set({ session: sessionView(state) });
+      // The wallet may have changed while the session did not run.
+      if (state.status === 'running' && before !== 'running') void this.refresh();
+    });
+    const refreshMs = this.options.refreshMs ?? SPARK_WALLET_REFRESH_MS;
+    if (refreshMs > 0) {
+      this.timer = setInterval(() => {
+        if (this.state.session.status === 'running') void this.refresh();
+      }, refreshMs);
+    }
+    void this.refresh();
+  }
+
+  /**
+   * Stops everything of this screen: the session listener, the periodic refresh, and a send that waits for the user,
+   * which is declined (nothing is signed for a screen that is gone). The session itself belongs to the app and keeps
+   * running. Results that arrive later change nothing.
+   */
+  dispose(): void {
+    this.active = false;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    if (this.timer !== undefined) clearInterval(this.timer);
+    this.timer = undefined;
+    this.answer(false);
+  }
+
+  /** Reads balance and payments again. A read that fails keeps the values of the read before and names its code. */
+  readonly refresh = async (): Promise<void> => {
+    const { session } = this.options;
+    if (!session || !this.active) return;
+    const run = ++this.refreshRun;
+    this.set({
+      balance: { ...this.state.balance, loading: true },
+      payments: { ...this.state.payments, loading: true },
+    });
+    const [state, payments] = await Promise.all([
+      settle(session.state()),
+      settle(session.payments({ limit: this.options.paymentsLimit ?? SPARK_WALLET_PAYMENTS_LIMIT })),
+    ]);
+    if (run !== this.refreshRun) return;
+    const loadedAt = (this.options.now ?? Date.now)();
+    this.set({
+      balance:
+        'value' in state
+          ? {
+              sats: state.value.wallet.balanceSats,
+              walletStatus: state.value.wallet.status,
+              walletErrorCode: state.value.wallet.errorCode,
+              syncedAt: state.value.wallet.syncedAt,
+              loadedAt,
+              loading: false,
+            }
+          : { ...this.state.balance, loading: false, errorCode: failureOf(state.error).code },
+      payments:
+        'value' in payments
+          ? { items: payments.value.payments, loadedAt, loading: false }
+          : { ...this.state.payments, loading: false, errorCode: failureOf(payments.error).code },
+    });
+  };
+
+  /** Asks for a payment request: a BOLT11 invoice or the Spark address. The newest call wins. */
+  readonly receive = async (
+    method: WalletSparkCreateReceiveRequest['method'],
+    amountSats?: number,
+    description?: string,
+  ): Promise<void> => {
+    const request: WalletSparkCreateReceiveRequest = {
+      method,
+      ...(amountSats === undefined ? {} : { amountSats }),
+      ...(description === undefined ? {} : { description }),
+    };
+    const run = ++this.receiveRun;
+    const { session } = this.options;
+    if (!session) return this.set({ receiving: { status: 'failed', request, code: NO_SESSION } });
+    this.set({ receiving: { status: 'pending', request } });
+    const outcome = await settle(session.receive(request));
+    if (run !== this.receiveRun) return;
+    if ('error' in outcome) return this.set({ receiving: { status: 'failed', request, ...failureOf(outcome.error) } });
+    const receive = outcome.value;
+    this.set({
+      receiving:
+        typeof receive.paymentRequest === 'string'
+          ? { status: 'ready', request, receive, paymentRequest: receive.paymentRequest }
+          : { status: 'failed', request, code: 'spark-receive-failed' },
+    });
+    void this.refresh();
+  };
+
+  readonly resetReceive = (): void => {
+    this.receiveRun++;
+    this.set({ receiving: { status: 'idle' } });
+  };
+
+  /**
+   * Asks wallet-api what a scanned, pasted or typed text is (`POST wallet/destination`); the app decodes nothing
+   * itself. `destination.normalized` of the answer is what `send` takes. The newest call wins.
+   */
+  readonly checkDestination = async (input: string): Promise<void> => {
+    const run = ++this.destinationRun;
+    this.set({ destination: { status: 'checking', input } });
+    const { blockchain } = this.options;
+    const outcome = await settle(this.options.checkDestination({ input, ...(blockchain ? { blockchain } : {}) }));
+    if (run !== this.destinationRun) return;
+    this.set({
+      destination:
+        'value' in outcome
+          ? { status: 'ready', input, destination: outcome.value }
+          : { status: 'failed', input, ...failureOf(outcome.error) },
+    });
+  };
+
+  readonly resetDestination = (): void => {
+    this.destinationRun++;
+    this.set({ destination: { status: 'idle' } });
+  };
+
+  /**
+   * Starts a payment and takes it through its stages; the promise ends when the send is `done` or `failed`. Does
+   * nothing while another send of this screen is on its way.
+   */
+  readonly send = (request: SparkWalletSendRequest): Promise<void> => this.runSend(request);
+
+  /**
+   * Repeats a failed send as the same payment intent: with the request id of the failed attempt, so wallet-api
+   * answers the same send again and never stores a second one.
+   */
+  readonly retrySend = (): Promise<void> => {
+    const { sending } = this.state;
+    if (sending.stage !== 'failed' || !sending.request) return Promise.resolve();
+    const { clientRequestId } = sending;
+    return this.runSend({ ...sending.request, ...(clientRequestId ? { clientRequestId } : {}) });
+  };
+
+  /** The user confirms the sats shown while `confirming`; the device signs exactly those. */
+  readonly confirmSend = (): void => this.answer(true);
+
+  /** The user declines while `confirming`; nothing is signed and the send is closed. */
+  readonly declineSend = (): void => this.answer(false);
+
+  /** The user asks for a current package while `confirming`; the new one is shown and confirmed again. */
+  readonly renewSend = (): void => this.answer('renew');
+
+  /**
+   * Follows a send by its id to its end, for example after a reload (the id of a send that was `following`), or the
+   * `openSendId` of a failed send. It only reads.
+   */
+  readonly followSend = async (sendId: string): Promise<void> => {
+    if (this.sendBusy()) return;
+    const { session } = this.options;
+    if (!session) return this.set({ sending: { stage: 'failed', sendId, code: NO_SESSION } });
+    this.set({ sending: { stage: 'following', sendId } });
+    const outcome = await settle(session.followSend(sendId));
+    this.set({
+      sending:
+        'value' in outcome
+          ? { stage: 'done', sendId, result: outcome.value }
+          : { stage: 'failed', sendId, ...failureOf(outcome.error) },
+    });
+    void this.refresh();
+  };
+
+  /** Back to `idle` once a send is `done` or `failed`. */
+  readonly resetSend = (): void => {
+    if (!this.sendBusy()) this.set({ sending: { stage: 'idle' } });
+  };
+
+  private sendBusy(): boolean {
+    return !['idle', 'done', 'failed'].includes(this.state.sending.stage);
+  }
+
+  private async runSend(request: SparkWalletSendRequest): Promise<void> {
+    if (this.sendBusy()) return;
+    const { session } = this.options;
+    if (!session) return this.set({ sending: { stage: 'failed', request, code: NO_SESSION } });
+    let clientRequestId = request.clientRequestId;
+    let sendId: string | undefined;
+    this.set({ sending: { stage: 'checking', request, ...(clientRequestId ? { clientRequestId } : {}) } });
+    const outcome = await settle(
+      session.send(
+        request,
+        (prepared) =>
+          new Promise<SparkWalletSendDecision>((resolve) => {
+            // A screen that is gone confirms nothing.
+            if (!this.active) return resolve(false);
+            this.decide = resolve;
+            this.set({
+              sending: {
+                stage: 'confirming',
+                request,
+                clientRequestId: prepared.clientRequestId,
+                sendId: prepared.id,
+                prepared,
+              },
+            });
+          }),
+        {
+          onProgress: (progress) => {
+            clientRequestId = progress.clientRequestId;
+            sendId = progress.sendId ?? sendId;
+            if (progress.stage === 'confirming') return;
+            this.set({
+              sending: { stage: STAGES[progress.stage], request, clientRequestId, ...(sendId ? { sendId } : {}) },
+            });
+          },
+        },
+      ),
+    );
+    this.decide = undefined;
+    const known = { request, ...(clientRequestId ? { clientRequestId } : {}) };
+    this.set({
+      sending:
+        'value' in outcome
+          ? { stage: 'done', ...known, sendId: outcome.value.send.id, result: outcome.value }
+          : { stage: 'failed', ...known, ...(sendId ? { sendId } : {}), ...failureOf(outcome.error) },
+    });
+    void this.refresh();
+  }
+
+  private answer(decision: SparkWalletSendDecision): void {
+    const decide = this.decide;
+    this.decide = undefined;
+    decide?.(decision);
+  }
+
+  private set(change: Partial<SparkWalletState>): void {
+    if (!this.active) return;
+    this.state = { ...this.state, ...change };
+    this.listeners.forEach((listener) => listener());
+  }
+}

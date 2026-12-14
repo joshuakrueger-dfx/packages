@@ -67,6 +67,9 @@ import {
   WalletImportedSeedList,
   WalletImportedSeedRequest,
   WalletSessionReloadSecret,
+  WalletDestination,
+  WalletDestinationRequest,
+  WalletSparkSend,
   WalletUpsertAddressRequest,
 } from '../definitions/wallet-api';
 import { CallConfig, ResponseType, useApi } from './api.hook';
@@ -212,6 +215,17 @@ export interface WalletApiInterface {
     blockchain: WalletBitcoinBlockchain,
     request: WalletUltraSubmitRequest,
   ) => Promise<WalletBitcoinSubmitResponse>;
+  /**
+   * What the text of a QR code, a paste or a manual entry is and which family pays it (`POST wallet/destination`,
+   * switch `destinationCheck`). The app sends the text as it is; `normalized` of the answer is what the send routes
+   * take. Refusals such as `DestinationUnrecognized` carry `userMessage` and `retryable` (`walletApiRefusal`).
+   */
+  checkDestination: (request: WalletDestinationRequest) => Promise<WalletDestination>;
+  /**
+   * Sends a Spark send the device has not signed back to be prepared again (`POST wallet/spark/send/:id/renew`). A
+   * screen normally renews through `useSparkWallet`, which also checks and confirms the new package.
+   */
+  renewSparkSend: (id: string) => Promise<WalletSparkSend>;
 }
 
 /**
@@ -586,8 +600,21 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
     [sessionCall],
   );
 
+  const checkDestination = useCallback(
+    (request: WalletDestinationRequest) =>
+      sessionCall<WalletDestination>({ url: WalletApiUrl.destination, method: 'POST', data: request }),
+    [sessionCall],
+  );
+
+  const renewSparkSend = useCallback(
+    (id: string) => sessionCall<WalletSparkSend>({ url: WalletApiUrl.sparkSendRenew(id), method: 'POST' }),
+    [sessionCall],
+  );
+
   return useMemo(
     () => ({
+      checkDestination,
+      renewSparkSend,
       getDfxLink,
       saveDfxLink,
       deleteDfxLink,
@@ -642,6 +669,8 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
       deleteImportedSeedSlot,
     }),
     [
+      checkDestination,
+      renewSparkSend,
       getDfxLink,
       saveDfxLink,
       deleteDfxLink,

@@ -8,3 +8,47 @@ Those environment variables can be customized or left undefined. Both of them ha
 
 - REACT_APP_API_URL: URL to DFX.swiss API
 - REACT_APP_REF_URL: URL for users' referral code
+
+## Spark wallet
+
+`useSparkWallet(session, options?)` is the state of a Spark and Lightning wallet screen. `session` is the device's
+Spark session, any object of the shape `SparkWalletSession` of `@dfx.swiss/core`; `SparkDeviceSession` of
+`@dfx.swiss/wallet` is one. The app creates and connects it. This package does not depend on `@dfx.swiss/wallet` and
+contains nothing of the Breez SDK (`src/__tests__/spark-wallet-independence.test.ts`).
+
+```tsx
+import { useSparkWallet, useWalletApi } from '@dfx.swiss/react';
+
+const wallet = useSparkWallet(session, { sessionToken, blockchain: 'Bitcoin' });
+
+wallet.session; // { status, attempt, stopReason? }
+wallet.balance; // { sats, syncedAt, loadedAt, loading, errorCode?, walletStatus, walletErrorCode }
+wallet.payments; // { items, loadedAt, loading, errorCode? }
+
+await wallet.receive('bolt11', 1000, 'Coffee'); // wallet.receiving: pending -> ready { paymentRequest } | failed { code }
+
+await wallet.checkDestination(scannedText); // wallet.destination: checking -> ready { destination } | failed { code }
+if (wallet.destination.status === 'ready' && wallet.destination.destination.family === 'spark') {
+  void wallet.send({ destination: wallet.destination.destination.normalized, amountFiat: { amount: '10.50', currency: 'chf' } });
+}
+// wallet.sending: checking -> preparing -> confirming { prepared } -> signing -> following -> done { result } | failed { code }
+wallet.confirmSend(); // or declineSend(), or renewSend() for a current package
+```
+
+- **State:** `session`, `balance` (`syncedAt` is how fresh the sats are at wallet-api, `loadedAt` when this screen read
+  them), `payments`, `receiving`, `destination`, `sending`. No action throws: a failure is a state with a `code` the
+  app translates (a wallet-api code such as `DestinationUnsupported` or `PricesNotSynced`, or a device code such as
+  `spark-send-mismatch` with `detail`), plus `userMessage` and `retryable` where wallet-api sends them.
+- **Send:** while `sending.stage` is `confirming`, show `sending.prepared`: `amountSat`, `feeSat`, `totalSat`, and for an
+  amount in fiat `amountFiat` and `rate`. `confirmSend()` lets the device sign exactly these sats. `done` carries
+  `result.outcome`: `published`, `failed`, `refused`, `expired`, `unknown` or `pending`. Only `result.mayPayAgain` allows
+  a new payment; `unknown` and `pending` must not be paid again, follow them with `followSend(sendId)`.
+- **Same payment, never twice:** `retrySend()` repeats a failed send with the request id of the failed attempt. Keep
+  `sending.clientRequestId` and `sending.sendId` if the payment must survive a reload: `send({ ...request,
+  clientRequestId })` takes the same send up again, `followSend(sendId)` follows a signed one.
+- **Unmount:** the hook stops following the session and refreshing, and declines a send that still waits for the user.
+  It never disconnects the session.
+- **Shared state:** `SparkWalletContextProvider` (props: `session` and the options) calls the hook once;
+  `useSparkWalletContext()` reads it below. `SparkWalletStore` is the same state without React.
+- **wallet-api calls:** `useWalletApi(sessionToken)` has `checkDestination(request)` (`POST wallet/destination`, switch
+  `destinationCheck` of `getConfig().features`) and `renewSparkSend(id)`.
