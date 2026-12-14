@@ -1,7 +1,13 @@
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { AuthContextProvider } from '../contexts/auth.context';
-import { SparkWalletContextProvider, useSparkWallet, useSparkWalletContext, type SparkWalletSession } from '../index';
+import {
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
+  SparkWalletContextProvider,
+  useSparkWallet,
+  useSparkWalletContext,
+  type SparkWalletSession,
+} from '../index';
 
 // Nothing here mocks React: the provider and the hook render through react-dom (React 18 in `npm test`, React 19 in
 // scripts/check-react-19.sh). Effects do not run on the server, so the state is the one the store starts with.
@@ -38,7 +44,12 @@ describe('SparkWalletContextProvider with real React', () => {
       null,
       createElement(
         SparkWalletContextProvider,
-        { session: session('stopped'), sessionToken: 'wallet-token', refreshMs: 0 },
+        {
+          session: session('stopped'),
+          sessionToken: 'wallet-token',
+          paymentConfirmation: WALLET_PAYMENT_CONFIRMATION_DISABLED,
+          refreshMs: 0,
+        },
         createElement(Consumer),
         createElement(Consumer),
       ),
@@ -50,7 +61,7 @@ describe('SparkWalletContextProvider with real React', () => {
 
   it('renders a screen that uses the hook itself, and one without a session', () => {
     function Screen(props: { session?: SparkWalletSession }) {
-      const wallet = useSparkWallet(props.session);
+      const wallet = useSparkWallet(props.session, { paymentConfirmation: WALLET_PAYMENT_CONFIRMATION_DISABLED });
       return createElement('p', null, `${wallet.session.status}:${wallet.balance.sats}:${wallet.receiving.status}`);
     }
 

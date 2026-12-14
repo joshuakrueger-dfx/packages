@@ -462,17 +462,25 @@ export type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentApproval,
+  WalletPaymentConfirmationChange,
   WalletPaymentConfirmationControl,
   SparkWalletFollowReceiveOptions,
   SparkWalletReceiveOutcome,
   SparkWalletReceiveResult,
   SparkWalletSendResume,
 } from './definitions/spark-wallet';
-export { sparkSendRequestOfDestination, sparkSendRequestOfSend, sparkSendResume } from './definitions/spark-wallet';
+export {
+  sparkSendRequestOfDestination,
+  sparkSendRequestOfSend,
+  sparkSendResume,
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
+} from './definitions/spark-wallet';
 export {
   SparkWalletStore,
   SPARK_WALLET_REFRESH_MS,
   SPARK_WALLET_PAYMENTS_LIMIT,
+  SPARK_WALLET_CHANGE_REFRESH_MARGIN_MS,
 } from './spark-wallet/spark-wallet.store';
 export type {
   SparkWalletStoreOptions,

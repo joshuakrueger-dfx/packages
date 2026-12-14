@@ -1,4 +1,9 @@
-export { sparkSendRequestOfDestination, sparkSendRequestOfSend, sparkSendResume } from '@dfx.swiss/core';
+export {
+  sparkSendRequestOfDestination,
+  sparkSendRequestOfSend,
+  sparkSendResume,
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
+} from '@dfx.swiss/core';
 export type {
   SparkWalletFollowReceiveOptions,
   SparkWalletReceiveOutcome,
@@ -17,5 +22,7 @@ export type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentApproval,
+  WalletPaymentConfirmationChange,
   WalletPaymentConfirmationControl,
 } from '@dfx.swiss/core';

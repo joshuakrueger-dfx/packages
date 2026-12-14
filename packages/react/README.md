@@ -11,7 +11,7 @@ Those environment variables can be customized or left undefined. Both of them ha
 
 ## Spark wallet
 
-`useSparkWallet(session, options?)` is the state of a Spark and Lightning wallet screen. `session` is the device's
+`useSparkWallet(session, options)` is the state of a Spark and Lightning wallet screen. `session` is the device's
 Spark session, any object of the shape `SparkWalletSession` of `@dfx.swiss/core`; `SparkDeviceSession` of
 `@dfx.swiss/wallet` is one. The app creates and connects it. This package does not depend on `@dfx.swiss/wallet` and
 contains nothing of the Breez SDK (`src/__tests__/spark-wallet-independence.test.ts`).
@@ -19,7 +19,9 @@ contains nothing of the Breez SDK (`src/__tests__/spark-wallet-independence.test
 ```tsx
 import { useSparkWallet, useWalletApi } from '@dfx.swiss/react';
 
-const wallet = useSparkWallet(session, { sessionToken, blockchain: 'Bitcoin' });
+// `paymentConfirmation` is required: the PaymentConfirmation of @dfx.swiss/wallet the app also gives its
+// SparkDeviceSession and BitcoinSend, or WALLET_PAYMENT_CONFIRMATION_DISABLED when the feature is off in the app.
+const wallet = useSparkWallet(session, { sessionToken, blockchain: 'Bitcoin', paymentConfirmation });
 
 wallet.session; // { status, attempt, stopReason? }
 wallet.balance; // { sats, syncedAt, loadedAt, loading, errorCode?, walletStatus, walletErrorCode }
@@ -31,12 +33,12 @@ await wallet.checkDestination(scannedText); // wallet.destination: checking -> r
 if (wallet.destination.status === 'ready' && wallet.destination.destination.family === 'spark') {
   void wallet.send({ destination: wallet.destination.destination.normalized, amountFiat: { amount: '10.50', currency: 'chf' } });
 }
-// wallet.sending: checking -> preparing -> confirming { prepared } -> [verifying] -> signing -> following -> done { result } | failed { code }
-wallet.confirmSend(); // or declineSend(), or renewSend() for a current package
+// wallet.sending: checking -> preparing -> confirming { prepared, passkeyRequired } -> [verifying] -> signing -> following -> done { result } | failed { code }
+confirmButton.onclick = () => wallet.confirmSend(); // in the click handler itself; or declineSend(), or renewSend() for a current package
 
-// With the option `paymentConfirmation` (PaymentConfirmation of @dfx.swiss/wallet):
-wallet.paymentConfirmation; // { status: loading | ready | changing | failed | unavailable, passkeyBeforePayment, code? }
-void wallet.setPasskeyBeforePayment(true); // from the click on the switch: the passkey is asked
+wallet.paymentConfirmation; // { status: loading | ready | changing | failed | unavailable, passkeyBeforePayment, changeReady, code? }
+// Offer the switch while changeReady; in its click handler itself:
+switchElement.onclick = () => void wallet.setPasskeyBeforePayment(true);
 ```
 
 - **State:** `session`, `balance` (`syncedAt` is how fresh the sats are at wallet-api, `loadedAt` when this screen read
@@ -50,18 +52,29 @@ void wallet.setPasskeyBeforePayment(true); // from the click on the switch: the 
   `maxTotalSats` a total above it fails with `spark-send-mismatch` (`detail` `total`) before `confirming`. `done` carries
   `result.outcome`: `published`, `failed`, `refused`, `expired`, `unknown` or `pending`. Only `result.mayPayAgain` allows
   a new payment; `unknown` and `pending` must not be paid again, follow them with `followSend(sendId)`.
-- **Passkey before every payment:** an account setting at wallet-api, off by default. Give the hook (or the provider)
-  the option `paymentConfirmation`: any object of the shape `WalletPaymentConfirmationControl` of `@dfx.swiss/core`,
-  in practice the `PaymentConfirmation` of `@dfx.swiss/wallet` the app also gives its `SparkDeviceSession` and
-  `BitcoinSend` (keep one object while the wallet is unlocked). `paymentConfirmation.passkeyBeforePayment` is the
-  stored value, read when the screen starts and again with `loadPaymentConfirmation()`;
-  `setPasskeyBeforePayment(value)` asks the passkey and stores it (`changing`, then `ready`, or `failed` with
-  `passkey-declined` and the old value). Without the option the state is `unavailable`. The payments do not use this
-  state: the session reads the setting itself for each payment. While it is on, a send shows the stage `verifying`
-  (the passkey prompt) between `confirming` and `signing`; a prompt that gives no assertion ends `failed` with
-  `passkey-declined`, nothing is signed, and `retrySend()` starts the same payment again. Browsers may show the
-  prompt only shortly after a click: call `confirmSend()` and `setPasskeyBeforePayment()` directly in the click
-  handler.
+- **Passkey before every payment:** an account setting at wallet-api, off by default. The option
+  `paymentConfirmation` of the hook (and of the provider) is required: any object of the shape
+  `WalletPaymentConfirmationControl` of `@dfx.swiss/core`, in practice the `PaymentConfirmation` of
+  `@dfx.swiss/wallet` the app also gives its `SparkDeviceSession` and `BitcoinSend` (keep one object while the wallet
+  is unlocked). An app whose feature is off passes `WALLET_PAYMENT_CONFIRMATION_DISABLED`, and the state is
+  `unavailable`; leaving the option out is a type error.
+  - **The prompt starts in the click (Safari):** a passkey prompt opens only inside the user's gesture, so between
+    the click and the prompt nothing asynchronous may run. Call `confirmSend()` and `setPasskeyBeforePayment(value)`
+    synchronously in the click handler: each has started the prompt when it returns. What is asynchronous is done
+    before: the session fetches the challenge of a send before `confirming` is shown (`sending.passkeyRequired` says
+    whether the click opens a prompt), and the hook fetches the challenge of a change once the setting is read, again
+    60 s before it runs out and again after every change.
+  - **The setting:** `paymentConfirmation.passkeyBeforePayment` is the stored value, read when the screen starts and
+    again with `loadPaymentConfirmation()`. Offer the switch only while `paymentConfirmation.changeReady`
+    (`changeErrorCode` names why a challenge could not be fetched). `setPasskeyBeforePayment(value)` then goes
+    `changing`, and `ready` with the stored value or `failed` with `passkey-declined` and the old value. A click while
+    no challenge is ready asks nothing and ends `failed` with `passkey-challenge-not-ready`.
+  - **A send:** the payments do not use this state; the session reads the setting itself for each payment. While it
+    is on, a send shows the stage `verifying` (the passkey prompt) between `confirming` and `signing`, and every
+    renewed package is confirmed again. A prompt that gives no assertion ends `failed` with `passkey-declined`;
+    nothing is signed, and `retrySend()` starts the same payment again. `payment-confirmation-restart` means the
+    account asks for the passkey and the send was closed without it (the setting was switched on meanwhile): nothing
+    was sent, and `retrySend()` starts the payment again as a new intent, which asks the passkey first.
 - **Paying a checked destination:** `sendDestination(entered?)` pays `destination.destination` with the amount its
   answer fixes (`amountSource`, owner decision of 2026-12-11): `invoice` sends no amount (the invoice fixes it; a
   differing `uriAmountSats` is only shown), `uri` sends the amount of the BIP-21 URI for an invoice without an amount

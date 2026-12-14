@@ -8,6 +8,8 @@ import type {
   SparkWalletSessionState,
   SparkWalletSessionStatus,
   SparkWalletStopReason,
+  WalletPaymentApproval,
+  WalletPaymentConfirmationChange,
   WalletPaymentConfirmationControl,
 } from '../definitions/spark-wallet';
 import { sparkSendRequestOfDestination, sparkSendRequestOfSend, sparkSendResume } from '../definitions/spark-wallet';
@@ -39,10 +41,11 @@ export interface SparkWalletStoreOptions {
   /** The blockchain id of the Bitcoin routes for the destination check; wallet-api's default is `Bitcoin`. */
   blockchain?: string;
   /**
-   * Reads and changes the account's setting "passkey before every payment", for example `PaymentConfirmation` of
-   * `@dfx.swiss/wallet` (the same object the payments ask). Without one `paymentConfirmation` stays `unavailable`.
+   * Reads and changes the account's setting "passkey before every payment", required: `PaymentConfirmation` of
+   * `@dfx.swiss/wallet` (the same object the payments ask), or `WALLET_PAYMENT_CONFIRMATION_DISABLED` for an app
+   * whose feature is off, with which `paymentConfirmation` stays `unavailable`.
    */
-  paymentConfirmation?: WalletPaymentConfirmationControl;
+  paymentConfirmation: WalletPaymentConfirmationControl;
   /** Default {@link SPARK_WALLET_REFRESH_MS}; 0 switches the periodic refresh off. */
   refreshMs?: number;
   /** Default {@link SPARK_WALLET_PAYMENTS_LIMIT}. */
@@ -129,22 +132,34 @@ export type SparkWalletDestinationCheck =
   | ({ status: 'failed'; input: string } & SparkWalletFailure);
 
 /**
- * The account's setting "passkey before every payment". `unavailable`: the screen was given no way to read it.
- * `loading`: it is being read. `ready`: `passkeyBeforePayment` is the stored value. `changing`: the passkey is being
- * asked or the new value stored. `failed`: the last read or change failed with `code` (`passkey-declined` when the
- * prompt gave no assertion); `passkeyBeforePayment` is then the value known before, or null.
+ * The account's setting "passkey before every payment". `unavailable`: the app switched the feature off
+ * (`WALLET_PAYMENT_CONFIRMATION_DISABLED`). `loading`: it is being read. `ready`: `passkeyBeforePayment` is the stored
+ * value. `changing`: the passkey prompt is open or the new value is being stored. `failed`: the last read or change
+ * failed with `code` (`passkey-declined` when the prompt gave no assertion, `passkey-challenge-not-ready` when the
+ * switch was clicked while `changeReady` was false); `passkeyBeforePayment` is then the value known before, or null.
+ *
+ * `changeReady`: the challenge for a change is fetched, so a click on the switch opens the passkey prompt at once.
+ * Offer the switch only while it is true. The challenge is fetched when the setting has been read (when its row is
+ * shown), again before it runs out, and again after every change. `changeErrorCode` names why it could not be
+ * fetched.
  */
 export type SparkWalletPaymentConfirmation = {
   status: 'unavailable' | 'loading' | 'ready' | 'changing' | 'failed';
   passkeyBeforePayment: boolean | null;
+  changeReady: boolean;
+  changeErrorCode?: string;
 } & Partial<SparkWalletFailure>;
+
+/** A prepared change of the setting is fetched again this long before its challenge runs out. */
+export const SPARK_WALLET_CHANGE_REFRESH_MARGIN_MS = 60_000;
 
 /**
  * Where a send stands. `confirming` carries what the user must be shown (sats, fee, and for an amount in fiat the fiat
- * amount and the price); the device signs exactly these sats after `confirmSend()`. `verifying` is the passkey prompt
- * of "passkey before every payment", between the confirmation and the signature; it does not occur while that setting
- * is off. `done` carries the final status: `result.outcome` `unknown` or `pending` must not be paid again
- * (`result.mayPayAgain`).
+ * amount and the price) and `passkeyRequired`: whether `confirmSend()` opens the passkey prompt of "passkey before
+ * every payment". The device signs exactly these sats after `confirmSend()`, which must be called in the handler of
+ * the confirming click itself. `verifying` is that prompt, between the confirmation and the signature; it does not
+ * occur while the setting is off. `done` carries the final status: `result.outcome` `unknown` or `pending` must not be
+ * paid again (`result.mayPayAgain`).
  */
 export type SparkWalletSending =
   | { stage: 'idle' }
@@ -160,6 +175,7 @@ export type SparkWalletSending =
       clientRequestId: string;
       sendId: string;
       prepared: SparkWalletPreparedSend;
+      passkeyRequired: boolean;
     }
   | {
       stage: 'done';
@@ -256,8 +272,16 @@ export class SparkWalletStore {
   private confirmationRun = 0;
   /** Answers the confirmation the session waits for, while a send is `confirming`. */
   private decide?: (decision: SparkWalletSendDecision) => void;
+  /** The approval of the send that is `confirming`: its `approve()` is called in the confirming click. */
+  private approval?: WalletPaymentApproval;
+  /** The change of the setting that is ready for a click: its challenge is fetched. */
+  private change?: WalletPaymentConfirmationChange;
+  private changeRun = 0;
+  private changeTimer?: ReturnType<typeof setTimeout>;
+  private readonly now: () => number;
 
   constructor(private readonly options: SparkWalletStoreOptions) {
+    this.now = options.now ?? Date.now;
     this.state = {
       session: options.session ? sessionView(options.session.sessionState) : { status: 'idle', attempt: 0 },
       balance: {
@@ -275,8 +299,9 @@ export class SparkWalletStore {
       destination: { status: 'idle' },
       sending: { stage: 'idle' },
       paymentConfirmation: {
-        status: options.paymentConfirmation ? 'loading' : 'unavailable',
+        status: options.paymentConfirmation.disabled === true ? 'unavailable' : 'loading',
         passkeyBeforePayment: null,
+        changeReady: false,
       },
     };
   }
@@ -325,6 +350,7 @@ export class SparkWalletStore {
     this.unsubscribe = undefined;
     if (this.timer !== undefined) clearInterval(this.timer);
     this.timer = undefined;
+    this.dropChange();
     this.answer(false);
   }
 
@@ -537,11 +563,24 @@ export class SparkWalletStore {
     const { sending } = this.state;
     if (sending.stage !== 'failed' || !sending.request) return Promise.resolve();
     const { clientRequestId } = sending;
+    // `payment-confirmation-restart`: the account asks for the passkey and the send was closed without it. The
+    // payment starts again as a new intent (a new request id), and then asks the passkey first.
+    if (sending.code === 'payment-confirmation-restart') {
+      const { clientRequestId: _closed, ...request } = sending.request;
+      return this.runSend(request);
+    }
     return this.runSend({ ...sending.request, ...(clientRequestId ? { clientRequestId } : {}) });
   };
 
-  /** The user confirms the sats shown while `confirming`; the device signs exactly those. */
-  readonly confirmSend = (): void => this.answer(true);
+  /**
+   * The user confirms the sats shown while `confirming`; the device signs exactly those. Call it synchronously in the
+   * handler of the confirming click: while `sending.passkeyRequired`, the passkey prompt is open when it returns
+   * (nothing asynchronous runs before `navigator.credentials.get`), which Safari requires.
+   */
+  readonly confirmSend = (): void => {
+    if (this.decide) this.approval?.approve();
+    this.answer(true);
+  };
 
   /** The user declines while `confirming`; nothing is signed and the send is closed. */
   readonly declineSend = (): void => this.answer(false);
@@ -579,39 +618,102 @@ export class SparkWalletStore {
    */
   readonly loadPaymentConfirmation = async (): Promise<void> => {
     const control = this.options.paymentConfirmation;
-    const { status, passkeyBeforePayment } = this.state.paymentConfirmation;
-    if (!control || !this.active || status === 'changing') return;
+    const { status, passkeyBeforePayment, changeReady } = this.state.paymentConfirmation;
+    if (control.disabled === true || !this.active || status === 'changing') return;
     const run = ++this.confirmationRun;
-    this.set({ paymentConfirmation: { status: 'loading', passkeyBeforePayment } });
+    this.set({ paymentConfirmation: { status: 'loading', passkeyBeforePayment, changeReady } });
     const outcome = await settle(control.setting());
     if (run !== this.confirmationRun) return;
-    this.set({
-      paymentConfirmation:
-        'value' in outcome
-          ? { status: 'ready', passkeyBeforePayment: outcome.value }
-          : { status: 'failed', passkeyBeforePayment, ...failureOf(outcome.error) },
-    });
+    this.setConfirmation(
+      'value' in outcome
+        ? { status: 'ready', passkeyBeforePayment: outcome.value }
+        : { status: 'failed', passkeyBeforePayment, ...failureOf(outcome.error) },
+    );
+    // The row of the setting is shown now: the challenge of a change is fetched before the user clicks the switch.
+    if ('value' in outcome && !this.change) void this.prepareChange();
   };
 
   /**
-   * Switches "passkey before every payment" on or off. The passkey is asked in both directions, so call it directly
-   * from the user's click. A prompt that gives no assertion ends `failed` with `passkey-declined` and changes nothing.
+   * Switches "passkey before every payment" on or off. The passkey is asked in both directions. Call it synchronously
+   * in the handler of the click on the switch, and only while `paymentConfirmation.changeReady`: the passkey prompt is
+   * open when it returns, because the challenge was fetched before (nothing asynchronous runs before
+   * `navigator.credentials.get`). Without a fetched challenge nothing is asked: `failed` with
+   * `passkey-challenge-not-ready`, and a new challenge is fetched for the next click. A prompt that gives no assertion
+   * ends `failed` with `passkey-declined` and changes nothing.
    */
-  readonly setPasskeyBeforePayment = async (value: boolean): Promise<void> => {
-    const control = this.options.paymentConfirmation;
+  readonly setPasskeyBeforePayment = (value: boolean): Promise<void> => {
     const { status, passkeyBeforePayment } = this.state.paymentConfirmation;
-    if (!control || !this.active || status === 'changing') return;
+    if (this.options.paymentConfirmation.disabled === true || !this.active || status === 'changing') {
+      return Promise.resolve();
+    }
+    const change = this.change;
+    this.dropChange();
+    if (!change || this.now() >= change.expiresAt) {
+      this.set({
+        paymentConfirmation: {
+          status: 'failed',
+          passkeyBeforePayment,
+          changeReady: false,
+          code: 'passkey-challenge-not-ready',
+        },
+      });
+      void this.prepareChange();
+      return Promise.resolve();
+    }
+    // Still inside the click, with no `await` before it: this call opens the passkey prompt.
+    const changed = change.change(value);
     // A read that is still on its way must not overwrite what is stored now.
     this.confirmationRun++;
-    this.set({ paymentConfirmation: { status: 'changing', passkeyBeforePayment } });
-    const outcome = await settle(control.change(value));
-    this.set({
-      paymentConfirmation:
+    this.set({ paymentConfirmation: { status: 'changing', passkeyBeforePayment, changeReady: false } });
+    return settle(changed).then((outcome) => {
+      this.setConfirmation(
         'value' in outcome
           ? { status: 'ready', passkeyBeforePayment: outcome.value }
           : { status: 'failed', passkeyBeforePayment, ...failureOf(outcome.error) },
+      );
+      // A challenge is used once: the next click needs a new one.
+      void this.prepareChange();
     });
   };
+
+  /** Sets status and value of the setting; `changeReady` says whether a prepared change is at hand. */
+  private setConfirmation(
+    next: Omit<SparkWalletPaymentConfirmation, 'changeReady' | 'changeErrorCode'> & Partial<SparkWalletFailure>,
+  ): void {
+    this.set({ paymentConfirmation: { ...next, changeReady: this.change !== undefined } });
+  }
+
+  /**
+   * Fetches the challenge of a change of the setting, and fetches it again
+   * {@link SPARK_WALLET_CHANGE_REFRESH_MARGIN_MS} before it runs out, for as long as the screen lives.
+   */
+  private async prepareChange(): Promise<void> {
+    const control = this.options.paymentConfirmation;
+    if (!this.active) return;
+    this.dropChange();
+    const run = this.changeRun;
+    const outcome = await settle(control.prepareChange());
+    if (run !== this.changeRun || !this.active) return;
+    const { changeErrorCode: _before, ...current } = this.state.paymentConfirmation;
+    if ('error' in outcome) {
+      this.set({
+        paymentConfirmation: { ...current, changeReady: false, changeErrorCode: failureOf(outcome.error).code },
+      });
+      return;
+    }
+    this.change = outcome.value;
+    const wait = Math.max(0, outcome.value.expiresAt - this.now() - SPARK_WALLET_CHANGE_REFRESH_MARGIN_MS);
+    this.changeTimer = setTimeout(() => void this.prepareChange(), wait);
+    this.set({ paymentConfirmation: { ...current, changeReady: true } });
+  }
+
+  /** Forgets the prepared change and what is on its way to prepare one. */
+  private dropChange(): void {
+    this.changeRun++;
+    this.change = undefined;
+    if (this.changeTimer !== undefined) clearTimeout(this.changeTimer);
+    this.changeTimer = undefined;
+  }
 
   private sendBusy(): boolean {
     return !['idle', 'done', 'failed'].includes(this.state.sending.stage);
@@ -627,11 +729,12 @@ export class SparkWalletStore {
     const outcome = await settle(
       session.send(
         request,
-        (prepared) =>
+        (prepared, approval) =>
           new Promise<SparkWalletSendDecision>((resolve) => {
             // A screen that is gone confirms nothing.
             if (!this.active) return resolve(false);
             this.decide = resolve;
+            this.approval = approval;
             this.set({
               sending: {
                 stage: 'confirming',
@@ -639,6 +742,7 @@ export class SparkWalletStore {
                 clientRequestId: prepared.clientRequestId,
                 sendId: prepared.id,
                 prepared,
+                passkeyRequired: approval.passkeyRequired,
               },
             });
           }),
@@ -655,6 +759,7 @@ export class SparkWalletStore {
       ),
     );
     this.decide = undefined;
+    this.approval = undefined;
     const known = { request, ...(clientRequestId ? { clientRequestId } : {}) };
     this.set({
       sending:
@@ -668,6 +773,7 @@ export class SparkWalletStore {
   private answer(decision: SparkWalletSendDecision): void {
     const decide = this.decide;
     this.decide = undefined;
+    this.approval = undefined;
     decide?.(decision);
   }
 

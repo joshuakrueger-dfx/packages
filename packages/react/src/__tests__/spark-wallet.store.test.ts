@@ -13,6 +13,8 @@ import {
   type SparkWalletStoreOptions,
   type WalletDestination,
   type WalletSparkSend,
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
+  type WalletPaymentApproval,
 } from '../index';
 
 const NOW = Date.parse('2026-12-11T12:00:00.000Z');
@@ -39,7 +41,10 @@ const PREPARED: SparkWalletPreparedSend = {
   renewals: 0,
 };
 
-type Confirm = (prepared: SparkWalletPreparedSend) => SparkWalletSendDecision | Promise<SparkWalletSendDecision>;
+type Confirm = (
+  prepared: SparkWalletPreparedSend,
+  approval: WalletPaymentApproval,
+) => SparkWalletSendDecision | Promise<SparkWalletSendDecision>;
 
 /** A session of the shape `SparkWalletSession`; nothing of `@dfx.swiss/wallet` is imported here. */
 function fakeSession(initial: SparkWalletSessionState = { status: 'running', attempt: 0 }) {
@@ -86,6 +91,7 @@ function setup(
   const store = new SparkWalletStore({
     ...(withSession ? { session: fake.session as unknown as SparkWalletSession } : {}),
     checkDestination,
+    paymentConfirmation: WALLET_PAYMENT_CONFIRMATION_DISABLED,
     now: () => NOW,
     ...rest,
   });
@@ -117,7 +123,10 @@ function drivenSend(fake: ReturnType<typeof fakeSession>) {
   return {
     progress: (stage: Parameters<NonNullable<SparkWalletSendOptions['onProgress']>>[0]['stage'], sendId?: string) =>
       options.onProgress?.({ stage, clientRequestId: REQUEST_ID, ...(sendId ? { sendId } : {}) }),
-    ask: (prepared = PREPARED) => Promise.resolve(confirm(prepared)),
+    ask: (
+      prepared = PREPARED,
+      approval: WalletPaymentApproval = { passkeyRequired: false, approve: () => undefined },
+    ) => Promise.resolve(confirm(prepared, approval)),
     finish: (result: SparkWalletSendResult = PUBLISHED) => finish(result),
     fail: (error: unknown) => fail(error),
   };
@@ -145,7 +154,7 @@ describe('SparkWalletStore: session, balance and payments', () => {
       receiving: { status: 'idle' },
       destination: { status: 'idle' },
       sending: { stage: 'idle' },
-      paymentConfirmation: { status: 'unavailable', passkeyBeforePayment: null },
+      paymentConfirmation: { status: 'unavailable', passkeyBeforePayment: null, changeReady: false },
     });
     const stopped = setup({ initial: { status: 'stopped', attempt: 0, error: 'locked' } });
     expect(stopped.store.getSnapshot().session).toEqual({ status: 'stopped', attempt: 0, stopReason: 'locked' });
@@ -542,6 +551,7 @@ describe('SparkWalletStore: send', () => {
       clientRequestId: REQUEST_ID,
       sendId: 's-1',
       prepared: PREPARED,
+      passkeyRequired: false,
     });
     store.confirmSend();
     await expect(decision).resolves.toBe(true);

@@ -13,6 +13,7 @@ import {
   type WalletSparkReceive,
   type WalletSparkSend,
   type WalletSparkSends,
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
 } from '../index';
 
 // The parts of a Spark wallet screen that need no storage of the app: the list of sends wallet-api keeps, going on
@@ -102,6 +103,7 @@ function setup(withSession = true) {
   const store = new SparkWalletStore({
     ...(withSession ? { session: session as unknown as SparkWalletSession } : {}),
     checkDestination,
+    paymentConfirmation: WALLET_PAYMENT_CONFIRMATION_DISABLED,
     refreshMs: 0,
     now: () => NOW,
   });
@@ -210,6 +212,7 @@ describe('SparkWalletStore: the sends wallet-api lists', () => {
     const store = new SparkWalletStore({
       session: session as unknown as SparkWalletSession,
       checkDestination: jest.fn(),
+      paymentConfirmation: WALLET_PAYMENT_CONFIRMATION_DISABLED,
       refreshMs: 0,
     });
     store.start();

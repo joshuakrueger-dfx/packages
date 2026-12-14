@@ -21,7 +21,14 @@ jest.mock('../hooks/wallet-api.hook', () => ({
   },
 }));
 
-import { useSparkWallet, type SparkWalletSession, type SparkWalletSessionState } from '../index';
+import {
+  WALLET_PAYMENT_CONFIRMATION_DISABLED,
+  useSparkWallet,
+  type SparkWalletSession,
+  type SparkWalletSessionState,
+} from '../index';
+
+const OFF = WALLET_PAYMENT_CONFIRMATION_DISABLED;
 
 function fakeSession() {
   const listeners = new Set<(state: SparkWalletSessionState) => void>();
@@ -66,7 +73,7 @@ beforeEach(() => {
 describe('useSparkWallet', () => {
   it('answers the state of the wallet and the actions of a screen', () => {
     const { session } = fakeSession();
-    const wallet = useSparkWallet(session, { sessionToken: 'wallet-token' });
+    const wallet = useSparkWallet(session, { sessionToken: 'wallet-token', paymentConfirmation: OFF });
 
     expect(wallet.session).toEqual({ status: 'running', attempt: 0 });
     expect(wallet.balance.sats).toBeNull();
@@ -100,7 +107,7 @@ describe('useSparkWallet', () => {
 
   it('follows the session while mounted and stops when it unmounts, without ending the session', async () => {
     const { session, mocks, listeners } = fakeSession();
-    useSparkWallet(session, { refreshMs: 0 });
+    useSparkWallet(session, { refreshMs: 0, paymentConfirmation: OFF });
     expect(mocks.on).not.toHaveBeenCalled();
 
     const unmount = mount();
@@ -116,7 +123,12 @@ describe('useSparkWallet', () => {
   it('checks a destination through useWalletApi with the wallet session and the blockchain it was given', async () => {
     const { session } = fakeSession();
     mockCheckDestination.mockResolvedValue({ kind: 'bitcoinAddress', family: 'bitcoin', normalized: 'bcrt1qexample' });
-    const wallet = useSparkWallet(session, { sessionToken: 't', blockchain: 'BitcoinRegtest', paymentsLimit: 5 });
+    const wallet = useSparkWallet(session, {
+      sessionToken: 't',
+      blockchain: 'BitcoinRegtest',
+      paymentsLimit: 5,
+      paymentConfirmation: OFF,
+    });
     const unmount = mount();
 
     await wallet.checkDestination('bcrt1qexample');
@@ -126,25 +138,38 @@ describe('useSparkWallet', () => {
 
   it('shows the setting "passkey before every payment" and switches it through the control it was given', async () => {
     const { session } = fakeSession();
-    const control = { setting: jest.fn(async () => false), change: jest.fn(async (value: boolean) => value) };
+    const change = jest.fn(async (value: boolean) => value);
+    const control = {
+      setting: jest.fn(async () => false),
+      prepareChange: jest.fn(async () => ({ expiresAt: Date.now() + 300_000, change })),
+    };
     const wallet = useSparkWallet(session, { paymentConfirmation: control, refreshMs: 0 });
-    expect(wallet.paymentConfirmation).toEqual({ status: 'loading', passkeyBeforePayment: null });
+    expect(wallet.paymentConfirmation).toEqual({ status: 'loading', passkeyBeforePayment: null, changeReady: false });
     const unmount = mount();
     expect(control.setting).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    // The challenge of a change is fetched once the setting is read, before any click.
+    expect(control.prepareChange).toHaveBeenCalledTimes(1);
 
-    await wallet.setPasskeyBeforePayment(true);
-    expect(control.change).toHaveBeenCalledWith(true);
+    const changing = wallet.setPasskeyBeforePayment(true);
+    // Called in the click itself: the prepared change has been asked when the action returns.
+    expect(change).toHaveBeenCalledWith(true);
+    await changing;
     await wallet.loadPaymentConfirmation();
     expect(control.setting).toHaveBeenCalledTimes(2);
     unmount();
 
-    // Without a control the setting is unavailable and the actions do nothing.
-    const bare = useSparkWallet(session);
-    expect(bare.paymentConfirmation).toEqual({ status: 'unavailable', passkeyBeforePayment: null });
+    // With the feature switched off in the app the setting is unavailable and the actions do nothing.
+    const bare = useSparkWallet(session, { paymentConfirmation: OFF });
+    expect(bare.paymentConfirmation).toEqual({
+      status: 'unavailable',
+      passkeyBeforePayment: null,
+      changeReady: false,
+    });
   });
 
   it('works without a session and without options: every action ends in a failed state', async () => {
-    const wallet = useSparkWallet(undefined);
+    const wallet = useSparkWallet(undefined, { paymentConfirmation: OFF });
     const unmount = mount();
     expect(wallet.session).toEqual({ status: 'idle', attempt: 0 });
     expect(mockTokens).toEqual([undefined]);

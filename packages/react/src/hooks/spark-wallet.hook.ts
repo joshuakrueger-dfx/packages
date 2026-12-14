@@ -9,11 +9,12 @@ export interface UseSparkWalletOptions {
   /** The blockchain id of the Bitcoin routes for the destination check; wallet-api's default is `Bitcoin`. */
   blockchain?: string;
   /**
-   * Reads and changes the account's setting "passkey before every payment": `PaymentConfirmation` of
-   * `@dfx.swiss/wallet`, the same object the app gives its payments (`SparkDeviceSession`, `BitcoinSend`). Keep one
-   * object while the wallet is unlocked: a new one starts the wallet state anew.
+   * Reads and changes the account's setting "passkey before every payment", required: `PaymentConfirmation` of
+   * `@dfx.swiss/wallet`, the same object the app gives its payments (`SparkDeviceSession`, `BitcoinSend`), or
+   * `WALLET_PAYMENT_CONFIRMATION_DISABLED` for an app whose feature is off. Keep one object while the wallet is
+   * unlocked: a new one starts the wallet state anew.
    */
-  paymentConfirmation?: WalletPaymentConfirmationControl;
+  paymentConfirmation: WalletPaymentConfirmationControl;
   /** How often balance and payments are read again while the session runs; 0 switches it off. */
   refreshMs?: number;
   /** How many payments are read. */
@@ -50,6 +51,10 @@ export interface SparkWalletInterface extends SparkWalletState {
   resumeSend: (sendId: string) => Promise<void>;
   /** The user declines a prepared send of `sends.open`. */
   declineOpenSend: (sendId: string) => Promise<void>;
+  /**
+   * The user's yes while `confirming`. Call it synchronously in the handler of the confirming click: while
+   * `sending.passkeyRequired`, the passkey prompt is open when it returns.
+   */
   confirmSend: () => void;
   declineSend: () => void;
   /** While `confirming`: asks for a current package; it is shown and confirmed again. */
@@ -61,7 +66,10 @@ export interface SparkWalletInterface extends SparkWalletState {
   resetSend: () => void;
   /** Reads the setting "passkey before every payment" again; it is read once when the screen starts. */
   loadPaymentConfirmation: () => Promise<void>;
-  /** Switches the setting on or off; the passkey is asked, so call it directly from the user's click. */
+  /**
+   * Switches the setting on or off. Call it synchronously in the handler of the click on the switch, and offer the
+   * switch only while `paymentConfirmation.changeReady`: the passkey prompt is open when it returns.
+   */
   setPasskeyBeforePayment: (passkeyBeforePayment: boolean) => Promise<void>;
 }
 
@@ -76,7 +84,7 @@ export interface SparkWalletInterface extends SparkWalletState {
  */
 export function useSparkWallet(
   session: SparkWalletSession | undefined,
-  options: UseSparkWalletOptions = {},
+  options: UseSparkWalletOptions,
 ): SparkWalletInterface {
   const { sessionToken, blockchain, paymentConfirmation, refreshMs, paymentsLimit } = options;
   const { checkDestination } = useWalletApi(sessionToken);
