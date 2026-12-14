@@ -172,12 +172,18 @@ seed, and only as ciphertext (section "Imported seeds").
   signer. Other errors back off from 2 s to 60 s with ±20 % jitter. The newest `connect`/`disconnect` call wins. Call
   `disconnect()` when the wallet locks; otherwise the session notices the wiped key ring at its next round.
 - **Policy (spike 6.2):** every sign request names the job of the sync service that caused it. The device signs
-  `signAuthenticationChallenge` only for job `session`, `prepareClaim` only for `claim`, `prepareLightningReceive`
+  `signAuthenticationChallenge` only for job `session`, `prepareClaim` only for `claim` and for a `send` of this device
+  (whose leaf swap with the SSP ends with the claim of the leaves that come back), `prepareLightningReceive`
   (BOLT11) and `signSparkInvoice` (Spark address, sats only) only for a `receive` the user started on this device,
   `prepareTransfer` only as a leaf swap whose receiver is the pinned SSP identity, and `signFrost` and
   `signLeafRefundSpend` only inside one of these jobs (a `receive` or `send` job must be one of this device).
-  Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. It always refuses `signMessage` (no
-  message format is allowed yet, so never a DFX login text), the static-deposit methods (`getStaticDepositPublicKey`,
+  Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. `signMessage` signs one message only: the
+  signing payload of a claim package. SDK 0.28.3 ends every claim of a transfer with that signature (`tag || tag ||
+  transfer id || key tweak packages`, each part with its length), so without it nothing is received. The device does
+  not read the message it is given: it builds the payload itself from the `prepareClaim` request and its own answer
+  (`sparkClaimSigningPayload`) and signs a `signMessage` only when its bytes are exactly that, once per answer, in the
+  job `claim` or a `send` of this device; every other message, and so every DFX login text, is refused. It always
+  refuses the static-deposit methods (`getStaticDepositPublicKey`,
   `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refunds: they would reveal the deposit secret),
   watchtower recovery and token methods, and every call of the Breez signer (its allow-list of derivation paths is
   empty and never contains `m`, the identity key). No sign request yields an identity proof: `signMessage`,
