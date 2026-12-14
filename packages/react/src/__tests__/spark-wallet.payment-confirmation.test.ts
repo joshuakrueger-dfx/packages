@@ -27,6 +27,9 @@ function fakeSession() {
     readSend: jest.fn(),
     followSend: jest.fn(),
     renewSend: jest.fn(),
+    sends: jest.fn(async () => ({ sends: [] as unknown[] })),
+    declineSend: jest.fn(),
+    followReceive: jest.fn(),
   };
 }
 

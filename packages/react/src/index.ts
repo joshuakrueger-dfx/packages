@@ -420,6 +420,7 @@ export type {
   WalletSessionReloadSecret,
   WalletDestination,
   WalletDestinationFamily,
+  WalletDestinationAmountSource,
   WalletDestinationKind,
   WalletDestinationRequest,
   WalletFeatureName,
@@ -441,6 +442,9 @@ export type {
   WalletSparkSend,
   WalletSparkSendKind,
   WalletSparkSendStatus,
+  WalletSparkSends,
+  WalletSparkSendsQuery,
+  WalletSparkBalanceFiat,
   WalletSparkState,
   WalletUpsertAddressRequest,
 } from './definitions/wallet-api';
@@ -459,7 +463,12 @@ export type {
   SparkWalletSessionStatus,
   SparkWalletStopReason,
   WalletPaymentConfirmationControl,
+  SparkWalletFollowReceiveOptions,
+  SparkWalletReceiveOutcome,
+  SparkWalletReceiveResult,
+  SparkWalletSendResume,
 } from './definitions/spark-wallet';
+export { sparkSendRequestOfDestination, sparkSendRequestOfSend, sparkSendResume } from './definitions/spark-wallet';
 export {
   SparkWalletStore,
   SPARK_WALLET_REFRESH_MS,
@@ -475,6 +484,7 @@ export type {
   SparkWalletDestinationCheck,
   SparkWalletSending,
   SparkWalletPaymentConfirmation,
+  SparkWalletSendsView,
   SparkWalletFailure,
 } from './spark-wallet/spark-wallet.store';
 export { useSparkWallet } from './hooks/spark-wallet.hook';

@@ -16,6 +16,9 @@ function session(status: 'running' | 'stopped'): SparkWalletSession {
     readSend: () => Promise.reject(new Error('not used')),
     followSend: () => Promise.reject(new Error('not used')),
     renewSend: () => Promise.reject(new Error('not used')),
+    sends: () => Promise.resolve({ sends: [] }),
+    declineSend: () => Promise.reject(new Error('not used')),
+    followReceive: () => Promise.reject(new Error('not used')),
   };
 }
 
