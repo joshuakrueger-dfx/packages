@@ -1,7 +1,7 @@
 /**
  * `SparkDeviceSession.send` without `maxTotalSats`: the total is bound by what the user confirms. The session shows
- * amount, fee and total of the prepared package, signs only the package it showed, and asks again when a renewed
- * package has another amount or fee. The checks of the device (target, receiver, amount) stay as they are.
+ * amount, fee and total of the prepared package and signs only the package it showed. The confirmed fee is binding: a
+ * renewed package that costs more is rejected, one that costs less or has another amount is confirmed again. The checks of the device (target, receiver, amount) stay as they are.
  */
 import type { WalletSparkSend } from '@dfx.swiss/core';
 import fixture from '../fixtures/derivation-v1.json';
@@ -12,6 +12,7 @@ import {
   SparkSendDecision,
   SparkSendResult,
 } from '../../spark/device/spark-device-session';
+import { SparkFeeIncreasedError } from '../../spark/device/spark-device-session';
 import { SparkSendMismatchError } from '../../spark/device/spark-send-check';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
@@ -289,15 +290,12 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
     expect(context.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'user-declined' }, 'tok');
   });
 
-  it.each([
-    ['a higher fee', 9],
-    ['a lower fee', 2],
-  ])('asks again when the renewed package has %s, and signs only what was confirmed last', async (_label, fee) => {
+  it('asks again when the renewed package has a lower fee, and signs only what was confirmed last', async () => {
     const context = await start();
     const { api } = context;
     api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
     api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
-    api.sparkSend.mockImplementation(async () => priced(fee, 'second'));
+    api.sparkSend.mockImplementation(async () => priced(2, 'second'));
     // The package runs out while the user decides.
     const { shown, outcome } = send(context, REQUEST, (_prepared, call) => {
       if (call === 1) runOut();
@@ -308,17 +306,17 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
     expect((await outcome).result?.outcome).toBe('published');
     expect(shown.map((prepared) => [prepared.feeSat, prepared.totalSat, prepared.renewals])).toEqual([
       [5, 1005, 0],
-      [fee, 1000 + fee, 1],
+      [2, 1002, 1],
     ]);
     expect(signedTransfers(context)).toEqual(['second']);
   });
 
-  it('signs nothing when the user declines the fee of the renewed package', async () => {
+  it('signs nothing when the user declines the lower fee of the renewed package', async () => {
     const context = await start();
     const { api } = context;
     api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
     api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
-    api.sparkSend.mockImplementation(async () => priced(6, 'second'));
+    api.sparkSend.mockImplementation(async () => priced(4, 'second'));
     const { shown, outcome } = send(context, REQUEST, (_prepared, call) => {
       if (call === 1) runOut();
       return call === 1;
@@ -347,24 +345,6 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
     expect(signedTransfers(context)).toEqual(['second']);
   });
 
-  it('asks again before it signs a package that was renewed on the way with another fee', async () => {
-    const context = await start();
-    const { api } = context;
-    api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
-    // wallet-api did not take the first signature: the package ran out on the way. The new one costs more.
-    api.sparkSignSend.mockRejectedValueOnce(apiError('SparkRequestExpired', 410));
-    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
-    api.sparkSend.mockImplementation(async () => priced(7, 'second'));
-    const { shown, outcome } = send(context, REQUEST, (_prepared, call) => call === 1);
-    await tick();
-
-    expect(((await outcome).error as { code?: string }).code).toBe('spark-send-declined');
-    expect(shown.map((prepared) => prepared.totalSat)).toEqual([1005, 1007]);
-    // The package with the fee the user did not confirm is never signed.
-    expect(signedTransfers(context)).toEqual(['first']);
-    expect(api.sparkSignSend).toHaveBeenCalledTimes(1);
-  });
-
   it('still holds a maximum the caller gives: a total above it is refused before the user is asked', async () => {
     const context = await start();
     context.api.sparkCreateSend.mockResolvedValue(priced(6));
@@ -373,5 +353,157 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
     expect(((await outcome).error as SparkSendMismatchError).mismatch).toBe('total');
     expect(confirm).not.toHaveBeenCalled();
     expect(signedTransfers(context)).toEqual([]);
+  });
+});
+
+/**
+ * Owner decision Q5: the fee shown at the confirmation is binding. What is signed carries exactly the amount and fee
+ * the user confirmed. A package that costs more after the confirmation is rejected: nothing is signed for it and the
+ * user is not asked a second time. There is no cap and no tolerance. A package that costs less is confirmed again
+ * (the rule that existed: any other amount or fee than the confirmed one is shown again).
+ */
+describe('SparkDeviceSession.send: the fee the user confirmed is binding', () => {
+  /** The user confirms `first`; the package then runs out while the yes is on its way, and is renewed. */
+  async function renewedAfterYes(firstFee: number, renewedFee: number) {
+    const context = await start();
+    const { api } = context;
+    api.sparkCreateSend.mockResolvedValue(priced(firstFee, 'first'));
+    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
+    api.sparkSend.mockImplementation(async () => priced(renewedFee, 'second'));
+    const sending = send(context, REQUEST, (_prepared, call) => {
+      if (call === 1) runOut();
+      return true;
+    });
+    await tick();
+    return { context, ...sending, result: await sending.outcome };
+  }
+
+  it('signs the package with exactly the amount and fee it showed', async () => {
+    const context = await start();
+    context.api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
+    const { shown, outcome } = send(context);
+
+    expect((await outcome).result?.outcome).toBe('published');
+    expect(shown.map((prepared) => [prepared.amountSat, prepared.feeSat, prepared.totalSat])).toEqual([
+      [1000, 5, 1005],
+    ]);
+    // The one signature is the transfer of the package that was shown.
+    expect(signedTransfers(context)).toEqual(['first']);
+    expect(context.api.sparkSignSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a package that costs one sat more after the confirmation: nothing is signed, nobody is asked again', async () => {
+    const { context, shown, result } = await renewedAfterYes(5, 6);
+
+    expect(result.error).toBeInstanceOf(SparkFeeIncreasedError);
+    expect(result.error).toMatchObject({
+      code: 'spark-fee-increased',
+      sendId: 's-1',
+      confirmedFeeSat: 5,
+      feeSat: 6,
+    });
+    // The user saw one package, the one with the fee of 5.
+    expect(shown.map((prepared) => prepared.feeSat)).toEqual([5]);
+    expect(signedTransfers(context)).toEqual([]);
+    expect(context.api.sparkSignSend).not.toHaveBeenCalled();
+    // The send is closed at wallet-api and not renewed a second time.
+    expect(context.api.sparkRefuseSend.mock.calls).toEqual([['s-1', { code: 'policy' }, 'tok']]);
+    expect(context.api.sparkRenewSend).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([7, 10, 50_000])(
+    'rejects a fee of %i sats after a confirmed fee of 5: there is no tolerance',
+    async (fee) => {
+      const { context, result } = await renewedAfterYes(5, fee);
+
+      expect(result.error).toMatchObject({ code: 'spark-fee-increased', confirmedFeeSat: 5, feeSat: fee });
+      expect(signedTransfers(context)).toEqual([]);
+    },
+  );
+
+  it('rejects it as well when the confirmed package ran out on its way to wallet-api', async () => {
+    const context = await start();
+    const { api } = context;
+    api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
+    // wallet-api did not take the signature of the confirmed package: it ran out on the way. The new one costs more.
+    api.sparkSignSend.mockRejectedValueOnce(apiError('SparkRequestExpired', 410));
+    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
+    api.sparkSend.mockImplementation(async () => priced(6, 'second'));
+    const { shown, outcome } = send(context);
+    await tick();
+
+    expect((await outcome).error).toBeInstanceOf(SparkFeeIncreasedError);
+    expect(shown.map((prepared) => prepared.totalSat)).toEqual([1005]);
+    // Only the confirmed package was ever signed, and wallet-api did not take it; the dearer one never.
+    expect(signedTransfers(context)).toEqual(['first']);
+    expect(api.sparkSignSend).toHaveBeenCalledTimes(1);
+    expect(api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'policy' }, 'tok');
+  });
+
+  it('signs a renewed package with the same fee, and asks again for a lower one', async () => {
+    const same = await renewedAfterYes(5, 5);
+    expect(same.result.result?.outcome).toBe('published');
+    expect(same.shown).toHaveLength(1);
+    expect(signedTransfers(same.context)).toEqual(['second']);
+
+    const lower = await renewedAfterYes(5, 4);
+    expect(lower.result.result?.outcome).toBe('published');
+    expect(lower.shown.map((prepared) => prepared.feeSat)).toEqual([5, 4]);
+    expect(signedTransfers(lower.context)).toEqual(['second']);
+  });
+
+  it('binds to the fee confirmed last: after a yes to a lower fee, the earlier, higher fee is rejected too', async () => {
+    const context = await start();
+    const { api } = context;
+    api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
+    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
+    api.sparkSend
+      .mockImplementationOnce(async () => priced(4, 'second'))
+      .mockImplementation(async () => priced(5, 'third'));
+    // The signature of the package confirmed at 4 sats runs out on the way; the next package costs 5 again.
+    api.sparkSignSend.mockRejectedValueOnce(apiError('SparkRequestExpired', 410));
+    const { shown, outcome } = send(context, REQUEST, (_prepared, call) => {
+      if (call === 1) runOut();
+      return true;
+    });
+    await tick(3);
+
+    expect((await outcome).error).toMatchObject({ code: 'spark-fee-increased', confirmedFeeSat: 4, feeSat: 5 });
+    expect(shown.map((prepared) => prepared.feeSat)).toEqual([5, 4]);
+    expect(signedTransfers(context)).toEqual(['second']);
+  });
+
+  it('shows a package the user asked for with whatever it costs: nothing is confirmed before the yes', async () => {
+    const context = await start();
+    const { api } = context;
+    api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
+    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
+    api.sparkSend.mockImplementation(async () => priced(9, 'second'));
+    const { shown, outcome } = send(context, REQUEST, (_prepared, call) => (call === 1 ? 'renew' : true));
+    await tick();
+
+    expect((await outcome).result?.outcome).toBe('published');
+    expect(shown.map((prepared) => prepared.feeSat)).toEqual([5, 9]);
+    expect(signedTransfers(context)).toEqual(['second']);
+  });
+
+  it('forgets an earlier yes when the user then asks for a current package', async () => {
+    const context = await start();
+    const { api } = context;
+    api.sparkCreateSend.mockResolvedValue(priced(5, 'first'));
+    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
+    api.sparkSend
+      .mockImplementationOnce(async () => priced(4, 'second'))
+      .mockImplementation(async () => priced(9, 'third'));
+    // Yes at 5 (it runs out), then shown at 4: the user asks for a current package instead, which costs 9.
+    const { shown, outcome } = send(context, REQUEST, (_prepared, call) => {
+      if (call === 1) runOut();
+      return call === 2 ? 'renew' : true;
+    });
+    await tick(3);
+
+    expect((await outcome).result?.outcome).toBe('published');
+    expect(shown.map((prepared) => prepared.feeSat)).toEqual([5, 4, 9]);
+    expect(signedTransfers(context)).toEqual(['third']);
   });
 });

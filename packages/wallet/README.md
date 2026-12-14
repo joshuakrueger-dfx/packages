@@ -256,7 +256,7 @@ seed, and only as ciphertext (section "Imported seeds").
   `package.prepareTransfer` and posts the signature. A mismatch throws `SparkSendMismatchError`; nothing is signed.
 - **What binds the total:** `maxTotalSats` is optional on every send. Without it the bound is what the user confirms:
   `confirm` gets `amountSat`, `feeSat` and `totalSat` of the prepared package, and the device signs only that package;
-  a renewed package with another amount or fee is shown and confirmed again. The amount is checked on the device as
+  a package renewed after the yes is never signed with a higher fee (next point). The amount is checked on the device as
   above. The fee is not: without `maxTotalSats` the fee is whatever wallet-api prepared, the package applies no limit
   of its own, and the user's confirmation of the shown fee is its only guard. So the screen must show the fee and the
   total before `confirm` answers `true`. With `maxTotalSats` a total above it is refused (`total`) before the user is
@@ -265,6 +265,19 @@ seed, and only as ciphertext (section "Imported seeds").
   `POST send/:id/refusal` (`policy`, `user-declined` or `invalid-request`), so it no longer counts as open.
   What the device cannot check is the value of each leaf (the package names leaves by id only): a dishonest server
   could move more value than confirmed, but only to the confirmed receiver or the SSP.
+- **The confirmed fee is binding (owner decision Q5 of 2026-12-14):** what is signed carries exactly the amount and
+  the fee the user confirmed. The device signs only a package whose `amountSat` and `feeSat` are the ones `confirm`
+  showed. When a package has to be prepared again after the user's yes (it ran out while they decided, or on its way:
+  410 `SparkRequestExpired`) and the new one costs more, the send is rejected with `SparkFeeIncreasedError` (code
+  `spark-fee-increased`, with `confirmedFeeSat` and `feeSat`): nothing is signed for it, the user is not asked a
+  second time, and the send is closed (`POST send/:id/refusal`, `policy`). There is no cap and no tolerance: one sat
+  more is rejected. A lower fee is not signed silently either: the existing rule shows and confirms it again, and the
+  fee confirmed last is the one that binds from then on. A package the user asked for with `'renew'` is not confirmed
+  yet and is shown with whatever it costs. For Bitcoin (`BitcoinSend`) the same holds by construction: `confirm`
+  shows amount and fee read from the PSBT on this device, exactly that PSBT is signed (the signed transaction must
+  have its txid), `send()` prepares once, and a transaction that is not the one shown, dearer or cheaper, is refused
+  with `confirmed-payment-changed` before the key signs; a fee that no longer holds is a new `send()` with a new
+  review.
 - **One payment intent, one send:** every send carries a `clientRequestId` (a UUID). The caller makes it once per
   payment intent, or the session does and reports it with the first `onProgress`; wallet-api answers the same id with
   the same destination and amount with the same send, in whatever state it is. So a lost answer is asked again with
@@ -286,9 +299,11 @@ seed, and only as ciphertext (section "Imported seeds").
 - **Renewal:** a package that ran out before the signature (before or while the user decided, or on the way: 410
   `SparkRequestExpired`), a send that expired unsigned, and an unsigned send that already holds the invoice (409
   `SparkInvoiceSendOpen` with `sendId`) are renewed with `POST send/:id/renew` and go through prepare, check and
-  confirm again, at most `SPARK_SEND_MAX_RENEWALS` times (`spark-send-expired` then). Rule: the user is asked again
-  when the renewed package has another amount or fee than they confirmed; a package with exactly the confirmed amount
-  and fee is signed without a second question. Nothing is renewed once wallet-api holds a signature or may hold one
+  confirm again, at most `SPARK_SEND_MAX_RENEWALS` times (`spark-send-expired` then). Rule, once the user has
+  confirmed: a renewed package with exactly the confirmed amount and fee is signed without a second question (while
+  "passkey before every payment" is on it is confirmed again, for its own passkey prompt); one with a higher fee is
+  rejected (see "The confirmed fee is binding"); one with a lower fee or another amount is shown and confirmed
+  again. Nothing is renewed once wallet-api holds a signature or may hold one
   (the answer of the signature was lost): such a send is only followed. An invoice whose send is already signed
   throws `SparkSendOpenError` with its `sendId`.
 - **Following:** after the signature `send` reads the send (`GET send/:id`, every second, up to

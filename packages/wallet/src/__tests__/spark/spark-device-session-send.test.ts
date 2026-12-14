@@ -708,27 +708,26 @@ describe('SparkDeviceSession.send: amount in fiat', () => {
     expect((await within.outcome).result?.outcome).toBe('published');
   });
 
-  it('asks again when a renewed package costs more, and never signs the total the user did not confirm', async () => {
+  it('rejects a renewed package that costs more than the user confirmed, and signs nothing', async () => {
     const context = await start();
     const { api, signers } = context;
     api.sparkCreateSend.mockResolvedValue(fiatRow());
     // The package runs out while the user decides; the renewed one has a higher fee.
     api.sparkRenewSend.mockResolvedValue(sendRow('requested', { amountSats: FIAT_SATS, amountFiat: FIAT, rate: RATE }));
-    api.sparkSend.mockImplementation(async () => fiatRow({ feeSat: 9 }, { feeSat: 9 }));
-    api.sparkSignSend.mockResolvedValue(fiatRow({ status: 'published' }));
+    api.sparkSend.mockImplementation(async () => fiatRow({ feeSat: 4 }, { feeSat: 4 }));
     const { shown, outcome } = send(context, request, (_prepared, call) => {
       if (call === 1) jest.setSystemTime(Date.now() + 120_000);
       return true;
     });
     await tick();
 
-    expect((await outcome).result?.outcome).toBe('published');
+    expect((await outcome).error).toMatchObject({ code: 'spark-fee-increased', confirmedFeeSat: 3, feeSat: 4 });
     expect(shown.map((prepared) => [prepared.feeSat, prepared.totalSat, prepared.renewals])).toEqual([
       [3, FIAT_SATS + 3, 0],
-      [9, FIAT_SATS + 9, 1],
     ]);
     expect(api.sparkRenewSend).toHaveBeenCalledTimes(1);
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    expect(signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    expect(api.sparkSignSend).not.toHaveBeenCalled();
   });
 });
 

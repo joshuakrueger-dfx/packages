@@ -528,6 +528,9 @@ export class BitcoinSend {
       prepared.prepare.prepareId,
       { onPrompt: this.options.onPasskeyPrompt },
     );
+    // What the confirm step shows is binding (owner decision Q5): amount and fee are read from this PSBT, and
+    // exactly this PSBT is signed. It is remembered here and compared after the user's yes.
+    const shown = { psbt: prepared.prepare.psbt, txid: prepared.prepare.txid };
     let yes: boolean;
     try {
       yes = (await confirm(prepared, approval)) === true;
@@ -535,6 +538,12 @@ export class BitcoinSend {
       approval.close();
     }
     if (!yes) throw new WalletError('send-cancelled', declined);
+    if (prepared.prepare.psbt !== shown.psbt || prepared.prepare.txid !== shown.txid) {
+      throw new WalletError(
+        'confirmed-payment-changed',
+        'The prepared transaction is not the one the user confirmed; nothing was signed',
+      );
+    }
     // The order is binding: the key signs only after the authenticator answered. A prompt that gives nothing
     // (`passkey-declined`), or one that was not started in the click (`passkey-not-started`), ends the payment
     // unsigned, like a declined confirmation.

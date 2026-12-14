@@ -213,6 +213,23 @@ export class SparkSendOpenError extends WalletError {
   }
 }
 
+/**
+ * The fee shown at the confirmation is binding (owner decision Q5 of 2026-12-14). After the user confirmed a send,
+ * its package had to be prepared again (it ran out), and the new package costs more: `feeSat` instead of the
+ * `confirmedFeeSat` the user said yes to. Nothing was signed for the new package and the user is not asked a second
+ * time; the send is closed as refused. There is no tolerance: one sat more is refused. A new payment shows the fee
+ * that holds now.
+ */
+export class SparkFeeIncreasedError extends WalletError {
+  constructor(
+    readonly sendId: string,
+    readonly confirmedFeeSat: number,
+    readonly feeSat: number,
+  ) {
+    super('spark-fee-increased', 'The fee rose after the confirmation; the send was not signed');
+  }
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A send the device has signed or wallet-api holds a signature of: it is never renewed, declined or signed again. */
@@ -510,8 +527,10 @@ export class SparkDeviceSession implements SparkWalletSession {
    * A package that has run out before the signature, also while the user decided or on the way to wallet-api (410
    * `SparkRequestExpired`), is renewed (`POST send/:id/renew`) and prepared, checked and confirmed again, at most
    * `SPARK_SEND_MAX_RENEWALS` times (`spark-send-expired` then); `confirm` may ask for that itself with `'renew'`.
-   * Rule for a renewed package: the user is asked again when its amount or its fee differs from what they confirmed;
-   * a package with exactly the confirmed amount and fee is signed without a second question. Once wallet-api holds a
+   * Rule for a package renewed after the user's yes: with exactly the confirmed amount and fee it is signed without
+   * a second question (confirmed again while the passkey is required, for its own prompt); with a higher fee the send
+   * is rejected (`SparkFeeIncreasedError`: the confirmed fee is binding, nothing is signed); with a lower fee or
+   * another amount it is shown and confirmed again. Once wallet-api holds a
    * signature, or may hold one (the answer was lost), the send is never renewed or signed again, only followed.
    *
    * The result names where the payment ended (`sparkSendResult`): `unknown` and `pending` must not be paid again.
@@ -591,6 +610,12 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
 
+        // The fee the user confirmed is binding (owner decision Q5): a package that costs more after the confirmation
+        // is never signed and never offered for a second yes. The send ends here; it is refused at wallet-api.
+        if (confirmed && pkg.feeSat > confirmed.feeSat) {
+          throw new SparkFeeIncreasedError(row.id, confirmed.feeSat, pkg.feeSat);
+        }
+
         // "Passkey before every payment": the account's setting, read from wallet-api once for this payment and
         // before the user is asked.
         if (passkeyRequired === undefined) passkeyRequired = await passkey.required();
@@ -633,6 +658,9 @@ export class SparkDeviceSession implements SparkWalletSession {
             approval.close();
           }
           if (decision === 'renew') {
+            // The user asked for a current package instead of confirming: nothing is confirmed any more, and the
+            // new package is shown with whatever it costs.
+            confirmed = undefined;
             row = await renew();
             continue;
           }
@@ -844,7 +872,7 @@ export class SparkDeviceSession implements SparkWalletSession {
   /** Closes a prepared send as refused (best effort: wallet-api expires it anyway). */
   private async refuseSend(id: string, error: unknown): Promise<void> {
     const code: WalletSparkRefusalCode =
-      error instanceof SparkSendMismatchError
+      error instanceof SparkSendMismatchError || error instanceof SparkFeeIncreasedError
         ? 'policy'
         : codeOf(error) === 'spark-send-declined' || codeOf(error) === 'passkey-declined'
           ? 'user-declined'

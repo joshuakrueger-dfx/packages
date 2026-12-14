@@ -49,7 +49,10 @@ switchElement.onclick = () => void wallet.setPasskeyBeforePayment(true);
   amount in fiat `amountFiat` and `rate`. `confirmSend()` lets the device sign exactly these sats. `send` needs no
   `maxTotalSats` (`send({ destination, amountSats })`, or only `destination` for an invoice with its own amount): the
   total is bound by this confirmation, so always show `feeSat` and `totalSat` here; nothing else limits the fee. With
-  `maxTotalSats` a total above it fails with `spark-send-mismatch` (`detail` `total`) before `confirming`. `done` carries
+  `maxTotalSats` a total above it fails with `spark-send-mismatch` (`detail` `total`) before `confirming`. The confirmed
+  fee is binding: when the package has to be prepared again after `confirmSend()` and costs more, the send ends
+  `failed` with `spark-fee-increased` and nothing is signed; start a new payment, which shows the fee that holds now.
+  `done` carries
   `result.outcome`: `published`, `failed`, `refused`, `expired`, `unknown` or `pending`. Only `result.mayPayAgain` allows
   a new payment; `unknown` and `pending` must not be paid again, follow them with `followSend(sendId)`.
 - **Passkey before every payment:** an account setting at wallet-api, off by default. The option
