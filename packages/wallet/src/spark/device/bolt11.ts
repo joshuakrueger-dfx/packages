@@ -1,11 +1,14 @@
 import { bech32 } from '@scure/base';
+import type { SparkNetwork } from '../../config/environment';
+import { knownSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
 import { WalletError } from '../../util/errors';
 
 /**
  * Reads the amount of a BOLT11 invoice on the device, so that a send never takes the amount from the server (wallet-api
  * docs/spark-spike.md, 6.1). Only what the device needs is decoded: the bech32 checksum and the human-readable part
- * `ln` + currency + amount (BOLT #11). Only Bitcoin mainnet (`lnbc`) is accepted; regtest (`lnbcrt`), testnet (`lntb`)
- * and signet (`lntbs`) are refused.
+ * `ln` + currency + amount (BOLT #11). Only the currency of the given Spark network is accepted: Bitcoin mainnet
+ * (`lnbc`) by default, regtest (`lnbcrt`) for a regtest session; an invoice of the other network, testnet (`lntb`) and
+ * signet (`lntbs`) are refused.
  */
 
 /**
@@ -21,7 +24,15 @@ export const BOLT11_MAX_LENGTH = 2048;
 export const BOLT11_MIN_DATA_WORDS = 7 + 104 + 6;
 const BECH32_CHECKSUM_WORDS = 6;
 
-const HRP = /^lnbc(?:(0|[1-9][0-9]*)([munp]?))?$/;
+/** The human-readable part per network: its currency prefix (`SPARK_NETWORKS`), then an optional amount. */
+function hrpPattern(network: SparkNetwork): RegExp {
+  return new RegExp(`^${SPARK_NETWORKS[network].bolt11Hrp}(?:(0|[1-9][0-9]*)([munp]?))?$`);
+}
+
+const HRP: Readonly<Record<SparkNetwork, RegExp>> = Object.freeze({
+  mainnet: hrpPattern('mainnet'),
+  regtest: hrpPattern('regtest'),
+});
 
 /** Millisatoshis per unit of the multiplier; `p` is a tenth of a millisatoshi and handled apart. */
 const MSAT_PER_UNIT: Readonly<Record<string, bigint>> = {
@@ -42,8 +53,12 @@ function invalid(message: string): WalletError {
   return new WalletError('invalid-bolt11', message);
 }
 
-/** Normalizes and checks a BOLT11 invoice and reads its amount. Throws `invalid-bolt11`. */
-export function decodeBolt11(text: string): Bolt11Info {
+/**
+ * Normalizes and checks a BOLT11 invoice of `network` (default mainnet) and reads its amount. Throws
+ * `invalid-bolt11`, also for an invoice of another network; an unknown network throws `invalid-network`.
+ */
+export function decodeBolt11(text: string, network?: SparkNetwork): Bolt11Info {
+  const known = knownSparkNetwork(network);
   if (typeof text !== 'string') throw invalid('Not a BOLT11 invoice');
   const invoice = text
     .trim()
@@ -58,8 +73,8 @@ export function decodeBolt11(text: string): Bolt11Info {
     throw invalid('Not a valid bech32 invoice');
   }
   if (words.length + BECH32_CHECKSUM_WORDS < BOLT11_MIN_DATA_WORDS) throw invalid('Invoice too short');
-  const match = HRP.exec(prefix);
-  if (!match) throw invalid('Not a Bitcoin mainnet invoice');
+  const match = HRP[known].exec(prefix);
+  if (!match) throw invalid(`Not a Bitcoin ${known} invoice`);
   const [, digits, multiplier] = match;
   if (digits === undefined) return { invoice };
   const amount = BigInt(digits);

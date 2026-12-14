@@ -131,5 +131,6 @@ export type {
   WalletFiatCurrency,
   WalletHistoryPeriod,
   WalletSessionReloadSecret,
+  WalletSparkNetwork,
   WalletUpsertAddressRequest,
 } from '@dfx.swiss/core';

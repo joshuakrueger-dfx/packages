@@ -1,3 +1,6 @@
+import type { SparkNetwork } from '../../config/environment';
+import { checkSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
+import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
 import { bytesToHex } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
@@ -10,7 +13,10 @@ import type {
   SdkSignerHandle,
 } from '../sdk-types';
 
-/** Spark runs on mainnet in every DFX environment (D28). */
+/**
+ * The network of a signer that is given none: mainnet. The network of a session follows wallet-api
+ * (`SparkDeviceSignerOptions.network`, `sparkNetworkOf`).
+ */
 export const SPARK_SIGNER_NETWORK = 'mainnet' as const;
 
 /** The Spark identity of the wallet is account 1 (`m/8797555'/1'/0'`), pinned by the known-answer vectors. */
@@ -67,7 +73,13 @@ export interface SparkSdkLoaderLike {
   load(): Promise<BreezSdkModule>;
 }
 
-export interface SparkDeviceSignerOptions {
+export interface SparkDeviceSignerOptions extends SparkNetworkGate {
+  /**
+   * Spark network of the SDK's signers; default mainnet. Pass `sparkNetworkOf(config, { env })` of wallet-api's
+   * `GET /v1/wallet/config`. `regtest` needs `env` of an enabled non-PRD environment (`network-not-allowed`
+   * otherwise); an unknown value is `invalid-network`. Both are refused before the loader or the mnemonic is touched.
+   */
+  network?: SparkNetwork;
   /**
    * The Spark switch; anything but `true` is off. Pass `families.spark` of wallet-api's `GET /v1/wallet/config`.
    * While it is off, `open` refuses before the loader or the mnemonic is touched.
@@ -84,7 +96,7 @@ function signerError(code: string, message: string): WalletError {
 }
 
 /**
- * The device's Spark signer: the SDK's local signers of `defaultExternalSigners(mnemonic, null, 'mainnet', 1)`. It
+ * The device's Spark signer: the SDK's local signers of `defaultExternalSigners(mnemonic, null, network, 1)`. It
  * only computes; it opens no connection (`spark-real-sdk.test.ts` proves it with the real SDK). It executes a method
  * of either signer when asked; whether a request may be signed at all is decided before, by `decideSignRequest`.
  */
@@ -94,25 +106,30 @@ export class SparkDeviceSigner {
   private constructor(
     signers: SdkExternalSigners,
     readonly identityPublicKey: string,
+    /** The Spark network the signers were created for. */
+    readonly network: SparkNetwork,
   ) {
     this.signers = { all: signers, spark: signers.sparkSigner, breez: signers.breezSigner };
   }
 
   /**
    * Creates the signers. Refuses with `spark-disabled` while the switch is off (nothing is loaded, the mnemonic is not
-   * read), and with `spark-identity-mismatch` when the SDK's identity is not the key ring's Spark identity.
+   * read), with `invalid-network` or `network-not-allowed` for a network this build may not sign on (likewise before
+   * anything is loaded), and with `spark-identity-mismatch` when the SDK's identity is not the key ring's Spark
+   * identity.
    */
   static async open(options: SparkDeviceSignerOptions): Promise<SparkDeviceSigner> {
     if (options.enabled !== true) throw signerError('spark-disabled', 'Spark is switched off');
+    const network = checkSparkNetwork(options.network, { env: options.env, regtestEnvs: options.regtestEnvs });
     const identity = bytesToHex(options.keys.sparkIdentity().publicKey);
     const module = await (options.loader ?? sharedSparkSdkLoader()).load();
     const signers = module.defaultExternalSigners(
       options.keys.mnemonic(),
       null,
-      SPARK_SIGNER_NETWORK,
+      SPARK_NETWORKS[network].sdkNetwork,
       SPARK_ACCOUNT_NUMBER,
     );
-    const signer = new SparkDeviceSigner(signers, identity);
+    const signer = new SparkDeviceSigner(signers, identity, network);
     try {
       const reported = (await signer.call('spark', 'getIdentityPublicKey', [])) as { bytes?: unknown };
       if (!Array.isArray(reported?.bytes) || bytesToHex(Uint8Array.from(reported.bytes)) !== identity) {

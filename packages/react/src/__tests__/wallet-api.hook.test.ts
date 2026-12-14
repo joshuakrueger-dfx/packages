@@ -16,7 +16,12 @@ jest.mock('../contexts/fiat.context', () => ({ useFiatContext: () => ({ currenci
 import { useBuy } from '../hooks/buy.hook';
 import { useSell } from '../hooks/sell.hook';
 import { useWalletApi } from '../hooks/wallet-api.hook';
-import type { WalletDescriptorWalletRequest, WalletListQuery, WalletXpubCandidatesRequest } from '../index';
+import type {
+  WalletDescriptorWalletRequest,
+  WalletListQuery,
+  WalletSparkNetwork,
+  WalletXpubCandidatesRequest,
+} from '../index';
 
 const mockFetch = jest.fn();
 const originalFetch = globalThis.fetch;
@@ -47,6 +52,16 @@ describe('useWalletApi', () => {
     expect(url).toMatch(/\/v1\/wallet\/config$/);
     expect(init.method).toBe('GET');
     expect(authorization(init)).toBe('');
+  });
+
+  it('answers the Spark network of the config, absent on a wallet-api that does not send it yet', async () => {
+    const families = { bitcoin: true, spark: false, evm: false };
+    mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ families, sparkNetwork: 'regtest' }) });
+    const network: WalletSparkNetwork | undefined = (await useWalletApi().getConfig()).sparkNetwork;
+    expect(network).toBe('regtest');
+
+    mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ families }) });
+    expect((await useWalletApi().getConfig()).sparkNetwork).toBeUndefined();
   });
 
   it('sends the wallet session, never the customer session', async () => {
