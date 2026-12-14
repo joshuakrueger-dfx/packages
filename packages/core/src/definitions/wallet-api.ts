@@ -1989,7 +1989,12 @@ export interface WalletSparkState {
   session: WalletSparkSessionView | null;
   wallet: {
     status: string;
-    errorCode: string | null;
+    /**
+     * A short code of the last error of the wallet's sync, or `null`. Two of them say that an incoming transfer could
+     * not be claimed because of its size ({@link WalletSparkStateSizeErrorCode}, `sparkStateSizeError`):
+     * `claim-leaf-limit` and `claim-answer-too-large`.
+     */
+    errorCode: WalletSparkStateSizeErrorCode | string | null;
     balanceSats: number | null;
     /**
      * The value of `balanceSats` at wallet-api's current prices; `null` while no balance is synced, absent on a
@@ -2047,7 +2052,59 @@ export interface WalletSparkAnswerRequest {
 }
 
 /** Refusal codes the device sends; the server accepts any `^[a-z][a-z-]{0,39}$`. */
-export type WalletSparkRefusalCode = 'policy' | 'unknown-method' | 'invalid-request' | 'user-declined' | 'locked';
+export type WalletSparkRefusalCode =
+  | 'policy'
+  | 'unknown-method'
+  | 'invalid-request'
+  | 'user-declined'
+  | 'locked'
+  // wallet-api answered the device's answer or signature with 413 `SparkAnswerTooLarge`: the device refuses instead
+  // of sending it again. wallet-api then ends a send as `failed` with the error code `answer-too-large`, and a claim
+  // with the wallet error code `claim-answer-too-large`.
+  | 'answer-too-large';
+
+/**
+ * `errorCode` of a send ({@link WalletSparkSend}) that ended `failed` (or `refused`) because of the size of what the
+ * device would have had to sign. Neither changes when the same payment is tried again as it is:
+ * - `leaf-limit`: the payment needs a signature over more leaves than wallet-api asks a device to sign at once (48);
+ *   no sign request was made;
+ * - `answer-too-large`: the device signed, wallet-api refused its answer as too large (413 `SparkAnswerTooLarge`), and
+ *   the device refused the request with this code.
+ */
+export type WalletSparkSendSizeErrorCode = 'leaf-limit' | 'answer-too-large';
+
+/** Every {@link WalletSparkSendSizeErrorCode}. */
+export const WALLET_SPARK_SEND_SIZE_ERROR_CODES: readonly WalletSparkSendSizeErrorCode[] = [
+  'leaf-limit',
+  'answer-too-large',
+];
+
+/**
+ * `wallet.errorCode` of {@link WalletSparkState} (`GET /wallet/spark/state`) while an incoming transfer could not be
+ * claimed because of its size; the wallet stays `ready`, the transfer stays pending at the operators, and the next
+ * sync that claims clears the code:
+ * - `claim-leaf-limit`: the transfer has more leaves than wallet-api asks a device to sign at once (48);
+ * - `claim-answer-too-large`: the device's answer to the claim was too large for wallet-api (413).
+ */
+export type WalletSparkStateSizeErrorCode = 'claim-leaf-limit' | 'claim-answer-too-large';
+
+/** Every {@link WalletSparkStateSizeErrorCode}. */
+export const WALLET_SPARK_STATE_SIZE_ERROR_CODES: readonly WalletSparkStateSizeErrorCode[] = [
+  'claim-leaf-limit',
+  'claim-answer-too-large',
+];
+
+/** The size error code of a send, or `undefined` when its `errorCode` is none (no error, or another one). */
+export function sparkSendSizeError(send: { errorCode?: string | null }): WalletSparkSendSizeErrorCode | undefined {
+  return WALLET_SPARK_SEND_SIZE_ERROR_CODES.find((code) => code === send.errorCode);
+}
+
+/** The size error code of the wallet state, or `undefined` when `wallet.errorCode` is none (no error, or another one). */
+export function sparkStateSizeError(state: {
+  wallet: { errorCode?: string | null };
+}): WalletSparkStateSizeErrorCode | undefined {
+  return WALLET_SPARK_STATE_SIZE_ERROR_CODES.find((code) => code === state.wallet.errorCode);
+}
 
 /**
  * `POST /wallet/spark/sign-requests/:id/refusal` (bearer, 204), and `POST /wallet/spark/send/:id/refusal` (bearer; closes
@@ -2205,7 +2262,12 @@ export interface WalletSparkSend {
   /** The SDK's `TransferTarget`. */
   target: unknown;
   paymentId: string | null;
-  errorCode: string | null;
+  /**
+   * Why the send ended without a payment: a short code, or `null`. For a refused send it is the device's refusal
+   * code. Two codes say that the payment cannot be signed because of its size
+   * ({@link WalletSparkSendSizeErrorCode}, `sparkSendSizeError`): `leaf-limit` and `answer-too-large`.
+   */
+  errorCode: WalletSparkSendSizeErrorCode | string | null;
   createdAt: string;
   preparedAt: string | null;
   signedAt: string | null;

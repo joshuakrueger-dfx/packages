@@ -42,7 +42,8 @@ switchElement.onclick = () => void wallet.setPasskeyBeforePayment(true);
 ```
 
 - **State:** `session`, `balance` (`syncedAt` is how fresh the sats are at wallet-api, `loadedAt` when this screen read
-  them), `payments`, `sends`, `receiving`, `destination`, `sending`. No action throws: a failure is a state with a `code` the
+  them; `walletErrorCode` is wallet-api's `wallet.errorCode`, for example `claim-leaf-limit` or `claim-answer-too-large`
+  while an incoming transfer is too large to claim, `sparkStateSizeError`), `payments`, `sends`, `receiving`, `destination`, `sending`. No action throws: a failure is a state with a `code` the
   app translates (a wallet-api code such as `DestinationUnsupported` or `PricesNotSynced`, or a device code such as
   `spark-send-mismatch` with `detail`), plus `userMessage` and `retryable` where wallet-api sends them.
 - **Send:** while `sending.stage` is `confirming`, show `sending.prepared`: `amountSat`, `feeSat`, `totalSat`, and for an
@@ -53,7 +54,9 @@ switchElement.onclick = () => void wallet.setPasskeyBeforePayment(true);
   fee is binding: when the package has to be prepared again after `confirmSend()` and costs more, the send ends
   `failed` with `spark-fee-increased` and nothing is signed; start a new payment, which shows the fee that holds now.
   `done` carries
-  `result.outcome`: `published`, `failed`, `refused`, `expired`, `unknown` or `pending`. Only `result.mayPayAgain` allows
+  `result.outcome`: `published`, `failed`, `refused`, `expired`, `unknown` or `pending`. A send that ended without a
+  payment names why in `result.send.errorCode`: `leaf-limit` and `answer-too-large` mean it is too large to sign
+  (`sparkSendSizeError(result.send)`; the same amount again will not work, a smaller one may). Only `result.mayPayAgain` allows
   a new payment; `unknown` and `pending` must not be paid again, follow them with `followSend(sendId)`.
 - **Passkey before every payment:** an account setting at wallet-api, off by default. The option
   `paymentConfirmation` of the hook (and of the provider) is required: any object of the shape

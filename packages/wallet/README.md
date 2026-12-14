@@ -193,7 +193,7 @@ seed, and only as ciphertext (section "Imported seeds").
   key to sign with (`derivation` with a `type`) that SDK 0.28.3 requires (`invalid-request` otherwise: the SDK's
   signer cannot read a job without them). The SDK signer's
   synchronous questions `isRemote` and `supportsAdaptorV2` are answered by the sync service itself and are no sign
-  requests (`unknown-method`). Refusal codes: `policy`, `unknown-method`, `invalid-request`, `locked`. A refusal never
+  requests (`unknown-method`). Refusal codes: `policy`, `unknown-method`, `invalid-request`, `locked`, `answer-too-large`. A refusal never
   signs.
 - **Deny by default (owner decision of 2026-12-11: what is not needed is refused):** a `signFrost` request is
   refused with `policy` when any of its jobs
@@ -222,14 +222,23 @@ seed, and only as ciphertext (section "Imported seeds").
   `SparkAnswerTooLarge` when the answer of a sign request or the signature of a send is too large (a proxy in front
   of it answers 413 without that code; `isSparkAnswerTooLarge` reads both). It stored nothing, and the same bytes
   never fit, so the device never posts them a second time:
-  - a sign request is refused once instead (`invalid-request`; the `signRequest` event carries
-    `reason: 'answer-too-large'`), so that the job waiting for it ends now and not at its expiry. The session keeps
-    running: no back-off, no new session start. If that refusal does not arrive, only the refusal is sent again when
-    the request is handed out again; the signer is not called and the answer not posted. A `prepareClaim` whose
-    answer was too large allows no `signMessage`;
+  - a sign request is refused once instead, with the refusal code `answer-too-large` (the `signRequest` event carries
+    it as `code`), so that the job waiting for it ends now and not at its expiry. The session keeps running: no
+    back-off, no new session start. If that refusal does not arrive, only the refusal is sent again when the request
+    is handed out again; the signer is not called and the answer not posted. A `prepareClaim` whose answer was too
+    large allows no `signMessage`;
   - a send throws `SparkSendTooLargeError` (code `spark-send-too-large`, with `sendId`), the code an app shows. The
-    send is closed with `POST send/:id/refusal` (`invalid-request`) and the device signs nothing more for it;
-    repeating the payment intent finds it refused. It is not renewed.
+    send is closed with `POST send/:id/refusal` and the code `answer-too-large`, and the device signs nothing more
+    for it; repeating the payment intent finds it refused. It is not renewed.
+- **What wallet-api makes of it, for an app to show:** the size of what a device signs grows with the leaves it
+  covers, and wallet-api asks a device to sign for at most 48 leaves at once. A send that cannot be signed for its
+  size ends `failed` with `send.errorCode` `leaf-limit` (more than 48 leaves: no sign request was made) or
+  `answer-too-large` (the device refused after a 413); `sparkSendSizeError(send)` of `@dfx.swiss/core` reads it, and
+  `send()` answers such a send as `{ outcome: 'failed', mayPayAgain: true }` with the send. An incoming transfer that
+  cannot be claimed for its size leaves `wallet.errorCode` of `state()` at `claim-leaf-limit` or
+  `claim-answer-too-large` until a later sync claims (`sparkStateSizeError(state)`). The types are
+  `WalletSparkSendSizeErrorCode` and `WalletSparkStateSizeErrorCode`. Paying the same amount again as it is does not
+  help in either case; a smaller amount may.
 - **Wire format:** SDK values travel as JSON; a `Uint8Array` is `{ "$bytes": "<lower-case hex>" }`, a `bigint`
   `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`).
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and

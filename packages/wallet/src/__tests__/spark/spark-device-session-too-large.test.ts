@@ -1,7 +1,8 @@
 /**
  * 413 `SparkAnswerTooLarge`: wallet-api did not take an answer or a signature because it is too large. The same bytes
- * never fit, so the device posts them exactly once: a sign request is then refused once, so that the job waiting for
- * it ends, and a send ends with its own code (`spark-send-too-large`) and is closed.
+ * never fit, so the device posts them exactly once: a sign request is then refused once with the code `answer-too-large`,
+ * which wallet-api reads to end the job waiting for it, and a send ends with its own code (`spark-send-too-large`) and
+ * is closed with the same refusal code.
  */
 import type { WalletSparkSend, WalletSparkSignRequest } from '@dfx.swiss/core';
 import fixture from '../fixtures/derivation-v1.json';
@@ -161,7 +162,7 @@ describe('SparkDeviceSession: the answer of a sign request is too large', () => 
 
     expect(signers.sparkSigner.prepareClaim).toHaveBeenCalledTimes(1);
     expect(answered()).toEqual([claim.id]);
-    expect(refusals()).toEqual([[claim.id, 'invalid-request']]);
+    expect(refusals()).toEqual([[claim.id, 'answer-too-large']]);
     // No new session start, no back-off: the loop went on to its next poll.
     expect(session.sessionState).toEqual({ status: 'running', attempt: 0 });
     expect(api.sparkStartSession).toHaveBeenCalledTimes(1);
@@ -172,15 +173,14 @@ describe('SparkDeviceSession: the answer of a sign request is too large', () => 
         job: 'claim',
         method: 'prepareClaim',
         outcome: 'refused',
-        code: 'invalid-request',
-        reason: 'answer-too-large',
+        code: 'answer-too-large',
       },
     ]);
 
     // Much later: still exactly one answer and one refusal.
     await jest.advanceTimersByTimeAsync(300_000);
     expect(answered()).toEqual([claim.id]);
-    expect(refusals()).toEqual([[claim.id, 'invalid-request']]);
+    expect(refusals()).toEqual([[claim.id, 'answer-too-large']]);
     await session.disconnect();
   });
 
@@ -201,12 +201,10 @@ describe('SparkDeviceSession: the answer of a sign request is too large', () => 
     expect(answered()).toEqual([claim.id]);
     // The refusal that failed and the one that arrived.
     expect(refusals()).toEqual([
-      [claim.id, 'invalid-request'],
-      [claim.id, 'invalid-request'],
+      [claim.id, 'answer-too-large'],
+      [claim.id, 'answer-too-large'],
     ]);
-    expect(outcomes).toEqual([
-      expect.objectContaining({ id: claim.id, outcome: 'refused', reason: 'answer-too-large' }),
-    ]);
+    expect(outcomes).toEqual([expect.objectContaining({ id: claim.id, outcome: 'refused', code: 'answer-too-large' })]);
     await session.disconnect();
   });
 
@@ -218,7 +216,7 @@ describe('SparkDeviceSession: the answer of a sign request is too large', () => 
     );
     expect(signers.sparkSigner.signMessage).not.toHaveBeenCalled();
     expect(refusals()).toEqual([
-      [claim.id, 'invalid-request'],
+      [claim.id, 'answer-too-large'],
       [message.id, 'policy'],
     ]);
     await session.disconnect();
@@ -232,14 +230,14 @@ describe('SparkDeviceSession: the answer of a sign request is too large', () => 
     );
     expect(first.signers.sparkSigner.signMessage).toHaveBeenCalledTimes(1);
     expect(first.answered()).toEqual([claim.id, message.id]);
-    expect(first.refusals()).toEqual([[message.id, 'invalid-request']]);
+    expect(first.refusals()).toEqual([[message.id, 'answer-too-large']]);
     await first.session.disconnect();
 
     const empty = signRequest();
     const second = await start([[empty]], (fake) => fake.sparkAnswerSignRequest.mockRejectedValue(TOO_LARGE()), {
       operatorPackages: [],
     });
-    expect(second.refusals()).toEqual([[empty.id, 'invalid-request']]);
+    expect(second.refusals()).toEqual([[empty.id, 'answer-too-large']]);
     await second.session.disconnect();
   });
 
@@ -281,7 +279,7 @@ describe('SparkDeviceSession.send: the signature of a send is too large', () => 
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(api.sparkSignSend).toHaveBeenCalledTimes(1);
     // Closed at wallet-api at once, not left open until it expires; never renewed.
-    expect(api.sparkRefuseSend.mock.calls).toEqual([['s-1', { code: 'invalid-request' }, 'tok']]);
+    expect(api.sparkRefuseSend.mock.calls).toEqual([['s-1', { code: 'answer-too-large' }, 'tok']]);
     expect(api.sparkRenewSend).not.toHaveBeenCalled();
 
     await jest.advanceTimersByTimeAsync(300_000);

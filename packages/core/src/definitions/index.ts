@@ -351,7 +351,17 @@ export type {
   WalletDataListId,
   WalletPrice,
 } from './wallet-data';
-export { WalletApiUrl, isWalletFeatureDisabled, walletApiRefusal, walletQuery, walletReceiptQuery } from './wallet-api';
+export {
+  WalletApiUrl,
+  isWalletFeatureDisabled,
+  walletApiRefusal,
+  walletQuery,
+  walletReceiptQuery,
+  WALLET_SPARK_SEND_SIZE_ERROR_CODES,
+  WALLET_SPARK_STATE_SIZE_ERROR_CODES,
+  sparkSendSizeError,
+  sparkStateSizeError,
+} from './wallet-api';
 export type {
   WalletCoinTrackingQuery,
   WalletCoinTrackingScope,
@@ -519,6 +529,8 @@ export type {
   WalletSparkRefusalRequest,
   WalletSparkSend,
   WalletSparkSendKind,
+  WalletSparkSendSizeErrorCode,
+  WalletSparkStateSizeErrorCode,
   WalletSparkSendSignatureRequest,
   WalletSparkSendStatus,
   WalletSparkSends,

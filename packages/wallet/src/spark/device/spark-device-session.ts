@@ -111,12 +111,11 @@ export interface SparkSignOutcome {
   job: string;
   method: string;
   outcome: 'signed' | 'refused';
-  code?: WalletSparkRefusalCode;
   /**
-   * `answer-too-large`: the device signed, but wallet-api did not take the answer (413 `SparkAnswerTooLarge`). The
-   * answer was posted once, the request then refused (`invalid-request`) so that the job waiting for it ends.
+   * The refusal code. `answer-too-large`: the device signed, but wallet-api did not take the answer (413
+   * `SparkAnswerTooLarge`); the answer was posted once and the request then refused with this code.
    */
-  reason?: 'answer-too-large';
+  code?: WalletSparkRefusalCode;
 }
 
 export interface SparkDeviceSessionEvents {
@@ -872,11 +871,13 @@ export class SparkDeviceSession implements SparkWalletSession {
   /** Closes a prepared send as refused (best effort: wallet-api expires it anyway). */
   private async refuseSend(id: string, error: unknown): Promise<void> {
     const code: WalletSparkRefusalCode =
-      error instanceof SparkSendMismatchError || error instanceof SparkFeeIncreasedError
-        ? 'policy'
-        : codeOf(error) === 'spark-send-declined' || codeOf(error) === 'passkey-declined'
-          ? 'user-declined'
-          : 'invalid-request';
+      error instanceof SparkSendTooLargeError
+        ? 'answer-too-large'
+        : error instanceof SparkSendMismatchError || error instanceof SparkFeeIncreasedError
+          ? 'policy'
+          : codeOf(error) === 'spark-send-declined' || codeOf(error) === 'passkey-declined'
+            ? 'user-declined'
+            : 'invalid-request';
     await this.options.api.sparkRefuseSend(id, { code }, this.options.token).catch(() => undefined);
   }
 
@@ -979,7 +980,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     // Its answer was too large before and the refusal did not arrive: only the refusal is sent again, never a second
     // signature or answer.
     if (this.tooLarge.has(request.id)) {
-      await this.answer(request, { refuse: 'invalid-request', reason: 'answer-too-large' });
+      await this.answer(request, { refuse: 'answer-too-large' });
       return false;
     }
     const envelope = request.request;
@@ -1043,18 +1044,19 @@ export class SparkDeviceSession implements SparkWalletSession {
     } catch (error) {
       if (!isSparkAnswerTooLarge(error)) throw error;
       // 413: wallet-api took nothing and the same answer will never fit. It is posted exactly once: the request is
-      // refused instead, so the job that waits for it ends now and not at its expiry, and what the answer would have
-      // allowed (the signature of a claim) is taken back.
+      // refused instead, with the code wallet-api reads (`answer-too-large`: it ends a send as failed with that code
+      // and reports a claim as `claim-answer-too-large` in the wallet state), so the job that waits for it ends now
+      // and not at its expiry, and what the answer would have allowed (the signature of a claim) is taken back.
       remember(this.tooLarge, request.id, true);
       if (request.method === 'prepareClaim') this.claims.withdraw((args as unknown[])[0], result);
-      await this.answer(request, { refuse: 'invalid-request', reason: 'answer-too-large' });
+      await this.answer(request, { refuse: 'answer-too-large' });
     }
     return false;
   }
 
   private async answer(
     request: WalletSparkSignRequest,
-    result: { answer: unknown } | { refuse: WalletSparkRefusalCode; reason?: 'answer-too-large' },
+    result: { answer: unknown } | { refuse: WalletSparkRefusalCode },
   ): Promise<void> {
     const { api, token } = this.options;
     try {
@@ -1068,9 +1070,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       id: request.id,
       job: request.job,
       method: request.method,
-      ...('refuse' in result
-        ? { outcome: 'refused', code: result.refuse, ...(result.reason ? { reason: result.reason } : {}) }
-        : { outcome: 'signed' }),
+      ...('refuse' in result ? { outcome: 'refused', code: result.refuse } : { outcome: 'signed' }),
     } as SparkSignOutcome);
   }
 
