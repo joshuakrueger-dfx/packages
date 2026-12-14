@@ -334,6 +334,7 @@ export {
 } from './spark/device/spark-identity-proof';
 export type { SparkIdentityProofRequest } from './spark/device/spark-identity-proof';
 export { SPARK_SIGN_JOBS, BREEZ_PATH_ALLOW_LIST, decideSignRequest } from './spark/device/spark-sign-policy';
+export { SPARK_CLAIM_JOBS, SPARK_MAX_OPEN_CLAIMS, SparkClaimRule } from './spark/device/spark-claim-rule';
 export type {
   SparkSignJob,
   StartedReceive,

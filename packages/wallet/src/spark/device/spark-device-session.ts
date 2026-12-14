@@ -32,7 +32,6 @@ import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
 import { isPaymentConfirmationRequired } from '../../session/payment-confirmation';
 import type { PaymentPasskey } from '../../session/payment-confirmation';
-import { bytesToHex } from '../../util/bytes';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
 import { browserEnvironment, SparkEnvironment, sparkRetryDelay } from '../environment';
@@ -54,7 +53,7 @@ import {
   SparkSendConfirmation,
   SparkSendMismatchError,
 } from './spark-send-check';
-import { sparkClaimSigningPayload } from './spark-claim-payload';
+import { SparkClaimRule } from './spark-claim-rule';
 import {
   proveSparkIdentity,
   signSparkIdentityProof,
@@ -337,8 +336,8 @@ export class SparkDeviceSession implements SparkWalletSession {
   private readonly receives = new Map<string, StartedReceive>();
   /** Sends the user confirmed in this session; only their sign requests are answered. */
   private readonly confirmedSends = new Map<string, true>();
-  /** Claim signing payloads (hex) of the `prepareClaim` answers of this session that are not signed yet. */
-  private readonly claims = new Map<string, true>();
+  /** The claims this device prepared and has not signed yet: the only messages `signMessage` signs. */
+  private readonly claims = new SparkClaimRule();
   /** Sign requests whose answer wallet-api refused as too large (413) and whose refusal has not arrived yet. */
   private readonly tooLarge = new Map<string, true>();
 
@@ -970,9 +969,15 @@ export class SparkDeviceSession implements SparkWalletSession {
     let answer: unknown;
     let result: unknown;
     try {
+      // Claim signature rule: the policy allowed this `signMessage` because it is an open claim of this job. The
+      // claim is used up before the signer is called, so it is signed at most once, whatever happens next.
+      if (request.method === 'signMessage') this.claims.use(sparkProofBytes((args as unknown[])[0]) as Uint8Array);
       result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
-      this.trackClaim(request.method, args as unknown[], result);
+      // A `prepareClaim` this device answered opens one claim: the payload built from the request and this answer.
+      if (request.method === 'prepareClaim') {
+        this.claims.prepared(request.job, request.jobRef, (args as unknown[])[0], result);
+      }
       answer = encodeSparkJson(result);
     } catch (error) {
       // Closed by `disconnect` or a pause meanwhile: the loop ends or pauses, nothing is answered.
@@ -990,31 +995,10 @@ export class SparkDeviceSession implements SparkWalletSession {
       // refused instead, so the job that waits for it ends now and not at its expiry, and what the answer would have
       // allowed (the signature of a claim) is taken back.
       remember(this.tooLarge, request.id, true);
-      this.forgetClaim(request.method, args as unknown[], result);
+      if (request.method === 'prepareClaim') this.claims.withdraw((args as unknown[])[0], result);
       await this.answer(request, { refuse: 'invalid-request', reason: 'answer-too-large' });
     }
     return false;
-  }
-
-  /** Takes back what {@link trackClaim} remembered for a `prepareClaim` whose answer never reached wallet-api. */
-  private forgetClaim(method: string, args: unknown[], result: unknown): void {
-    if (method !== 'prepareClaim') return;
-    const payload = sparkClaimSigningPayload(args[0], result);
-    if (payload) this.claims.delete(bytesToHex(payload));
-  }
-
-  /**
-   * A `prepareClaim` this device answered allows one `signMessage`: the signing payload of that claim package, built
-   * here from the request and the answer. Signing it uses it up.
-   */
-  private trackClaim(method: string, args: unknown[], result: unknown): void {
-    if (method === 'prepareClaim') {
-      const payload = sparkClaimSigningPayload(args[0], result);
-      if (payload) remember(this.claims, bytesToHex(payload), true);
-    } else if (method === 'signMessage') {
-      const signed = sparkProofBytes(args[0]);
-      if (signed) this.claims.delete(bytesToHex(signed));
-    }
   }
 
   private async answer(

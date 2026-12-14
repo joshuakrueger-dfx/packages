@@ -3,6 +3,7 @@ import { bytesToHex, isBytes } from '../../util/bytes';
 import type { SdkFrostJob } from '../sdk-types';
 import type { SparkNetwork } from '../../config/environment';
 import { DEFAULT_SPARK_NETWORK, isSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
+import { SPARK_CLAIM_JOBS } from './spark-claim-rule';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from './spark-device-signer';
 import { containsSparkIdentityProofTitle, sparkProofBytes } from './spark-identity-proof';
 
@@ -42,11 +43,11 @@ export interface SparkSignContext {
   /** Another pinned identity of the Spark service provider than the one of {@link network}. */
   sspIdentityPublicKey?: string;
   /**
-   * The claim signing payloads this device built from its own `prepareClaim` answers and has not signed yet, as
-   * lower-case hex (`sparkClaimSigningPayload`). `signMessage` signs exactly these and nothing else; without the set
-   * it signs nothing.
+   * The open claims of this device (`SparkClaimRule`): the signing payloads it built itself from its own
+   * `prepareClaim` answers and has not signed yet, each with the job it was prepared in. `signMessage` signs exactly
+   * these, in that job, and nothing else; without it `signMessage` signs nothing.
    */
-  claims?: { has(payloadHex: string): boolean };
+  claims?: { allows(job: string, jobRef: string | null, message: Uint8Array): boolean };
 }
 
 /** A sign request with its arguments already decoded (`decodeSparkJson`). */
@@ -152,13 +153,6 @@ const NEVER: readonly string[] = [
   'prepareTokenTransaction',
 ];
 
-/**
- * The jobs in which a transfer to this wallet is claimed: `claim`, and a `send` of this device, whose leaf swap with
- * the SSP ends with the claim of the leaves that come back (wallet-api, sync service, `transferPackage`). A claim only
- * ever brings leaves under the wallet's own keys.
- */
-const CLAIM_JOBS: readonly string[] = ['claim', 'send'];
-
 /** The `userStatement` of a request object (the first argument). */
 function userStatement(args: unknown[]): unknown {
   return isRecord(args[0]) ? args[0].userStatement : undefined;
@@ -239,17 +233,20 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
   }
   if (NEVER.includes(method)) return refuse('policy', 'method-not-allowed');
   if (method === 'signMessage') {
-    // Only known message formats may be signed (spike 6.2). One is known: the signing payload of a claim package,
-    // which SDK 0.28.3 has signed at the end of every claim. The device does not read the message it is given: it
-    // signs only bytes that equal a payload it built itself from a `prepareClaim` it answered in this session
-    // (`context.claims`), inside the job `claim`. Every other message, and so every DFX login text, is refused: such
-    // a payload starts with 64 bytes of a SHA-256 tag and is never a text.
+    // The claim signature rule (README "Claim signature rule"): the device signs only the claim message it built
+    // itself and rejects everything else. SDK 0.28.3 ends every claim with a signature over the signing payload of
+    // the claim package. The device does not read the message it is given: it signs only bytes that equal, in full, a
+    // payload it built itself from a `prepareClaim` it answered (`context.claims`, a `SparkClaimRule`), and only in
+    // the job that claim was prepared in: `claim`, or the same `send` of this device. Every other message, and so
+    // every DFX login text, is refused.
     const claimJob = bindJob(request, context);
     if (!claimJob.allow) return claimJob;
     if (args.length !== 1) return refuse('invalid-request', 'invalid-args');
-    if (!CLAIM_JOBS.includes(request.job)) return refuse('policy', 'wrong-job');
-    const payload = bytesToHex(sparkProofBytes(args[0]) as Uint8Array);
-    return context.claims?.has(payload) === true ? ALLOW : refuse('policy', 'unknown-claim');
+    if (!SPARK_CLAIM_JOBS.includes(request.job)) return refuse('policy', 'wrong-job');
+    const message = sparkProofBytes(args[0]) as Uint8Array;
+    return context.claims?.allows(request.job, request.jobRef, message) === true
+      ? ALLOW
+      : refuse('policy', 'unknown-claim');
   }
 
   const bound = bindJob(request, context);
@@ -264,7 +261,10 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
     case 'signAuthenticationChallenge':
       return job === 'session' ? ALLOW : refuse('policy', 'wrong-job');
     case 'prepareClaim':
-      return CLAIM_JOBS.includes(job) ? ALLOW : refuse('policy', 'wrong-job');
+      // `claim`, and a `send` of this device, whose leaf swap with the SSP ends with the claim of the leaves that
+      // come back (wallet-api, sync service, `transferPackage`). A claim only ever brings leaves under the wallet's
+      // own keys.
+      return SPARK_CLAIM_JOBS.includes(job) ? ALLOW : refuse('policy', 'wrong-job');
     case 'prepareLightningReceive':
       return receiveOf(request, context, 'bolt11');
     case 'signSparkInvoice': {

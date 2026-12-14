@@ -7,7 +7,7 @@ import {
   SPARK_SIGN_JOBS,
 } from '../../spark/device/spark-sign-policy';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
-import { hexToBytes, utf8ToBytes } from '../../util/bytes';
+import { bytesToHex, hexToBytes, utf8ToBytes } from '../../util/bytes';
 import { OTHER_IDENTITY } from './fake-signers';
 
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
@@ -369,7 +369,11 @@ describe('Spark sign policy: no sign request yields an identity proof', () => {
 
 describe('Spark sign policy: signMessage signs only a claim signing payload of this device', () => {
   const PAYLOAD = new Uint8Array([9, 8, 7, 6]);
-  const claims = new Set(['09080706']);
+  // The policy's own part of the rule, with open claims that match by bytes alone. The rule as a whole, with the job
+  // a claim was prepared in, is tested in `spark-claim-rule.test.ts`.
+  const claims = {
+    allows: (_job: string, _ref: string | null, message: Uint8Array) => bytesToHex(message) === '09080706',
+  };
   const withClaims: SparkSignContext = { ...context, claims };
 
   it.each(['claim', 'send'] as const)('signs a payload the device built itself in job %s', (job) => {
@@ -397,9 +401,9 @@ describe('Spark sign policy: signMessage signs only a claim signing payload of t
     );
     expect(decideSignRequest(request('claim', 'signMessage', [new Uint8Array()]), withClaims)).toEqual(unknown);
     expect(decideSignRequest(request('claim', 'signMessage', [PAYLOAD]), context)).toEqual(unknown);
-    expect(decideSignRequest(request('send', 'signMessage', [PAYLOAD]), { ...context, claims: new Set() })).toEqual(
-      unknown,
-    );
+    expect(
+      decideSignRequest(request('send', 'signMessage', [PAYLOAD]), { ...context, claims: { allows: () => false } }),
+    ).toEqual(unknown);
   });
 
   it('refuses a DFX login text and an identity proof even in the claim job', () => {
@@ -412,7 +416,7 @@ describe('Spark sign policy: signMessage signs only a claim signing payload of t
     });
     const proof = utf8ToBytes('DFX wallet: prove Spark identity\npurpose: session');
     expect(
-      decideSignRequest(request('claim', 'signMessage', [proof]), { ...context, claims: { has: () => true } }),
+      decideSignRequest(request('claim', 'signMessage', [proof]), { ...context, claims: { allows: () => true } }),
     ).toMatchObject({
       allow: false,
       reason: 'identity-proof',

@@ -178,11 +178,9 @@ seed, and only as ciphertext (section "Imported seeds").
   `prepareTransfer` only as a leaf swap whose receiver is the pinned SSP identity, and `signFrost` and
   `signLeafRefundSpend` only inside one of these jobs (a `receive` or `send` job must be one of this device).
   Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. `signMessage` signs one message only: the
-  signing payload of a claim package. SDK 0.28.3 ends every claim of a transfer with that signature (`tag || tag ||
-  transfer id || key tweak packages`, each part with its length), so without it nothing is received. The device does
-  not read the message it is given: it builds the payload itself from the `prepareClaim` request and its own answer
-  (`sparkClaimSigningPayload`) and signs a `signMessage` only when its bytes are exactly that, once per answer, in the
-  job `claim` or a `send` of this device; every other message, and so every DFX login text, is refused. It always
+  claim message the device built itself, once, in the job the claim was prepared in; every other message, and so
+  every DFX login text, is refused. The rule with the format of the message is its own section,
+  [Claim signature rule](#claim-signature-rule). It always
   refuses the static-deposit methods (`getStaticDepositPublicKey`,
   `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refunds: they would reveal the deposit secret),
   watchtower recovery and token methods, and every call of the Breez signer (its allow-list of derivation paths is
@@ -345,6 +343,88 @@ const result = await spark.send(
 if (!result.final) await spark.followSend(result.send.id); // `unknown` and `pending` are never paid again
 await spark.disconnect();
 ```
+
+### Claim signature rule
+
+Owner decision of 2026-12-14, binding: **the device signs only the claim message it built itself, and rejects
+everything else.** This section and one test file, `src/__tests__/spark/spark-claim-rule.test.ts`, are the whole rule;
+the code is `SparkClaimRule` (`src/spark/device/spark-claim-rule.ts`), `sparkClaimSigningPayload`
+(`spark-claim-payload.ts`), the `signMessage` branch of `decideSignRequest` (`spark-sign-policy.ts`) and `handle` of
+`SparkDeviceSession`.
+
+**Why a rule.** `signMessage` signs given bytes with the Spark identity key (ECDSA over SHA-256). It is the one
+signer call that could sign anything: a login text, a statement, a message for another service. Breez SDK Spark 0.28.3
+needs it for exactly one thing: it ends every claim of a transfer with a signature over the signing payload of the
+claim package, which the operators check. Without that signature nothing is received.
+
+**The rule.** The device never reads the message of a sign request.
+
+1. When the device has answered a `prepareClaim` (allowed only in the job `claim`, and in a `send` this device
+   started: the leaf swap of a send ends with the claim of the leaves that come back), it builds the message of that
+   claim itself, from the request it answered and from its own answer, and keeps it as an *open claim* together with
+   the job it was prepared in.
+2. A `signMessage` is signed only when all of this holds, and is refused with `policy` otherwise:
+   - its bytes are an open claim: equal in every byte and in length, nothing before, between or after;
+   - it comes in the job the claim was prepared in: `claim` (which has no reference), or the same send (`send` with
+     the id of that send, which must be a send of this device);
+   - the call has exactly one argument, and it is bytes.
+3. Once per claim: the open claim is used up before the signer is called. The same message again is refused, also
+   when the signer failed or the answer with the signature did not reach wallet-api; a new signature needs a new
+   `prepareClaim` answered by the device.
+
+**The message**, every field in order; every length is 8 bytes, big-endian:
+
+| #   | Field             | Bytes       | Source                                                                        |
+| --- | ----------------- | ----------- | ----------------------------------------------------------------------------- |
+| 1   | tag               | 32          | constant: SHA-256 of the words `spark`, `claim`, `signing payload`, each with its length before it (`2c808446…b808de`) |
+| 2   | tag               | 32          | the same constant again                                                       |
+| 3   | length of field 4 | 8           | 16                                                                            |
+| 4   | transfer id       | 16          | `transferId` of the `prepareClaim` request the device answered, a lower-case UUID, as its 16 bytes |
+| 5   | length of field 6 | 8           | 8                                                                             |
+| 6   | operator count    | 8           | number of `operatorPackages` in the device's own answer (at least 1)          |
+|     |                   |             | then fields 7 to 10 once per operator, sorted by field 8                      |
+| 7   | length of field 8 | 8           | 64                                                                            |
+| 8   | operator id       | 64          | `operatorIdentifier.bytes` of the answer (32 bytes, each operator once) as lower-case hex text |
+| 9   | length of field 10 | 8          | length of the package                                                         |
+| 10  | encrypted package | as answered | `encryptedPackage` of the answer                                              |
+
+A request or answer of another shape (no UUID, no package, an identifier that is not 32 bytes, an operator twice,
+values that are no bytes) gives no message and opens no claim. The message carries no amount and no network of its
+own: the amount of a claim is in its leaves, and other leaves give other packages (field 10); open claims belong to
+one `SparkDeviceSession`, which has one network and one signer, and are gone with it. At most
+`SPARK_MAX_OPEN_CLAIMS` (50) claims are open; the oldest is dropped and then never signed. A `prepareClaim` whose
+answer wallet-api did not take (413) opens none. Independent of this rule, no `signMessage` ever signs bytes that
+contain the title of the identity proof.
+
+**The tests** (`spark-claim-rule.test.ts`) run the real session, policy and rule; only wallet-api and the SDK's signer
+are fakes, and the expected message is built in the test with Node's own primitives. They cover: the message of a
+real claim recorded from SDK 0.28.3; every field changed in turn, left out, or with another length; another transfer
+id; another amount (the packages of other leaves); operators in another order, one missing, one more; an extra field,
+a trailing byte, the message twice, every proper prefix of the message and the message with more bytes after it; a
+second use; the message of another claim; the claim of one job in another job, of one send in another send, in a
+send of another device and in the jobs `session` and `receive`; another session and another network.
+
+Each test must fail when the rule is loosened, not only when it is removed. Measured on this code (the four test
+files of the claim, 351 tests; red tests per loosened version, each applied alone):
+
+| Loosened version                                                                  | Red tests |
+| --------------------------------------------------------------------------------- | --------- |
+| compare only a prefix: the message is the start of an open claim                  | 5    |
+| compare only a prefix: the message starts with an open claim                      | 4    |
+| compare only the first 80 bytes (tags and transfer id)                            | 21    |
+| skip a field of the built message: second tag / transfer id / operator count      | 41 / 42 / 41 |
+| skip a field: operator ids / encrypted packages / length prefixes                 | 42 / 42 / 42 |
+| do not sort the operators                                                         | 2    |
+| allow reuse: the session does not use the claim up / using up does nothing        | 5 / 5 |
+| allow reuse: the claim is used up only after the signer answered                  | 1    |
+| accept any job: the rule does not compare the job / compares only its kind        | 3 / 1 |
+| accept any job: the policy does not check the kind of job / does not bind the job | 6 / 6 |
+| accept any job: all three checks of the job removed together                      | 19    |
+| open a claim in any job                                                           | 1    |
+| accept every `signMessage`                                                        | 48    |
+| open a claim for a `prepareClaim` the device refused                              | 2    |
+
+No loosened version passes all tests.
 
 ### Spark network
 
