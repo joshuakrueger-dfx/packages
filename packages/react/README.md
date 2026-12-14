@@ -31,8 +31,12 @@ await wallet.checkDestination(scannedText); // wallet.destination: checking -> r
 if (wallet.destination.status === 'ready' && wallet.destination.destination.family === 'spark') {
   void wallet.send({ destination: wallet.destination.destination.normalized, amountFiat: { amount: '10.50', currency: 'chf' } });
 }
-// wallet.sending: checking -> preparing -> confirming { prepared } -> signing -> following -> done { result } | failed { code }
+// wallet.sending: checking -> preparing -> confirming { prepared } -> [verifying] -> signing -> following -> done { result } | failed { code }
 wallet.confirmSend(); // or declineSend(), or renewSend() for a current package
+
+// With the option `paymentConfirmation` (PaymentConfirmation of @dfx.swiss/wallet):
+wallet.paymentConfirmation; // { status: loading | ready | changing | failed | unavailable, passkeyBeforePayment, code? }
+void wallet.setPasskeyBeforePayment(true); // from the click on the switch: the passkey is asked
 ```
 
 - **State:** `session`, `balance` (`syncedAt` is how fresh the sats are at wallet-api, `loadedAt` when this screen read
@@ -43,6 +47,18 @@ wallet.confirmSend(); // or declineSend(), or renewSend() for a current package
   amount in fiat `amountFiat` and `rate`. `confirmSend()` lets the device sign exactly these sats. `done` carries
   `result.outcome`: `published`, `failed`, `refused`, `expired`, `unknown` or `pending`. Only `result.mayPayAgain` allows
   a new payment; `unknown` and `pending` must not be paid again, follow them with `followSend(sendId)`.
+- **Passkey before every payment:** an account setting at wallet-api, off by default. Give the hook (or the provider)
+  the option `paymentConfirmation`: any object of the shape `WalletPaymentConfirmationControl` of `@dfx.swiss/core`,
+  in practice the `PaymentConfirmation` of `@dfx.swiss/wallet` the app also gives its `SparkDeviceSession` and
+  `BitcoinSend` (keep one object while the wallet is unlocked). `paymentConfirmation.passkeyBeforePayment` is the
+  stored value, read when the screen starts and again with `loadPaymentConfirmation()`;
+  `setPasskeyBeforePayment(value)` asks the passkey and stores it (`changing`, then `ready`, or `failed` with
+  `passkey-declined` and the old value). Without the option the state is `unavailable`. The payments do not use this
+  state: the session reads the setting itself for each payment. While it is on, a send shows the stage `verifying`
+  (the passkey prompt) between `confirming` and `signing`; a prompt that gives no assertion ends `failed` with
+  `passkey-declined`, nothing is signed, and `retrySend()` starts the same payment again. Browsers may show the
+  prompt only shortly after a click: call `confirmSend()` and `setPasskeyBeforePayment()` directly in the click
+  handler.
 - **Same payment, never twice:** `retrySend()` repeats a failed send with the request id of the failed attempt. Keep
   `sending.clientRequestId` and `sending.sendId` if the payment must survive a reload: `send({ ...request,
   clientRequestId })` takes the same send up again, `followSend(sendId)` follows a signed one.
@@ -55,4 +71,7 @@ wallet.confirmSend(); // or declineSend(), or renewSend() for a current package
 - **Shared state:** `SparkWalletContextProvider` (props: `session` and the options) calls the hook once;
   `useSparkWalletContext()` reads it below. `SparkWalletStore` is the same state without React.
 - **wallet-api calls:** `useWalletApi(sessionToken)` has `checkDestination(request)` (`POST wallet/destination`, switch
-  `destinationCheck` of `getConfig().features`) and `renewSparkSend(id)`.
+  `destinationCheck` of `getConfig().features`) and `renewSparkSend(id)`, and for the setting (switch
+  `paymentConfirmation`) `getPaymentConfirmation()`, `beginPaymentConfirmationSetting()`,
+  `setPaymentConfirmation(request)` and `beginPaymentConfirmation({ kind, paymentId })`; a screen normally needs none
+  of the four, because `PaymentConfirmation` of `@dfx.swiss/wallet` makes these calls.

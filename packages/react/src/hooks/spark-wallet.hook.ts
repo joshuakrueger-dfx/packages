@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import type { SparkWalletSession } from '../definitions/spark-wallet';
+import type { SparkWalletSession, WalletPaymentConfirmationControl } from '../definitions/spark-wallet';
 import { SparkWalletState, SparkWalletStore } from '../spark-wallet/spark-wallet.store';
 import { useWalletApi } from './wallet-api.hook';
 
@@ -8,6 +8,12 @@ export interface UseSparkWalletOptions {
   sessionToken?: string;
   /** The blockchain id of the Bitcoin routes for the destination check; wallet-api's default is `Bitcoin`. */
   blockchain?: string;
+  /**
+   * Reads and changes the account's setting "passkey before every payment": `PaymentConfirmation` of
+   * `@dfx.swiss/wallet`, the same object the app gives its payments (`SparkDeviceSession`, `BitcoinSend`). Keep one
+   * object while the wallet is unlocked: a new one starts the wallet state anew.
+   */
+  paymentConfirmation?: WalletPaymentConfirmationControl;
   /** How often balance and payments are read again while the session runs; 0 switches it off. */
   refreshMs?: number;
   /** How many payments are read. */
@@ -16,8 +22,9 @@ export interface UseSparkWalletOptions {
 
 /**
  * What a Spark wallet screen shows and does. The state: `session` (status and stop reason), `balance` (sats and how
- * fresh they are), `payments`, `receiving`, `destination` and `sending`. The actions change that state; none of them
- * throws, a failure is a state with a `code` the app translates.
+ * fresh they are), `payments`, `receiving`, `destination`, `sending` and `paymentConfirmation` (the setting "passkey
+ * before every payment"). The actions change that state; none of them throws, a failure is a state with a `code` the
+ * app translates.
  */
 export interface SparkWalletInterface extends SparkWalletState {
   /** Reads balance and payments again. */
@@ -30,7 +37,8 @@ export interface SparkWalletInterface extends SparkWalletState {
   resetDestination: () => void;
   /**
    * Starts a payment: `sending` goes `checking`, `preparing`, `confirming` (show `prepared`, then `confirmSend`,
-   * `declineSend` or `renewSend`), `signing`, `following`, and ends `done` (with the final status) or `failed`.
+   * `declineSend` or `renewSend`), `verifying` (the passkey prompt, only while "passkey before every payment" is on),
+   * `signing`, `following`, and ends `done` (with the final status) or `failed`.
    */
   send: SparkWalletStore['send'];
   confirmSend: () => void;
@@ -42,6 +50,10 @@ export interface SparkWalletInterface extends SparkWalletState {
   /** Follows a send by its id to its end, for example after a reload. */
   followSend: (sendId: string) => Promise<void>;
   resetSend: () => void;
+  /** Reads the setting "passkey before every payment" again; it is read once when the screen starts. */
+  loadPaymentConfirmation: () => Promise<void>;
+  /** Switches the setting on or off; the passkey is asked, so call it directly from the user's click. */
+  setPasskeyBeforePayment: (passkeyBeforePayment: boolean) => Promise<void>;
 }
 
 /**
@@ -57,7 +69,7 @@ export function useSparkWallet(
   session: SparkWalletSession | undefined,
   options: UseSparkWalletOptions = {},
 ): SparkWalletInterface {
-  const { sessionToken, blockchain, refreshMs, paymentsLimit } = options;
+  const { sessionToken, blockchain, paymentConfirmation, refreshMs, paymentsLimit } = options;
   const { checkDestination } = useWalletApi(sessionToken);
   // The store lives as long as the session; a new wallet token must not restart it.
   const check = useRef(checkDestination);
@@ -69,10 +81,11 @@ export function useSparkWallet(
         session,
         checkDestination: (request) => check.current(request),
         blockchain,
+        paymentConfirmation,
         refreshMs,
         paymentsLimit,
       }),
-    [session, blockchain, refreshMs, paymentsLimit],
+    [session, blockchain, paymentConfirmation, refreshMs, paymentsLimit],
   );
 
   useEffect(() => {
@@ -97,6 +110,8 @@ export function useSparkWallet(
       retrySend: store.retrySend,
       followSend: store.followSend,
       resetSend: store.resetSend,
+      loadPaymentConfirmation: store.loadPaymentConfirmation,
+      setPasskeyBeforePayment: store.setPasskeyBeforePayment,
     }),
     [state, store],
   );

@@ -116,6 +116,25 @@ describe('useSparkWallet', () => {
     unmount();
   });
 
+  it('shows the setting "passkey before every payment" and switches it through the control it was given', async () => {
+    const { session } = fakeSession();
+    const control = { setting: jest.fn(async () => false), change: jest.fn(async (value: boolean) => value) };
+    const wallet = useSparkWallet(session, { paymentConfirmation: control, refreshMs: 0 });
+    expect(wallet.paymentConfirmation).toEqual({ status: 'loading', passkeyBeforePayment: null });
+    const unmount = mount();
+    expect(control.setting).toHaveBeenCalledTimes(1);
+
+    await wallet.setPasskeyBeforePayment(true);
+    expect(control.change).toHaveBeenCalledWith(true);
+    await wallet.loadPaymentConfirmation();
+    expect(control.setting).toHaveBeenCalledTimes(2);
+    unmount();
+
+    // Without a control the setting is unavailable and the actions do nothing.
+    const bare = useSparkWallet(session);
+    expect(bare.paymentConfirmation).toEqual({ status: 'unavailable', passkeyBeforePayment: null });
+  });
+
   it('works without a session and without options: every action ends in a failed state', async () => {
     const wallet = useSparkWallet(undefined);
     const unmount = mount();
