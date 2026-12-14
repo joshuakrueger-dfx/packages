@@ -34,7 +34,9 @@ import {
   operatorLoginChallenge,
   serverProofMessage,
   sspLoginChallenge,
+  transferLeaf,
 } from './fake-signers';
+import { SparkLeafRule } from '../../spark/device/spark-leaf-rule';
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { checkSparkClaimRequest } from '../../spark/device/spark-operators';
 
@@ -300,9 +302,16 @@ describe('device signer with the real Breez SDK Spark', () => {
     };
     // The same arguments pass the device's policy (`adaptorV2` is the field SDK 0.28.3 requires in every job), except
     // a version 2 adaptor signature: the real signer can make one, the policy refuses it (no flow of this stage does).
-    expect(
-      decideSignRequest({ job: 'claim', jobRef: null, signer: 'spark', method: 'signFrost', args: [[job]] }, context),
-    ).toEqual(job.adaptorV2 ? { allow: false, code: 'policy', reason: 'adaptor-v2' } : { allow: true });
+    // The leaf is one of a leaf swap the device answered in this job: only then it signs for it, also with an adaptor.
+    const leaves = new SparkLeafRule();
+    leaves.answered('claim', null, 'prepareTransfer', { leaves: [transferLeaf('leaf')] });
+    const frost = { job: 'claim', jobRef: null, signer: 'spark', method: 'signFrost', args: [[job]] };
+    expect(decideSignRequest(frost, { ...context, leaves })).toEqual(
+      job.adaptorV2 ? { allow: false, code: 'policy', reason: 'adaptor-v2' } : { allow: true },
+    );
+    if (!job.adaptorV2) {
+      expect(decideSignRequest(frost, context)).toEqual({ allow: false, code: 'policy', reason: 'unknown-leaf' });
+    }
 
     const shares = (await signer.call('spark', 'signFrost', [[job]])) as Record<string, unknown>[];
     expect(shares).toHaveLength(1);

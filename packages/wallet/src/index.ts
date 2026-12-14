@@ -356,6 +356,13 @@ export {
 } from './spark/device/spark-login-challenge';
 export type { SparkLoginChallenge, SparkLoginChallengeRefusal } from './spark/device/spark-login-challenge';
 export { SPARK_CLAIM_JOBS, SPARK_MAX_OPEN_CLAIMS, SparkClaimRule } from './spark/device/spark-claim-rule';
+export {
+  SPARK_MAX_JOB_LEAVES,
+  SPARK_MAX_LEAF_JOBS,
+  SparkLeafRule,
+  sparkClaimLeafIds,
+  sparkTransferLeafIds,
+} from './spark/device/spark-leaf-rule';
 export { SPARK_MAX_ANSWER_BYTES, sparkClaimSigningPayload } from './spark/device/spark-claim-payload';
 export { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark/device/spark-operators';
 export type { SparkOperatorMismatch } from './spark/device/spark-operators';

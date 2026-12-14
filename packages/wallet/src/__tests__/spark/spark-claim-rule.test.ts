@@ -62,6 +62,7 @@ import {
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 import { KeyRing } from '../../derivation/keyring';
+import { SPARK_DEFER_MS } from '../../spark/device/spark-device-session';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 
@@ -740,6 +741,91 @@ describe('Claim signature rule: one open message per transfer', () => {
     await session.disconnect();
   });
 
+  /** A `prepareClaim` for the transfer of `CLAIM` that the device does not answer with a claim package. */
+  const later: [string, Partial<WalletSparkSignRequest>, string, boolean][] = [
+    [
+      'names another threshold than the pinned one',
+      { request: { args: [claimRequest(CLAIM.transferId, { threshold: 1 })] } },
+      'policy',
+      false,
+    ],
+    [
+      'comes in the job session',
+      { job: 'session', request: { args: [claimRequest(CLAIM.transferId)] } },
+      'policy',
+      false,
+    ],
+    [
+      'comes in a send of another device',
+      { job: 'send', jobRef: 's-other', request: { args: [claimRequest(CLAIM.transferId)] } },
+      'policy',
+      false,
+    ],
+    [
+      'has no leaves',
+      { request: { args: [claimRequest(CLAIM.transferId, { leaves: [] })] } },
+      'invalid-request',
+      false,
+    ],
+    [
+      'has no time left to be signed',
+      { request: { args: [claimRequest(CLAIM.transferId)] }, expiresAt: new Date(NOW + 1_000).toISOString() },
+      'invalid-request',
+      false,
+    ],
+    ['fails in the signer', { request: { args: [claimRequest(CLAIM.transferId)] } }, 'invalid-request', true],
+  ];
+
+  it.each(later)(
+    'closes the open message when a later prepareClaim of the transfer %s',
+    async (_label, change, code, signerFails) => {
+      const { api, signers, prepareClaim, deliver, signMessage, signedMessages, session } = await start([
+        CLAIM,
+        OTHER_TRANSFER,
+      ]);
+      await prepareClaim(CLAIM);
+      await prepareClaim(OTHER_TRANSFER);
+      if (signerFails) signers.sparkSigner.prepareClaim.mockRejectedValueOnce(new Error('the signer failed'));
+      const request = signRequest({ method: 'prepareClaim', ...change });
+      await deliver([request]);
+      expect(api.sparkRefuseSignRequest).toHaveBeenCalledWith(request.id, { code }, 'tok');
+
+      // The older message of that transfer is closed with the request; the claim of another transfer stays open.
+      expect(await signMessage(reference(CLAIM))).toBe(REFUSED);
+      expect(await signMessage(reference(OTHER_TRANSFER))).toBe('signed');
+      expect(signedMessages()).toEqual([reference(OTHER_TRANSFER).toString('hex')]);
+      await session.disconnect();
+    },
+  );
+
+  it('keeps the open message while a prepareClaim of the transfer is held back and not decided yet', async () => {
+    const { api, session, prepareClaim, deliver, signMessage, signedMessages } = await start();
+    await prepareClaim(CLAIM);
+    // This device is creating a send: a request of a send it does not know yet is held back, not refused.
+    api.sparkCreateSend.mockReturnValue(new Promise(() => undefined));
+    void session
+      .send(
+        { destination: RECEIVER.address, amountSats: 1000, clientRequestId: '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f09' },
+        () => true,
+      )
+      .catch(() => undefined);
+    await flush();
+    const held = signRequest({
+      job: 'send',
+      jobRef: 's-new',
+      method: 'prepareClaim',
+      request: { args: [claimRequest(CLAIM.transferId)] },
+    });
+    await deliver([held]);
+    expect(api.sparkRefuseSignRequest).not.toHaveBeenCalled();
+    expect(api.sparkAnswerSignRequest.mock.calls.map(([id]) => id)).not.toContain(held.id);
+    await jest.advanceTimersByTimeAsync(SPARK_DEFER_MS);
+
+    expect(await signMessage(reference(CLAIM))).toBe('signed');
+    expect(signedMessages()).toEqual([reference(CLAIM).toString('hex')]);
+    await session.disconnect();
+  });
+
   it('opens a new message when the SDK tries a claim again after its signature (a retry prepares anew)', async () => {
     // SDK 0.28.3 retries a failed claim up to five times, and every attempt calls prepareClaim and signMessage.
     const { signers, prepareClaim, signMessage, signedMessages, session } = await start();
@@ -976,6 +1062,8 @@ describe('Claim signature rule: open claims end with the signer, the key ring an
       prepare,
       sign,
       signedBy,
+      prepareClaimOf: (mnemonic: string) =>
+        (byMnemonic.get(mnemonic) as ReturnType<typeof fakeSigners>).sparkSigner.prepareClaim,
       failRound: async (error: unknown) => {
         await flush();
         (waiting.pop() as { reject: (error: unknown) => void }).reject(error);
@@ -1009,6 +1097,33 @@ describe('Claim signature rule: open claims end with the signer, the key ring an
     await session.connect(katKeys());
     await flush();
 
+    expect(await sign()).toBe(REFUSED);
+    expect(signedBy(KAT_MNEMONIC)).toBe(0);
+    await session.disconnect();
+  });
+
+  it('opens no claim for a prepareClaim that was in flight when the signer was closed', async () => {
+    // The claim is opened only after the check that the signer is still the session's: an answer that arrives after
+    // a disconnect must not land in the rule of the session that was started meanwhile.
+    const { session, deliver, sign, signedBy, api, prepareClaimOf } = await lifecycle();
+    await session.connect(katKeys());
+    await flush();
+    let answer!: (value: unknown) => void;
+    const inFlight = prepareClaimOf(KAT_MNEMONIC);
+    inFlight.mockClear();
+    inFlight.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    const request = signRequest({ method: 'prepareClaim', request: { args: [claimRequest(CLAIM.transferId)] } });
+    await deliver([request]);
+    expect(inFlight).toHaveBeenCalledTimes(1);
+
+    await session.disconnect();
+    await session.connect(katKeys());
+    await flush();
+    answer(answerOf(CLAIM));
+    await flush();
+
+    // Not answered, and not open in the new session.
+    expect(api.sparkAnswerSignRequest.mock.calls.map(([id]) => id)).not.toContain(request.id);
     expect(await sign()).toBe(REFUSED);
     expect(signedBy(KAT_MNEMONIC)).toBe(0);
     await session.disconnect();

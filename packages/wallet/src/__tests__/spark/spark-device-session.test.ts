@@ -14,6 +14,7 @@ import { SparkSdkUnavailableError } from '../../spark/loader';
 import { WalletError } from '../../util/errors';
 import {
   apiError,
+  claimRequest,
   FAKE_ACCOUNT_ID,
   FAKE_CHALLENGE,
   fakeLoader,
@@ -25,11 +26,24 @@ import {
   katLoginChallengeHex,
   OTHER_IDENTITY,
   OPERATOR_RECIPIENTS,
+  seenLeafRequest,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
+
+/**
+ * A `prepareClaim` request as JSON gives it, whose `operatorRecipients` and `threshold` are not its own: they stand
+ * under the key `__proto__`. Copied key by key into a plain object, they would become its prototype, and the check
+ * of the pinned operators would pass on fields the request inherits.
+ */
+const PROTO_CLAIM: unknown = (() => {
+  const { operatorRecipients, threshold, ...own } = claimRequest('01a26576-a3f9-7f03-8dc2-a1264c16aaad');
+  return JSON.parse(
+    `{"__proto__": ${JSON.stringify({ operatorRecipients, threshold })}, ${JSON.stringify(own).slice(1)}`,
+  );
+})();
 
 type Deferred<T> = { promise: Promise<T>; resolve(value: T): void; reject(error: unknown): void };
 
@@ -211,6 +225,16 @@ describe('SparkDeviceSession: loop', () => {
     ['arguments that are not a list', { request: { args: {} } }, 'invalid-request'],
     ['broken tagged bytes', { request: { args: [{ $bytes: 'XYZ' }] } }, 'invalid-request'],
     [
+      'an argument with a __proto__ key',
+      { request: { args: [JSON.parse('{"__proto__": {"a": 1}}')] } },
+      'invalid-request',
+    ],
+    [
+      'a claim whose operators and threshold come through __proto__',
+      { job: 'claim', method: 'prepareClaim', request: { args: [PROTO_CLAIM] } },
+      'invalid-request',
+    ],
+    [
       'a receive this device did not start',
       {
         job: 'receive',
@@ -243,6 +267,9 @@ describe('SparkDeviceSession: loop', () => {
   ])('refuses as invalid-request when %s', async (_label, prepare) => {
     const { api, signers, poll } = await start();
     prepare(signers);
+    // The claim that brought the leaf: the device signs FROST jobs only for leaves of a request it answered.
+    await poll.respond([signRequest({ job: 'claim', method: 'prepareClaim', request: seenLeafRequest('leaf') })]);
+    api.sparkAnswerSignRequest.mockClear();
     const jobs = [{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, sighash: [1], adaptorV2: false }];
     const request = signRequest({ job: 'claim', method: 'signFrost', request: { args: [jobs] } });
     await poll.respond([request]);
@@ -396,6 +423,8 @@ describe('SparkDeviceSession: loop', () => {
     const { api, signers, poll, session } = await start();
     const pending = deferred<unknown>();
     signers.sparkSigner.signFrost.mockReturnValue(pending.promise);
+    await poll.respond([signRequest({ job: 'claim', method: 'prepareClaim', request: seenLeafRequest('leaf') })]);
+    api.sparkAnswerSignRequest.mockClear();
     await poll.respond([
       signRequest({
         job: 'claim',

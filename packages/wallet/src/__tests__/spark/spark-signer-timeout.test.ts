@@ -19,6 +19,7 @@ import {
   fakeWalletApi,
   katKeys,
   OPERATOR_RECIPIENTS,
+  seenLeafRequest,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -80,6 +81,9 @@ async function start() {
     (waiting.shift() as (value: { requests: WalletSparkSignRequest[] }) => void)({ requests });
     await flush();
   };
+  // The device has answered a claim that brought the leaf of the FROST jobs below: only then it signs for it.
+  await respond([signRequest({ method: 'prepareClaim', request: seenLeafRequest('leaf') })]);
+  api.sparkAnswerSignRequest.mockClear();
   return { api, signers, session, respond };
 }
 

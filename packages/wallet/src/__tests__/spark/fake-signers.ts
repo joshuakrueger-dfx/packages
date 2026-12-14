@@ -197,6 +197,42 @@ export const OPERATOR_RECIPIENTS = SPARK_NETWORKS.mainnet.operators.operators.ma
 }));
 export const OPERATOR_THRESHOLD = SPARK_NETWORKS.mainnet.operators.threshold;
 
+/** A leaf of a `prepareClaim` request (`ExternalClaimLeafInput`): the leaf `id` comes to this wallet. */
+export function claimLeaf(id: string): Record<string, unknown> {
+  return { nodeId: { id }, senderSignature: [1, 2, 3], leafKeyCiphertext: [4, 5, 6] };
+}
+
+/**
+ * A leaf of a `prepareTransfer` request (`ExternalTransferLeafInput`): the leaf `id` is given away; it is held under
+ * the key derived from `heldUnder`, which SDK 0.28.3 always sets to the id of the leaf.
+ */
+export function transferLeaf(id: string, heldUnder: string = id): Record<string, unknown> {
+  return { nodeId: { id }, newLeafId: { id: `${id}-new` }, signingKey: { derivedFrom: { id: heldUnder } } };
+}
+
+/** A FROST job (`ExternalFrostJob` of SDK 0.28.3) that signs with the key of the leaf `id`. */
+export function frostJob(id: string, change: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    derivation: { type: 'signingLeaf', leafId: { id } },
+    sighash: [1],
+    verifyingKey: [2],
+    operatorCommitments: [],
+    adaptorV2: false,
+    ...change,
+  };
+}
+
+/** The transfer id of {@link seenLeafRequest}. */
+export const SEEN_LEAF_TRANSFER_ID = '01a26576-a3f9-7f03-8dc2-a1264c16ff01';
+
+/**
+ * The `request` of a `prepareClaim` sign request that brings the leaves `ids` to this wallet. A session that has
+ * answered it in a job signs FROST jobs for these leaves in that job (README "FROST rule").
+ */
+export function seenLeafRequest(...ids: string[]): { args: unknown[] } {
+  return { args: [claimRequest(SEEN_LEAF_TRANSFER_ID, { leaves: ids.map(claimLeaf) })] };
+}
+
 /** A `prepareClaim` request (`ExternalPrepareClaimRequest`) for `transferId` that the device answers. */
 export function claimRequest(transferId: string, change: Record<string, unknown> = {}): Record<string, unknown> {
   return {

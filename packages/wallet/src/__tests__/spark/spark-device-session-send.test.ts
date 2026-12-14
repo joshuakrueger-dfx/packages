@@ -33,6 +33,7 @@ import {
   fakeWalletApi,
   katKeys,
   OPERATOR_RECIPIENTS,
+  transferLeaf,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -58,7 +59,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
     prepareTransfer: {
       transferId: 't',
       receiverPublicKey: RECEIVER_KEY,
-      leaves: [],
+      leaves: [transferLeaf('leaf')],
       operatorRecipients: OPERATOR_RECIPIENTS,
       threshold: 2,
     },
@@ -117,7 +118,7 @@ function invoiceRow(status = 'prepared', change: Partial<Row> = {}): Row {
       prepareTransfer: {
         transferId: 't',
         receiverPublicKey: SSP,
-        leaves: [],
+        leaves: [transferLeaf('leaf')],
         operatorRecipients: OPERATOR_RECIPIENTS,
         threshold: 2,
       },
