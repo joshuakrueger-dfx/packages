@@ -672,6 +672,32 @@ describe('SparkWalletStore: send', () => {
     });
   });
 
+  it('sends an amount in sats without a maximum: the session gets the request as it is and the screen shows the total', async () => {
+    const fake = setup();
+    const { store, session } = fake;
+    store.start();
+    await flush();
+    const driven = drivenSend(fake);
+    const request: SparkWalletSendRequest = { destination: 'spark1example', amountSats: 1000 };
+
+    const sending = store.send(request);
+    expect(session.send).toHaveBeenCalledWith(request, expect.any(Function), expect.any(Object));
+    expect(session.send.mock.calls[0][0]).not.toHaveProperty('maxTotalSats');
+
+    driven.progress('confirming', 's-1');
+    const prepared = { ...PREPARED, amountSat: 1000, feeSat: 5, totalSat: 1005, amountFiat: null, rate: null };
+    const decision = driven.ask(prepared);
+    expect(store.getSnapshot().sending).toMatchObject({
+      stage: 'confirming',
+      prepared: { amountSat: 1000, feeSat: 5, totalSat: 1005 },
+    });
+    store.confirmSend();
+    await expect(decision).resolves.toBe(true);
+    driven.finish();
+    await sending;
+    store.dispose();
+  });
+
   it('repeats a failed send as the same payment intent, with the request id of the failed attempt', async () => {
     const fake = setup();
     const { store, session } = fake;
