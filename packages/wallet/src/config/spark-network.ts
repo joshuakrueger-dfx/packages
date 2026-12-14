@@ -95,3 +95,56 @@ export function sparkNetworkOfAddress(address: unknown): SparkNetwork | undefine
   const lower = address.toLowerCase();
   return SPARK_NETWORK_NAMES.find((network) => lower.startsWith(`${SPARK_NETWORKS[network].addressHrp}1`));
 }
+
+/**
+ * The only environment in which a build takes the SSP of a Spark network from wallet-api: a local run (`loc`), where
+ * a full-stack test runs operators and an SSP of its own. Everywhere else the pin of {@link SPARK_NETWORKS} stands and
+ * a server that names an SSP is refused.
+ */
+export const SPARK_LOCAL_SSP_ENV: WalletEnv = 'loc';
+
+const COMPRESSED_PUBLIC_KEY = /^0[23][0-9a-f]{64}$/;
+
+/**
+ * The SSP identity of a local Spark network, checked for this build: `undefined` without one (the pin of the network
+ * applies). A key is accepted only when the build's environment is `loc` and the network is `regtest`; in every other
+ * environment, on mainnet, and without an environment it throws `network-not-allowed`, and anything but a compressed
+ * public key in lower-case hex throws `invalid-network`. So no server can move the SSP a DEV, STG or PRD build signs
+ * Lightning transfers to.
+ */
+export function checkSparkLocalSsp(
+  identityPublicKey: unknown,
+  network: SparkNetwork,
+  gate?: SparkNetworkGate,
+): string | undefined {
+  if (identityPublicKey === undefined) return undefined;
+  if (gate?.env !== SPARK_LOCAL_SSP_ENV || network !== 'regtest') {
+    throw new WalletError(
+      'network-not-allowed',
+      `An SSP named by the server is accepted only on regtest in environment ${SPARK_LOCAL_SSP_ENV}`,
+    );
+  }
+  if (typeof identityPublicKey !== 'string' || !COMPRESSED_PUBLIC_KEY.test(identityPublicKey)) {
+    throw new WalletError('invalid-network', 'The SSP identity is no compressed public key in lower-case hex');
+  }
+  return identityPublicKey;
+}
+
+/**
+ * The SSP of the local Spark network of wallet-api's `GET /v1/wallet/config` (`sparkLocalSsp`), checked for this
+ * build: pass the answer and the environment, and give the result to `SparkDeviceSession` as
+ * `localSspIdentityPublicKey`. A config without the field (every deployed wallet-api) answers `undefined`; a config
+ * with it throws `network-not-allowed` unless the build is a local one on regtest (see {@link checkSparkLocalSsp}),
+ * and `invalid-network` for a malformed field.
+ */
+export function sparkLocalSspOf(
+  config: { sparkNetwork?: unknown; sparkLocalSsp?: unknown } | undefined,
+  gate?: SparkNetworkGate,
+): string | undefined {
+  const named = config?.sparkLocalSsp;
+  if (named === undefined) return undefined;
+  const network = checkSparkNetwork(config?.sparkNetwork, gate);
+  const key =
+    typeof named === 'object' && named !== null ? (named as { identityPublicKey?: unknown }).identityPublicKey : null;
+  return checkSparkLocalSsp(key === undefined ? null : key, network, gate);
+}

@@ -26,6 +26,9 @@ export {
   checkSparkNetwork,
   sparkNetworkOf,
   sparkNetworkOfAddress,
+  SPARK_LOCAL_SSP_ENV,
+  checkSparkLocalSsp,
+  sparkLocalSspOf,
 } from './config/spark-network';
 export type { SparkNetworkParams, SparkNetworkGate } from './config/spark-network';
 
