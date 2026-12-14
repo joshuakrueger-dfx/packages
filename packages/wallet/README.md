@@ -220,6 +220,18 @@ seed, and only as ciphertext (section "Imported seeds").
   send fails with `spark-signer-timeout`, is closed with `invalid-request`, and a late signature is not posted), the
   identity proof of the session start and the identity check when the signer opens (both are tried again with the
   usual back-off).
+- **An answer that is too large is posted once (owner decision of 2026-12-14):** wallet-api answers 413
+  `SparkAnswerTooLarge` when the answer of a sign request or the signature of a send is too large (a proxy in front
+  of it answers 413 without that code; `isSparkAnswerTooLarge` reads both). It stored nothing, and the same bytes
+  never fit, so the device never posts them a second time:
+  - a sign request is refused once instead (`invalid-request`; the `signRequest` event carries
+    `reason: 'answer-too-large'`), so that the job waiting for it ends now and not at its expiry. The session keeps
+    running: no back-off, no new session start. If that refusal does not arrive, only the refusal is sent again when
+    the request is handed out again; the signer is not called and the answer not posted. A `prepareClaim` whose
+    answer was too large allows no `signMessage`;
+  - a send throws `SparkSendTooLargeError` (code `spark-send-too-large`, with `sendId`), the code an app shows. The
+    send is closed with `POST send/:id/refusal` (`invalid-request`) and the device signs nothing more for it;
+    repeating the payment intent finds it refused. It is not renewed.
 - **Wire format:** SDK values travel as JSON; a `Uint8Array` is `{ "$bytes": "<lower-case hex>" }`, a `bigint`
   `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`).
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and

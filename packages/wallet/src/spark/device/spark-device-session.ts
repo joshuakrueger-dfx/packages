@@ -107,6 +107,11 @@ export interface SparkSignOutcome {
   method: string;
   outcome: 'signed' | 'refused';
   code?: WalletSparkRefusalCode;
+  /**
+   * `answer-too-large`: the device signed, but wallet-api did not take the answer (413 `SparkAnswerTooLarge`). The
+   * answer was posted once, the request then refused (`invalid-request`) so that the job waiting for it ends.
+   */
+  reason?: 'answer-too-large';
 }
 
 export interface SparkDeviceSessionEvents {
@@ -289,6 +294,25 @@ function isLostAnswer(error: unknown): boolean {
 }
 
 /**
+ * wallet-api did not take the body because it is too large (413, `SparkAnswerTooLarge`; a proxy in front of it
+ * answers 413 without that code). It stored nothing, and the same bytes will never fit: posting them again is
+ * pointless, so an answer or a signature that gets this is never posted a second time.
+ */
+export function isSparkAnswerTooLarge(error: unknown): boolean {
+  return (error as { statusCode?: unknown } | null)?.statusCode === 413 || codeOf(error) === 'SparkAnswerTooLarge';
+}
+
+/**
+ * The signature of a send was too large for wallet-api (413). Nothing was stored there; the send is closed as
+ * refused and this device signs nothing more for it. The same payment cannot be made by repeating it.
+ */
+export class SparkSendTooLargeError extends WalletError {
+  constructor(readonly sendId: string) {
+    super('spark-send-too-large', 'The signed send is too large for wallet-api');
+  }
+}
+
+/**
  * The device's Spark session (wallet-api docs/spark-spike.md, step S3). The Breez SDK runs in the sync service of
  * wallet-api; this device only signs, and talks only to wallet-api. The session works on one Spark network
  * (`options.network`, default mainnet) and refuses destinations, packages and SSP identities of the other one.
@@ -315,6 +339,8 @@ export class SparkDeviceSession implements SparkWalletSession {
   private readonly confirmedSends = new Map<string, true>();
   /** Claim signing payloads (hex) of the `prepareClaim` answers of this session that are not signed yet. */
   private readonly claims = new Map<string, true>();
+  /** Sign requests whose answer wallet-api refused as too large (413) and whose refusal has not arrived yet. */
+  private readonly tooLarge = new Map<string, true>();
 
   /** The Spark network of this session, checked against the environment of the build. */
   readonly network: SparkNetwork;
@@ -614,6 +640,11 @@ export class SparkDeviceSession implements SparkWalletSession {
               // wallet-api did not take the signature: the package ran out on the way. Nothing is signed there.
               signedTransfer = false;
               runOut = true;
+            } else if (isSparkAnswerTooLarge(error)) {
+              // wallet-api did not take the signature and never will: it is not posted again. The send is closed
+              // (refused below) and ends with its own code.
+              signedTransfer = false;
+              throw new SparkSendTooLargeError(row.id);
             } else if (isPaymentConfirmationRequired(error)) {
               // The setting is on and this request carried no assertion: it was switched on meanwhile. wallet-api
               // stored nothing. The passkey is asked once and the same signature posted once more; never a loop.
@@ -895,6 +926,12 @@ export class SparkDeviceSession implements SparkWalletSession {
   /** Decides, signs or refuses one request. Returns `true` when it was held back for a request being created. */
   private async handle(request: WalletSparkSignRequest, signer: SparkDeviceSigner): Promise<boolean> {
     if (Date.parse(request.expiresAt) <= this.now()) return false; // wallet-api refuses a late answer anyway
+    // Its answer was too large before and the refusal did not arrive: only the refusal is sent again, never a second
+    // signature or answer.
+    if (this.tooLarge.has(request.id)) {
+      await this.answer(request, { refuse: 'invalid-request', reason: 'answer-too-large' });
+      return false;
+    }
     const envelope = request.request;
     let args: unknown;
     try {
@@ -931,8 +968,9 @@ export class SparkDeviceSession implements SparkWalletSession {
       return false;
     }
     let answer: unknown;
+    let result: unknown;
     try {
-      const result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
+      result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
       this.trackClaim(request.method, args as unknown[], result);
       answer = encodeSparkJson(result);
@@ -944,8 +982,25 @@ export class SparkDeviceSession implements SparkWalletSession {
       await this.answer(request, { refuse: 'invalid-request' });
       return false;
     }
-    await this.answer(request, { answer });
+    try {
+      await this.answer(request, { answer });
+    } catch (error) {
+      if (!isSparkAnswerTooLarge(error)) throw error;
+      // 413: wallet-api took nothing and the same answer will never fit. It is posted exactly once: the request is
+      // refused instead, so the job that waits for it ends now and not at its expiry, and what the answer would have
+      // allowed (the signature of a claim) is taken back.
+      remember(this.tooLarge, request.id, true);
+      this.forgetClaim(request.method, args as unknown[], result);
+      await this.answer(request, { refuse: 'invalid-request', reason: 'answer-too-large' });
+    }
     return false;
+  }
+
+  /** Takes back what {@link trackClaim} remembered for a `prepareClaim` whose answer never reached wallet-api. */
+  private forgetClaim(method: string, args: unknown[], result: unknown): void {
+    if (method !== 'prepareClaim') return;
+    const payload = sparkClaimSigningPayload(args[0], result);
+    if (payload) this.claims.delete(bytesToHex(payload));
   }
 
   /**
@@ -964,7 +1019,7 @@ export class SparkDeviceSession implements SparkWalletSession {
 
   private async answer(
     request: WalletSparkSignRequest,
-    result: { answer: unknown } | { refuse: WalletSparkRefusalCode },
+    result: { answer: unknown } | { refuse: WalletSparkRefusalCode; reason?: 'answer-too-large' },
   ): Promise<void> {
     const { api, token } = this.options;
     try {
@@ -973,11 +1028,14 @@ export class SparkDeviceSession implements SparkWalletSession {
     } catch (error) {
       if (!CLOSED_CODES.includes(codeOf(error) as string)) throw error;
     }
+    if ('refuse' in result) this.tooLarge.delete(request.id);
     this.emitter.emit('signRequest', {
       id: request.id,
       job: request.job,
       method: request.method,
-      ...('refuse' in result ? { outcome: 'refused', code: result.refuse } : { outcome: 'signed' }),
+      ...('refuse' in result
+        ? { outcome: 'refused', code: result.refuse, ...(result.reason ? { reason: result.reason } : {}) }
+        : { outcome: 'signed' }),
     } as SparkSignOutcome);
   }
 

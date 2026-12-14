@@ -371,6 +371,8 @@ export {
   SPARK_SEND_CREATE_ATTEMPTS,
   SparkDeviceSession,
   SparkSendOpenError,
+  SparkSendTooLargeError,
+  isSparkAnswerTooLarge,
   sparkSendResult,
 } from './spark/device/spark-device-session';
 export type {
