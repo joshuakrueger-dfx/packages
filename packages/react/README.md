@@ -46,6 +46,10 @@ wallet.confirmSend(); // or declineSend(), or renewSend() for a current package
 - **Same payment, never twice:** `retrySend()` repeats a failed send with the request id of the failed attempt. Keep
   `sending.clientRequestId` and `sending.sendId` if the payment must survive a reload: `send({ ...request,
   clientRequestId })` takes the same send up again, `followSend(sendId)` follows a signed one.
+- **Stop reasons:** `session.stopReason` is `disabled`, `locked`, `identity-mismatch`, `address-missing`,
+  `family-disabled`, `unauthorized`, or one of the identity proof: `account-missing` (the session was given no
+  `accountId`), `identity-challenge-invalid`, `identity-proof-required`, `identity-proof-invalid`, `identity-in-use`
+  (another account holds a live session on this Spark identity).
 - **Unmount:** the hook stops following the session and refreshing, and declines a send that still waits for the user.
   It never disconnects the session.
 - **Shared state:** `SparkWalletContextProvider` (props: `session` and the options) calls the hook once;
