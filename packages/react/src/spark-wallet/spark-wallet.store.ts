@@ -81,12 +81,27 @@ export interface SparkWalletBalance {
   errorCode?: string;
 }
 
+/**
+ * The history list of the wallet: the payments of `GET wallet/spark/payments`, newest first, each exactly as
+ * wallet-api answers it (`WalletSparkPayment`); nothing is computed here. `items` holds the pages read so far.
+ * `hasMore`: the last page was full, so `loadMorePayments()` may bring older payments. `loadingMore`: that read is on
+ * its way. A refresh (periodic, after a send ended, after a receive was paid) reads everything shown so far again, so
+ * a new payment appears at the top and a pending one gets its final status.
+ */
 export interface SparkWalletPaymentsView {
   items: WalletSparkPayment[];
+  hasMore: boolean;
   loadedAt: number | null;
   loading: boolean;
+  loadingMore: boolean;
+  /** The code of the last read that failed; `items` are then those of the read before. */
   errorCode?: string;
 }
+
+/** wallet-api's largest page of `GET wallet/spark/payments`. */
+export const SPARK_WALLET_PAYMENTS_MAX_LIMIT = 100;
+/** wallet-api's largest offset of `GET wallet/spark/payments`: older payments cannot be paged to. */
+export const SPARK_WALLET_PAYMENTS_MAX_OFFSET = 10_000;
 
 /** Why something failed, for the app to translate: `code` is a machine-readable code, never a sentence. */
 export interface SparkWalletFailure {
@@ -293,7 +308,7 @@ export class SparkWalletStore {
         loadedAt: null,
         loading: false,
       },
-      payments: { items: [], loadedAt: null, loading: false },
+      payments: { items: [], hasMore: false, loadedAt: null, loading: false, loadingMore: false },
       sends: { open: [], recent: [], loadedAt: null, loading: false },
       receiving: { status: 'idle' },
       destination: { status: 'idle' },
@@ -354,6 +369,63 @@ export class SparkWalletStore {
     this.answer(false);
   }
 
+  private pageSize(): number {
+    const size = this.options.paymentsLimit ?? SPARK_WALLET_PAYMENTS_LIMIT;
+    return Math.min(Math.max(1, Math.floor(size)), SPARK_WALLET_PAYMENTS_MAX_LIMIT);
+  }
+
+  /**
+   * Reads `count` payments from `offset` on, in pages wallet-api takes (at most 100 each, offsets up to 10000), and
+   * answers them in wallet-api's order. `hasMore`: the last page read was full and a further page can be asked for.
+   */
+  private async readPayments(
+    session: SparkWalletSession,
+    offset: number,
+    count: number,
+  ): Promise<{ items: WalletSparkPayment[]; hasMore: boolean }> {
+    const items: WalletSparkPayment[] = [];
+    let full = true;
+    while (full && items.length < count && offset + items.length <= SPARK_WALLET_PAYMENTS_MAX_OFFSET) {
+      const limit = Math.min(count - items.length, SPARK_WALLET_PAYMENTS_MAX_LIMIT);
+      const page = (await session.payments({ offset: offset + items.length, limit })).payments;
+      items.push(...page);
+      full = page.length >= limit;
+    }
+    return { items, hasMore: full && offset + items.length <= SPARK_WALLET_PAYMENTS_MAX_OFFSET };
+  }
+
+  /**
+   * Reads the next page of the history list (older payments) and appends it; does nothing while there is none
+   * (`payments.hasMore` false) or a read of the list is on its way. A payment the list already shows is not added a
+   * second time (a new payment at the top moves the pages by one). A read that fails keeps the list and names its
+   * code.
+   */
+  readonly loadMorePayments = async (): Promise<void> => {
+    const { session } = this.options;
+    const before = this.state.payments;
+    if (!session || !this.active || !before.hasMore || before.loading || before.loadingMore) return;
+    const run = this.refreshRun;
+    const { errorCode: _cleared, ...shown } = before;
+    this.set({ payments: { ...shown, loadingMore: true } });
+    const outcome = await settle(this.readPayments(session, before.items.length, this.pageSize()));
+    // A refresh that started meanwhile reads the whole list again; its answer counts.
+    if (run !== this.refreshRun) return;
+    if ('error' in outcome) {
+      return this.set({
+        payments: { ...this.state.payments, loadingMore: false, errorCode: failureOf(outcome.error).code },
+      });
+    }
+    const known = new Set(before.items.map((payment) => payment.id));
+    this.set({
+      payments: {
+        ...shown,
+        items: [...before.items, ...outcome.value.items.filter((payment) => !known.has(payment.id))],
+        hasMore: outcome.value.hasMore,
+        loadingMore: false,
+      },
+    });
+  };
+
   /**
    * Reads balance, payments and the list of sends again. A read that fails keeps the values of the read before and
    * names its code.
@@ -369,7 +441,8 @@ export class SparkWalletStore {
     });
     const [state, payments, sends] = await Promise.all([
       settle(session.state()),
-      settle(session.payments({ limit: this.options.paymentsLimit ?? SPARK_WALLET_PAYMENTS_LIMIT })),
+      // Everything the list shows so far is read again, at least one page.
+      settle(this.readPayments(session, 0, Math.max(this.pageSize(), this.state.payments.items.length))),
       settle(session.sends()),
     ]);
     if (run !== this.refreshRun) return;
@@ -389,8 +462,8 @@ export class SparkWalletStore {
           : { ...this.state.balance, loading: false, errorCode: failureOf(state.error).code },
       payments:
         'value' in payments
-          ? { items: payments.value.payments, loadedAt, loading: false }
-          : { ...this.state.payments, loading: false, errorCode: failureOf(payments.error).code },
+          ? { ...payments.value, loadedAt, loading: false, loadingMore: false }
+          : { ...this.state.payments, loading: false, loadingMore: false, errorCode: failureOf(payments.error).code },
       sends:
         'value' in sends
           ? {

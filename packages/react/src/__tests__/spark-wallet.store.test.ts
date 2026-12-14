@@ -149,7 +149,7 @@ describe('SparkWalletStore: session, balance and payments', () => {
         loadedAt: null,
         loading: false,
       },
-      payments: { items: [], loadedAt: null, loading: false },
+      payments: { items: [], hasMore: false, loadedAt: null, loading: false, loadingMore: false },
       sends: { open: [], recent: [], loadedAt: null, loading: false },
       receiving: { status: 'idle' },
       destination: { status: 'idle' },
@@ -176,8 +176,14 @@ describe('SparkWalletStore: session, balance and payments', () => {
       loadedAt: NOW,
       loading: false,
     });
-    expect(store.getSnapshot().payments).toEqual({ items: [{ id: 'p-1' }], loadedAt: NOW, loading: false });
-    expect(session.payments).toHaveBeenCalledWith({ limit: SPARK_WALLET_PAYMENTS_LIMIT });
+    expect(store.getSnapshot().payments).toEqual({
+      items: [{ id: 'p-1' }],
+      hasMore: false,
+      loadedAt: NOW,
+      loading: false,
+      loadingMore: false,
+    });
+    expect(session.payments).toHaveBeenCalledWith({ offset: 0, limit: SPARK_WALLET_PAYMENTS_LIMIT });
     expect(seen.length).toBeGreaterThanOrEqual(2);
     store.dispose();
   });
@@ -188,7 +194,7 @@ describe('SparkWalletStore: session, balance and payments', () => {
     store.start();
     await flush();
 
-    expect(session.payments).toHaveBeenCalledWith({ limit: 5 });
+    expect(session.payments).toHaveBeenCalledWith({ offset: 0, limit: 5 });
     expect(store.getSnapshot().balance.loadedAt).toBeGreaterThanOrEqual(before);
     store.dispose();
   });

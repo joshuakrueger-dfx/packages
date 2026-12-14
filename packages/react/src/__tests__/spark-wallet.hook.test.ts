@@ -113,7 +113,7 @@ describe('useSparkWallet', () => {
     const unmount = mount();
     expect(listeners.size).toBe(1);
     expect(mocks.state).toHaveBeenCalledTimes(1);
-    expect(mocks.payments).toHaveBeenCalledWith({ limit: 20 });
+    expect(mocks.payments).toHaveBeenCalledWith({ offset: 0, limit: 20 });
 
     unmount();
     expect(listeners.size).toBe(0);

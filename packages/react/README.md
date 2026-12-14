@@ -25,7 +25,8 @@ const wallet = useSparkWallet(session, { sessionToken, blockchain: 'Bitcoin', pa
 
 wallet.session; // { status, attempt, stopReason? }
 wallet.balance; // { sats, syncedAt, loadedAt, loading, errorCode?, walletStatus, walletErrorCode }
-wallet.payments; // { items, loadedAt, loading, errorCode? }
+wallet.payments; // { items, hasMore, loadedAt, loading, loadingMore, errorCode? }: the history list
+if (wallet.payments.hasMore) void wallet.loadMorePayments(); // the next page, appended
 
 await wallet.receive('bolt11', 1000, 'Coffee'); // wallet.receiving: pending -> ready { paymentRequest } | failed { code }
 
@@ -46,6 +47,17 @@ switchElement.onclick = () => void wallet.setPasskeyBeforePayment(true);
   while an incoming transfer is too large to claim, `sparkStateSizeError`), `payments`, `sends`, `receiving`, `destination`, `sending`. No action throws: a failure is a state with a `code` the
   app translates (a wallet-api code such as `DestinationUnsupported` or `PricesNotSynced`, or a device code such as
   `spark-send-mismatch` with `detail`), plus `userMessage` and `retryable` where wallet-api sends them.
+- **History list:** `payments.items` are the payments of `GET wallet/spark/payments`, newest first, each exactly as
+  wallet-api answers it (`WalletSparkPayment`): `id`, `direction` (`in` | `out`), `kind` (`lightning` | `spark`),
+  `status` (`pending` | `completed` | `failed`), `amountSats`, `feeSats`, `time` (ISO 8601), `invoice`, `address`,
+  `description` (each a string or `null`). Every field is always present and nothing is derived here: show them as
+  they are. The first page (`paymentsLimit`, default 20, at most 100) is read when the screen starts.
+  `loadMorePayments()` reads the next page and appends it while `payments.hasMore` (`payments.loadingMore` while it
+  runs); a page that is not full ends the list, and wallet-api pages no further than offset 10000. Every refresh
+  reads everything shown so far again: periodically while the session runs, after a send ended (`done` or `failed`)
+  and after a receive was paid, so a new payment appears at the top and a `pending` one gets its final status.
+  `sending.result.send.paymentId` and `receiving.paymentId` are the `id` of the payment in this list. A read that
+  fails keeps the list and names `payments.errorCode`.
 - **Send:** while `sending.stage` is `confirming`, show `sending.prepared`: `amountSat`, `feeSat`, `totalSat`, and for an
   amount in fiat `amountFiat` and `rate`. `confirmSend()` lets the device sign exactly these sats. `send` needs no
   `maxTotalSats` (`send({ destination, amountSats })`, or only `destination` for an invoice with its own amount): the

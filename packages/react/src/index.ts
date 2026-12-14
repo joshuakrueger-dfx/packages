@@ -439,6 +439,9 @@ export type {
   WalletSparkCreateReceiveRequest,
   WalletSparkNetwork,
   WalletSparkPayment,
+  WalletSparkPaymentDirection,
+  WalletSparkPaymentKind,
+  WalletSparkPaymentStatus,
   WalletSparkPayments,
   WalletSparkPaymentsQuery,
   WalletSparkRate,
@@ -486,6 +489,8 @@ export {
   SparkWalletStore,
   SPARK_WALLET_REFRESH_MS,
   SPARK_WALLET_PAYMENTS_LIMIT,
+  SPARK_WALLET_PAYMENTS_MAX_LIMIT,
+  SPARK_WALLET_PAYMENTS_MAX_OFFSET,
   SPARK_WALLET_CHANGE_REFRESH_MARGIN_MS,
 } from './spark-wallet/spark-wallet.store';
 export type {

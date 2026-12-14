@@ -2121,18 +2121,55 @@ export interface WalletSparkPaymentsQuery {
   limit?: number;
 }
 
+/** `in`: received; `out`: sent. No other value. */
+export type WalletSparkPaymentDirection = 'in' | 'out';
+
+/** `lightning`: paid over a BOLT11 invoice; `spark`: a transfer between Spark wallets. No other value. */
+export type WalletSparkPaymentKind = 'lightning' | 'spark';
+
+/**
+ * `pending`: not final yet, it may still change with a later sync; `completed`: final, the amount arrived or left;
+ * `failed`: final, nothing arrived or left. No other value.
+ */
+export type WalletSparkPaymentStatus = 'pending' | 'completed' | 'failed';
+
+/**
+ * One payment of the wallet's history as wallet-api answers it: a stable shape of wallet-api with closed sets for
+ * `direction`, `kind` and `status`. Every field is always present. A client shows it as it is and derives nothing.
+ */
 export interface WalletSparkPayment {
+  /** Unique per account and stable; `paymentId` of a send (`GET /wallet/spark/send/:id`) names it. */
   id: string;
-  direction: string;
-  method: string;
-  status: string;
+  direction: WalletSparkPaymentDirection;
+  kind: WalletSparkPaymentKind;
+  status: WalletSparkPaymentStatus;
+  /** The amount in sats, without the fee; a whole number. */
   amountSats: number;
+  /** The fee the wallet paid, in sats. */
   feeSats: number;
-  paidAt: string | null;
-  details: unknown;
+  /** The time of the payment, ISO 8601 in UTC with milliseconds. */
+  time: string;
+  /**
+   * The BOLT11 invoice of the payment: the one the wallet reports, else the invoice of the account's send that made
+   * it; `null` when neither names one.
+   */
+  invoice: string | null;
+  /**
+   * The Spark address a sent payment went to, from the account's send that made it; `null` for a received payment
+   * and for a payment no send of wallet-api made.
+   */
+  address: string | null;
+  /** The description of the invoice of a Lightning payment, as the wallet reports it; `null` when it has none. */
+  description: string | null;
 }
 
-/** `GET /wallet/spark/payments?offset&limit` (bearer). */
+/**
+ * Answer of `GET /wallet/spark/payments?offset&limit` (bearer, 200): the payments of the account, newest first, from
+ * what wallet-api's sync service stored last (`wallet.syncedAt` of `GET /wallet/spark/state` says when). `payments`
+ * is always present, empty when there is none. Paging: `offset` 0..10000 and `limit` 1..100 of
+ * {@link WalletSparkPaymentsQuery}; a page shorter than `limit` is the last one. The payment of a published send
+ * stays in this list after the send itself was removed.
+ */
 export interface WalletSparkPayments {
   payments: WalletSparkPayment[];
 }

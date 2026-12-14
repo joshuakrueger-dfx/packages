@@ -341,6 +341,13 @@ seed, and only as ciphertext (section "Imported seeds").
     session, and a sign request the sync service still makes for it (job `send` with its id) is refused with
     `policy`. Following only reads. The sign policy is unchanged by this; whether such a send still needs a device
     signature after its transfer signature is a question for the sync service.
+- **History:** `payments({ offset?, limit? })` reads `GET payments`, the history list of the wallet, and answers it
+  unchanged (`WalletSparkPayments` of `@dfx.swiss/core`): `{ payments: [{ id, direction: 'in' | 'out', kind:
+  'lightning' | 'spark', status: 'pending' | 'completed' | 'failed', amountSats, feeSats, time, invoice, address,
+  description }] }`, newest first, every field always present (`invoice`, `address` and `description` are `null`
+  where there is none). `offset` 0 to 10000 (default 0), `limit` 1 to 100 (default 20); a page shorter than `limit`
+  is the last one. The device derives nothing from it. `paymentId` of a send and of a paid receive is the `id` of its
+  payment in this list, and the payment of a published send stays here after wallet-api removed the send itself.
 - **For a screen:** `SparkDeviceSession` implements `SparkWalletSession` of `@dfx.swiss/core`, the shape
   `useSparkWallet` of `@dfx.swiss/react` takes; neither package imports the other.
 - **Reports:** a failed SDK load throws `SparkSdkUnavailableError` with only the kind of the cause (`causeKind`), never

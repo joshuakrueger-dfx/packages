@@ -28,8 +28,13 @@ export interface UseSparkWalletOptions {
  * app translates.
  */
 export interface SparkWalletInterface extends SparkWalletState {
-  /** Reads balance and payments again. */
+  /** Reads balance, payments (everything the list shows so far) and sends again. */
   refresh: () => Promise<void>;
+  /**
+   * Reads the next page of `payments` (older payments) and appends it; does nothing while `payments.hasMore` is
+   * false or a read of the list is on its way (`payments.loading`, `payments.loadingMore`).
+   */
+  loadMorePayments: () => Promise<void>;
   /** Asks for a BOLT11 invoice or the Spark address; `receiving` goes `pending`, then `ready` or `failed`. */
   receive: (method: 'bolt11' | 'sparkAddress', amountSats?: number, description?: string) => Promise<void>;
   resetReceive: () => void;
@@ -116,6 +121,7 @@ export function useSparkWallet(
     () => ({
       ...state,
       refresh: store.refresh,
+      loadMorePayments: store.loadMorePayments,
       receive: store.receive,
       resetReceive: store.resetReceive,
       checkDestination: store.checkDestination,
