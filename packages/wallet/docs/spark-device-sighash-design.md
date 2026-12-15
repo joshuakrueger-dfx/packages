@@ -67,11 +67,68 @@ Calls per flow, in order:
 
 ## B. Can the device reconstruct each sighash?
 
-To be written.
+Yes, for every refund and node transaction above. Fields and their sources:
+
+| Field | Source | Device can verify? |
+| --- | --- | --- |
+| node tx, direct tx (raw bytes) | server | not needed, see below |
+| input outpoint, prevout value and script | computed from those bytes (`txid:0`, output 0) | computed, not trusted |
+| sequence | old refund's sequence minus the SDK's step (`sdk:core` `next_sequence`, `next_lightning_htlc_sequence`) | shape only; operators enforce the exact value (`so:lightning_handler.go:475`, `base_transfer_handler.go:278`) |
+| output script, send | confirmed Spark address's identity key | yes |
+| output script, Lightning | payment hash of the confirmed invoice, pinned SSP key, own identity key, constant 2160 and constant internal key | yes |
+| output script, claim and renewal | own leaf key derived from the leaf id; node tx: the prevout's own script | yes |
+| output value | prevout value, minus 955 sat for direct variants | yes |
+| verifying key | server; the operator half is unverifiable | partly: prevout script must equal P2TR(verifying key) |
+
+Nothing proves to the device that the supplied node tx is a real leaf, and nothing has to. BIP341's
+`SIGHASH_DEFAULT` message commits to the prevout txid (which hashes the node tx's outputs), to the input
+amount and to the prevout script. A node tx with a wrong value, script or outpoint gives a sighash that no
+existing output accepts: the share is useless. A share made with the key of leaf A over a prevout whose
+script does not contain A's key is useless as well. So the value the device reads from the bytes it hashed is
+the value that moves, or nothing moves. Probe: changing only the stated amount changed the sighash.
+
+Does an HTLC refund for payment hash H bind the payment to the invoice? Yes, given honest operators. They
+rebuild the HTLC refund from the request's payment hash, receiver and owner keys, compare it with the
+package and validate the user's share over exactly that sighash (`so:lightning_handler.go:1590-1720,
+800-1000`); the key tweak is applied only when the SSP provides the preimage of H (`:1951`). A share over
+HTLC(H, SSP, own identity) therefore fits only a preimage swap for H. On chain the output is spendable only
+by the SSP with the preimage, or by the device's identity key after 2160 blocks. The operators accept
+overpayment (`:1085-1087` rejects only a total below the invoice amount), so the device must bind the value.
+
+Spark-address send: the operators require output 0 of every refund to be P2TR of the request's receiver
+identity key (`so:base_transfer_handler.go:225-236, 366-410`) and verify the aggregated signature
+(`so:transfer_handler.go:644-729`). A share over a refund paying R fits only a transfer to R, and
+`prepareTransfer` encrypts the new leaf key to the same R. Bound, if the device uses one R for both.
+
+What a refund share does not bind: `prepareTransfer` itself. Its packages hand the key tweak to whoever is
+named in `operatorRecipients`. That list is server data; with forged recipients and a forged receiver the
+server learns old minus new and new, hence the old leaf key. The recipients must be pinned (section D).
 
 ## C. Hooks in the 0.28.3 external signer interface
 
-To be written.
+Today a sign request carries no transaction. `ExternalFrostJob` is `derivation`, `sighash` (32 bytes),
+`verifyingKey`, `operatorCommitments`, `adaptorPublicKey`, `adaptorV2` (`d.ts:1073-1080`);
+`signLeafRefundSpend` gets a leaf id and 32 bytes (`d.ts:1240`); `ExternalTransferLeafInput` and
+`ExternalClaimLeafInput` carry only ids (`d.ts:1277-1281, 1062-1066`), although the Rust requests hold the
+whole `TreeNode` (`sdk:signer/spark_signer.rs:106-111, 147-155`); the binding drops it
+(`crates/breez-sdk/core/src/signer/external_spark_types.rs:272-282`).
+
+What the proxy can add without an SDK change:
+
+- Owned leaves (send, swap, renewal): the SDK's storage is the server's own Postgres. `brz_tree_leaves.data`
+  holds the serialized `TreeNode` with `node_tx`, `refund_tx`, `direct_tx`, `direct_refund_tx`,
+  `verifying_public_key` (`crates/spark-postgres/src/tree_store.rs:1290-1297`, `sdk:tree/mod.rs:371-393`).
+- Send context: `buildUnsignedTransferPackage` returns the `prepareTransfer` request with `amountSat`,
+  `feeSat` and the target (`d.ts:2560`); the bridge already uses it.
+- Leaves of a pending transfer (claim): not in the tree store before the claim and on no public call of the
+  package. Missing piece. Options: the proxy queries the operators (`query_pending_transfers`, public protos,
+  needs its own authenticated session), or Breez keeps `node` in the two leaf inputs (a binding change).
+
+Byte-for-byte match: proven. A test added to the SDK crate printed node tx, refund txs and sighashes from
+`create_refund_txs`, `create_lightning_htlc_refund_txs` and `sighash_from_tx`; a script with
+`@scure/btc-signer` rebuilt them from the node tx bytes, the keys and the hash alone. Transactions and
+sighashes were identical for plain and HTLC, cpfp and direct-from-cpfp. Since the device computes the
+expected set per leaf, the proxy need not label jobs: a job's sighash is in the set or it is refused.
 
 ## D. Proposed rule set
 
