@@ -110,3 +110,89 @@ export function decodeWalletSparkSignContext(value: unknown): WalletSparkSignCon
   }
   return { purpose: purpose as WalletSparkSignPurpose, leaves: decoded };
 }
+
+// --- The renewal of a leaf ---------------------------------------------------------------------------------------
+// Breez SDK Spark renews a leaf whose timelocks run low, or which came back from a failed Lightning payment
+// (`crates/spark/src/services/timelock_manager.rs`, tag 0.28.3). A renewal makes no `prepareTransfer` and no
+// `prepareClaim`: it is one `signFrost` call per leaf, over new node transactions and new refunds. So the context of
+// a renewal travels on that `signFrost` sign request itself, as `request.context` next to `request.args`, with the
+// purpose `renew`. It is the only context a `signFrost` request carries. The device rebuilds every transaction of the
+// stated kind from these bytes, and signs only when each of them stays with the wallet's own key.
+
+/**
+ * The arm of the SDK's renewal (`RenewalArm::for_leaf`), by what it signs:
+ * - `refund` (`RenewRefundTimelock`, the default): the node and direct node transaction again from the parent's
+ *   output, one step of 100 blocks lower, and the three refunds on them at the initial timelock;
+ * - `node` (`RenewNodeTimelock`; the node transaction's timelock is at most 100): a split node and its direct variant
+ *   on the parent's output at timelock 0, the node and direct node transaction on the split node at the initial
+ *   timelock, and the three refunds on them;
+ * - `zero` (`RenewNodeZeroTimelock`; the node transaction's timelock is 0): a node and its direct variant on output 0
+ *   of the leaf's own node transaction, and the cpfp and direct-from-cpfp refunds on them;
+ * - `decrement` (`DecrementRefundTimelock`; a returned leaf whose refund timelock is above 300): the refunds the leaf
+ *   has, on its unchanged node transactions, one step lower.
+ */
+export type WalletSparkRenewKind = 'refund' | 'node' | 'zero' | 'decrement';
+
+export const WALLET_SPARK_RENEW_KINDS: readonly WalletSparkRenewKind[] = ['refund', 'node', 'zero', 'decrement'];
+
+/** The kinds that build on the parent's node transaction (`RenewalArm::builds_on_parent`). */
+export const WALLET_SPARK_RENEW_PARENT_KINDS: readonly WalletSparkRenewKind[] = ['refund', 'node'];
+
+/**
+ * One leaf of a renewal: the fields of {@link WalletSparkSignLeaf}, read from the `TreeNode` of the leaf as the SDK
+ * holds it before the renewal, the kind of the renewal, and for the two kinds that build on it the parent's node
+ * transaction.
+ */
+export interface WalletSparkRenewLeaf extends WalletSparkSignLeaf {
+  /** The arm the SDK takes for this leaf (`RenewalArm::for_leaf`). */
+  kind: WalletSparkRenewKind;
+  /**
+   * The node transaction of the leaf's parent (`TreeNode.node_tx` of the node `parent_node_id` names), raw, as
+   * lower-case hex: the new node transaction spends its output 0. Present for the kinds `refund` and `node`, and for
+   * no other.
+   */
+  parentNodeTx?: string;
+}
+
+/** The context of a `signFrost` sign request that renews leaves: one entry per leaf, each leaf once. */
+export interface WalletSparkRenewContext {
+  purpose: 'renew';
+  leaves: WalletSparkRenewLeaf[];
+}
+
+function decodeRenewLeaf(value: unknown): WalletSparkRenewLeaf | undefined {
+  if (!isRecord(value)) return undefined;
+  const { kind, parentNodeTx, ...rest } = value;
+  if (!Object.prototype.hasOwnProperty.call(value, 'kind')) return undefined;
+  const known = WALLET_SPARK_RENEW_KINDS.find((item) => item === kind);
+  if (known === undefined) return undefined;
+  // The parent's node transaction comes with exactly the kinds that build on it.
+  const hasParent = Object.prototype.hasOwnProperty.call(value, 'parentNodeTx');
+  if (hasParent !== WALLET_SPARK_RENEW_PARENT_KINDS.includes(known)) return undefined;
+  if (hasParent && !isTxHex(parentNodeTx)) return undefined;
+  const leaf = decodeLeaf(rest);
+  if (!leaf) return undefined;
+  return { ...leaf, kind: known, ...(isTxHex(parentNodeTx) ? { parentNodeTx } : {}) };
+}
+
+/**
+ * Reads the context of a renewal strictly, or answers `undefined`: an object with exactly `purpose` (`renew`) and
+ * `leaves`; 1 to {@link WALLET_SPARK_SIGN_MAX_LEAVES} leaves, each an object with exactly the fields of
+ * {@link WalletSparkRenewLeaf} in their forms (`parentNodeTx` for the kinds `refund` and `node` and for no other),
+ * and no leaf id twice. As for {@link decodeWalletSparkSignContext}, nothing is corrected and nothing is ignored, and
+ * the answer is a copy that shares nothing with `value`. A context of another purpose is no renewal context, and a
+ * renewal context is no context of another purpose: each decoder answers `undefined` for the other's.
+ */
+export function decodeWalletSparkRenewContext(value: unknown): WalletSparkRenewContext | undefined {
+  if (!isRecord(value) || !hasKeys(value, CONTEXT_KEYS)) return undefined;
+  const { purpose, leaves } = value;
+  if (purpose !== 'renew') return undefined;
+  if (!Array.isArray(leaves) || leaves.length === 0 || leaves.length > WALLET_SPARK_SIGN_MAX_LEAVES) return undefined;
+  const decoded: WalletSparkRenewLeaf[] = [];
+  for (const item of leaves as unknown[]) {
+    const leaf = decodeRenewLeaf(item);
+    if (!leaf || decoded.some((other) => other.leafId === leaf.leafId)) return undefined;
+    decoded.push(leaf);
+  }
+  return { purpose: 'renew', leaves: decoded };
+}

@@ -66,7 +66,21 @@ export type SparkSighashMismatch =
   /** A leaf swap in a send whose confirmation named none: the user confirmed a package, not a swap. */
   | 'swap-unconfirmed'
   /** A leaf swap gives away another value than the one the user was shown and confirmed. */
-  | 'swap-value';
+  | 'swap-value'
+  /** A renewal in a job that renews no leaf: only a sync (`claim`) and a confirmed send do. */
+  | 'renew-job'
+  /** The device's signer answered no public key for the leaf of a renewal: there is no own key its refunds could pay. */
+  | 'renew-own-key'
+  /** The leaf's node transaction does not spend output 0 of the parent node transaction the renewal builds on. */
+  | 'renew-parent'
+  /** The parent's output is not worth what the leaf's node transaction pays: the renewed leaf would change its value. */
+  | 'renew-value'
+  /** The kind of the renewal is not the one the SDK takes for the timelocks of this leaf. */
+  | 'renew-kind'
+  /** A FROST job of a renewal is no hash of a transaction the device built for that renewal. */
+  | 'renew-hash'
+  /** A hash of a renewal the device has signed before: each is signed once. */
+  | 'renew-replay';
 
 /** The device cannot rebuild what it is asked to sign for; nothing was signed. */
 export class SparkSighashError extends WalletError {
@@ -253,11 +267,11 @@ export class SparkSighashRule {
   }
 
   /**
-   * The entries the FROST jobs `jobs` of one `signFrost` call would use up, or `undefined` when one of them is not
-   * expected in `job`: another leaf or hash, another verifying key than the leaf's, an adaptor where none belongs,
-   * or the same entry twice in the call.
+   * The entries the FROST jobs `jobs` of one `signFrost` call would use up (one key per job, of its leaf and hash), or
+   * `undefined` when one of them is not expected in `job`: another leaf or hash, another verifying key than the
+   * leaf's, an adaptor where none belongs, or the same entry twice in the call.
    */
-  private matches(job: string, jobRef: string | null, jobs: readonly unknown[]): string[] | undefined {
+  matches(job: string, jobRef: string | null, jobs: readonly unknown[]): string[] | undefined {
     const entries = this.jobs.get(jobKey(job, jobRef));
     const used = new Set<string>();
     for (const item of jobs) {

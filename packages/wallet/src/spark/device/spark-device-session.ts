@@ -27,7 +27,7 @@ import type {
   WalletSparkSignRequest,
   WalletSparkState,
 } from '@dfx.swiss/core';
-import { WALLET_SPARK_SIGN_MAX_LEAVES } from '@dfx.swiss/core';
+import { decodeWalletSparkRenewContext, WALLET_SPARK_SIGN_MAX_LEAVES } from '@dfx.swiss/core';
 import type { SparkNetwork } from '../../config/environment';
 import {
   checkSparkLocalOperators,
@@ -72,7 +72,8 @@ import {
   SparkSendConfirmation,
   SparkSendMismatchError,
 } from './spark-send-check';
-import { SparkClaimRule } from './spark-claim-rule';
+import { SPARK_CLAIM_JOBS, SparkClaimRule } from './spark-claim-rule';
+import { sparkRenewalSighashes } from './spark-renewal';
 import { SparkHeldLeafRule } from './spark-held-leaf-rule';
 import { sparkClaimLeafIds, sparkTransferLeafIds } from './spark-leaf-rule';
 import { sparkHtlcScript, sparkKeyScript } from './spark-refund-tx';
@@ -118,6 +119,11 @@ export const SPARK_RECEIVE_TIMEOUT_MS = 60_000;
 export const SPARK_SEND_PREPARE_TIMEOUT_MS = 120_000;
 /** Receives and sends of this device the policy remembers (the oldest is dropped first). */
 export const SPARK_MAX_STARTED = 50;
+/**
+ * Hashes of renewals the device remembers as signed, so that none is signed twice (the one signed longest ago is
+ * dropped first): the 48 leaves wallet-api asks a device to sign for at once, seven transactions each, many times.
+ */
+export const SPARK_MAX_RENEWED_SIGHASHES = 8192;
 
 export type SparkDeviceStatus = 'idle' | 'starting' | 'running' | 'paused' | 'retrying' | 'stopped';
 
@@ -485,10 +491,15 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
+/** Puts `key` into `map` as its newest entry; beyond `limit` entries the one that is there longest is dropped. */
+function rememberUpTo<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
   map.delete(key);
   map.set(key, value);
-  if (map.size > SPARK_MAX_STARTED) map.delete(map.keys().next().value as K);
+  if (map.size > limit) map.delete(map.keys().next().value as K);
+}
+
+function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
+  rememberUpTo(map, key, value, SPARK_MAX_STARTED);
 }
 
 function destinationText(destination: SparkDestination): string {
@@ -573,6 +584,11 @@ export class SparkDeviceSession implements SparkWalletSession {
    * `connect` starts with none; a pause or a failed round keeps them.
    */
   private held = new SparkHeldLeafRule();
+  /**
+   * The hashes of renewals the device's signer was asked to sign, by leaf and hash: none is signed a second time
+   * (README "Renewal rule"). They belong to one signer: a new one starts with none.
+   */
+  private renewed = new Map<string, true>();
   /** Sign requests whose answer wallet-api refused as too large (413) and whose refusal has not arrived yet. */
   private readonly tooLarge = new Map<string, true>();
 
@@ -1361,6 +1377,45 @@ export class SparkDeviceSession implements SparkWalletSession {
   }
 
   /**
+   * The renewal rule (README "Renewal rule"): checks a `signFrost` request that carries a context as the renewal of
+   * leaves, and answers the entries it signs, by leaf and hash. The device builds every transaction of the renewal
+   * itself, from the context of the request (`request.context`, untrusted) and from the wallet's own key of each
+   * leaf, which it asks its own signer for, and signs only when every FROST job of the request is the hash of one of
+   * these transactions, for the leaf id its key is derived from and for the leaf's verifying key, without an
+   * adaptor, each once in the request and never one it has signed before. A renewal comes only in a sync (`claim`)
+   * or in a send the user confirmed. Throws when anything of this does not hold; the request is refused then.
+   */
+  private async renewalHashes(
+    request: WalletSparkSignRequest,
+    args: unknown[],
+    context: unknown,
+    signer: SparkDeviceSigner,
+    budget: number,
+  ): Promise<string[]> {
+    if (!SPARK_CLAIM_JOBS.includes(request.job)) throw new SparkSighashError('renew-job');
+    const leaves = decodeWalletSparkRenewContext(context)?.leaves;
+    if (!leaves) throw new SparkSighashError('context');
+    const keys = new Map<string, Uint8Array>();
+    for (const { leafId } of leaves) {
+      const key = (await signer.call('spark', 'getPublicKeyForLeaf', [{ id: leafId }], budget)) as {
+        bytes?: unknown;
+      } | null;
+      // An answer that is no public key gives no script a refund could pay: the renewal is refused.
+      keys.set(leafId, hexToBytes(byteArrayHex(key?.bytes) ?? ''));
+    }
+    const built = new SparkSighashRule();
+    built.expect(
+      request.job,
+      request.jobRef,
+      sparkRenewalSighashes({ context, ownKey: (leaf) => keys.get(leaf.leafId) as Uint8Array }),
+    );
+    const signed = built.matches(request.job, request.jobRef, args[0] as unknown[]);
+    if (!signed) throw new SparkSighashError('renew-hash');
+    if (signed.some((entry) => this.renewed.has(entry))) throw new SparkSighashError('renew-replay');
+    return signed;
+  }
+
+  /**
    * The device knows the send `id` from now on: a send it created or took up. That is no confirmation; a send it
    * knows already keeps what the user decided about it.
    */
@@ -1557,6 +1612,10 @@ export class SparkDeviceSession implements SparkWalletSession {
       await this.answer(request, { refuse: 'invalid-request' });
       return false;
     }
+    // A `signFrost` request that carries a context is the renewal of leaves (README "Renewal rule"), and nothing
+    // else: its hashes are judged below, against the transactions the device builds from that context, and against
+    // no hash of a payment or a claim. The policy decides everything else about it first.
+    const renewal = request.method === 'signFrost' && envelope.context !== undefined;
     const decision = decideSignRequest(
       { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args },
       {
@@ -1566,7 +1625,7 @@ export class SparkDeviceSession implements SparkWalletSession {
         claims: this.claims,
         sighashes: {
           allows: (job, jobRef, jobs) =>
-            this.sighashes.allows(job, jobRef, jobs) || this.packageSighashes.allows(job, jobRef, jobs),
+            renewal || this.sighashes.allows(job, jobRef, jobs) || this.packageSighashes.allows(job, jobRef, jobs),
         },
         heldLeaves: this.held,
         network: this.network,
@@ -1600,8 +1659,11 @@ export class SparkDeviceSession implements SparkWalletSession {
     // The hashes `signFrost` may sign for the leaves of this request: the device builds them now, from the sign
     // context of the request, and refuses a request it cannot build them for.
     let expected: SparkExpectedSighash[] = [];
+    /** The hashes of a renewal this request signs: built and compared here, and signed once. */
+    let renewed: string[] = [];
     try {
-      expected = await this.requestRefunds(request, args as unknown[], envelope.context, signer, budget);
+      if (renewal) renewed = await this.renewalHashes(request, args as unknown[], envelope.context, signer, budget);
+      else expected = await this.requestRefunds(request, args as unknown[], envelope.context, signer, budget);
     } catch (error) {
       if (codeOf(error) === 'spark-signer-closed') throw error;
       await this.answer(request, { refuse: 'policy' });
@@ -1616,11 +1678,13 @@ export class SparkDeviceSession implements SparkWalletSession {
         this.claims.use(request.job, request.jobRef, sparkProofBytes((args as unknown[])[0]) as Uint8Array);
       }
       // FROST rule: the hashes of these jobs are used up before the signer is called. Each is signed once.
-      if (request.method === 'signFrost') {
+      if (request.method === 'signFrost' && !renewal) {
         const jobs = (args as unknown[])[0] as unknown[];
         this.sighashes.use(request.job, request.jobRef, jobs);
         this.packageSighashes.use(request.job, request.jobRef, jobs);
       }
+      // Renewal rule: the hashes of a renewal are remembered before the signer is called. Each is signed once.
+      for (const hash of renewed) rememberUpTo(this.renewed, hash, true, SPARK_MAX_RENEWED_SIGHASHES);
       result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
       // A `prepareClaim` this device answered opens one claim: the payload built from the request and this answer.
@@ -1732,6 +1796,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     this.receives.clear();
     this.boundSends.clear();
     this.packageSighashes = new SparkSighashRule();
+    this.renewed = new Map();
     if (this.sessionOpen) {
       this.sessionOpen = false;
       await this.options.api.sparkEndSession(this.options.token).catch(() => undefined);

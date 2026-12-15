@@ -427,6 +427,9 @@ export {
   sparkSendResume,
   WALLET_PAYMENT_CONFIRMATION_DISABLED,
   decodeWalletSparkSignContext,
+  decodeWalletSparkRenewContext,
+  WALLET_SPARK_RENEW_KINDS,
+  WALLET_SPARK_RENEW_PARENT_KINDS,
   WALLET_SPARK_SIGN_MAX_ID_LENGTH,
   WALLET_SPARK_SIGN_MAX_LEAVES,
   WALLET_SPARK_SIGN_MAX_TX_HEX,
@@ -434,7 +437,14 @@ export {
   walletQuery,
   walletReceiptQuery,
 } from './definitions';
-export type { WalletSparkSignContext, WalletSparkSignLeaf, WalletSparkSignPurpose } from './definitions';
+export type {
+  WalletSparkRenewContext,
+  WalletSparkRenewKind,
+  WalletSparkRenewLeaf,
+  WalletSparkSignContext,
+  WalletSparkSignLeaf,
+  WalletSparkSignPurpose,
+} from './definitions';
 export type {
   WalletCoinTrackingQuery,
   WalletCoinTrackingScope,

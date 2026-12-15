@@ -380,9 +380,21 @@ export {
   sparkKeyScript,
   sparkPrevout,
   sparkTransferSequences,
+  buildSparkNodeTxs,
+  sparkTimelock,
+  SPARK_INITIAL_SEQUENCES,
+  SPARK_ZERO_SEQUENCES,
 } from './spark/device/spark-refund-tx';
+export {
+  buildSparkRenewal,
+  sparkRenewalSighashes,
+  SPARK_DECREMENT_MIN_TIMELOCK,
+  SPARK_NODE_RENEWAL_TIMELOCK,
+} from './spark/device/spark-renewal';
+export type { SparkRenewalJob, SparkRenewalTx } from './spark/device/spark-renewal';
 export type {
   SparkBuiltTx,
+  SparkNodeTxs,
   SparkParsedTx,
   SparkPrevout,
   SparkRefundSequences,
@@ -433,6 +445,7 @@ export {
   SPARK_RECEIVE_TIMEOUT_MS,
   SPARK_SEND_PREPARE_TIMEOUT_MS,
   SPARK_MAX_STARTED,
+  SPARK_MAX_RENEWED_SIGHASHES,
   SPARK_SEND_FOLLOW_TIMEOUT_MS,
   SPARK_SEND_MAX_RENEWALS,
   SPARK_SEND_CREATE_ATTEMPTS,

@@ -346,9 +346,53 @@ export function sparkClaimSequences(current: number): SparkRefundSequences | und
   );
 }
 
-/** What a direct refund pays: the value it spends less the fee, or all of it when it is not above the fee. */
+/**
+ * The timelocks a renewal resets a transaction to (`initial_timelock_sequence`): 2000 blocks, the direct variant 50
+ * blocks above, without the Spark flag.
+ */
+export const SPARK_INITIAL_SEQUENCES: Readonly<SparkRefundSequences> = Object.freeze({ cpfp: 2000, direct: 2050 });
+
+/** The timelocks of a node transaction that waits for nothing (`initial_zero_timelock_sequence`): 0, and 50. */
+export const SPARK_ZERO_SEQUENCES: Readonly<SparkRefundSequences> = Object.freeze({ cpfp: 0, direct: 50 });
+
+/**
+ * The timelock of a sequence as Spark writes one (`to_sequence`): the low 16 bits, a number of blocks, with or
+ * without the Spark flag and with no other bit set. `undefined` for any other sequence: a disabled or time-based
+ * lock, or bits the SDK never sets.
+ */
+export function sparkTimelock(sequence: number): number | undefined {
+  const checked = checkedSequence(sequence);
+  return (checked & ~(TIMELOCK_MASK | SPARK_SEQUENCE_FLAG)) === 0 ? checked & TIMELOCK_MASK : undefined;
+}
+
+/**
+ * What a direct transaction pays: the value it spends less the fee of 955 sats (`DEFAULT_FEE_SATS`), or all of it
+ * when it is not above the fee (`maybe_apply_fee`).
+ */
 function lessFee(value: bigint): bigint {
   return value > SPARK_DIRECT_FEE_SATS ? value - SPARK_DIRECT_FEE_SATS : value;
+}
+
+/** The two node transactions a renewal builds on an output: the names of the SDK's `NodeTransactions`. */
+export interface SparkNodeTxs {
+  cpfp: SparkBuiltTx;
+  direct: SparkBuiltTx;
+}
+
+/**
+ * The node transactions that spend output 0 of `parentTx` (`create_node_txs` with `vout` 0), each with the hash its
+ * signature signs. Both pay the script of the output they spend, and nothing else:
+ *
+ * - `cpfp` has the cpfp sequence, pays the whole value and carries the anchor;
+ * - `direct` has the direct sequence and pays the value less the fee, without an anchor.
+ */
+export function buildSparkNodeTxs(parentTx: Uint8Array, sequences: SparkRefundSequences): SparkNodeTxs {
+  const parent = sparkPrevout(parentTx);
+  const { value, script } = parent;
+  return {
+    cpfp: buildSparkTx(parent, sequences.cpfp, { value, script }, true),
+    direct: buildSparkTx(parent, sequences.direct, { value: lessFee(value), script }, false),
+  };
 }
 
 /**

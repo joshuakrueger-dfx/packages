@@ -584,8 +584,18 @@ export {
   sparkSendResume,
   WALLET_PAYMENT_CONFIRMATION_DISABLED,
 } from './spark-wallet';
-export type { WalletSparkSignContext, WalletSparkSignLeaf, WalletSparkSignPurpose } from './spark-sign-context';
+export type {
+  WalletSparkRenewContext,
+  WalletSparkRenewKind,
+  WalletSparkRenewLeaf,
+  WalletSparkSignContext,
+  WalletSparkSignLeaf,
+  WalletSparkSignPurpose,
+} from './spark-sign-context';
 export {
+  decodeWalletSparkRenewContext,
+  WALLET_SPARK_RENEW_KINDS,
+  WALLET_SPARK_RENEW_PARENT_KINDS,
   decodeWalletSparkSignContext,
   WALLET_SPARK_SIGN_MAX_ID_LENGTH,
   WALLET_SPARK_SIGN_MAX_LEAVES,

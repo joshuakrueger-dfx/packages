@@ -1,9 +1,15 @@
 import {
+  decodeWalletSparkRenewContext,
   decodeWalletSparkSignContext,
+  WALLET_SPARK_RENEW_KINDS,
+  WALLET_SPARK_RENEW_PARENT_KINDS,
   WALLET_SPARK_SIGN_MAX_ID_LENGTH,
   WALLET_SPARK_SIGN_MAX_LEAVES,
   WALLET_SPARK_SIGN_MAX_TX_HEX,
   WALLET_SPARK_SIGN_PURPOSES,
+  type WalletSparkRenewContext,
+  type WalletSparkRenewKind,
+  type WalletSparkRenewLeaf,
   type WalletSparkSend,
   type WalletSparkSignContext,
   type WalletSparkSignLeaf,
@@ -183,5 +189,165 @@ describe('decodeWalletSparkSignContext', () => {
     expect(decodeWalletSparkSignContext(send.signContext)?.purpose).toBe('send');
     const before: Pick<WalletSparkSend, 'package' | 'signContext'> = { package: {} };
     expect(decodeWalletSparkSignContext(before.signContext)).toBeUndefined();
+  });
+});
+
+/**
+ * The context of a renewal travels on a `signFrost` sign request. It names for every leaf the kind of the renewal and,
+ * for the kinds that build on it, the parent's node transaction. The decoder is as strict as the other one.
+ */
+describe('decodeWalletSparkRenewContext', () => {
+  const PARENT = '0300000001' + 'ee'.repeat(60);
+
+  /** A leaf of a renewal of `kind`, with the parent's node transaction where the kind builds on it. */
+  function renewLeaf(kind: WalletSparkRenewKind, change: Record<string, unknown> = {}): Record<string, unknown> {
+    const parent = kind === 'refund' || kind === 'node' ? { parentNodeTx: PARENT } : {};
+    return { ...leaf(), kind, ...parent, ...change };
+  }
+
+  function renewal(change: Record<string, unknown> = {}): Record<string, unknown> {
+    return { purpose: 'renew', leaves: [renewLeaf('refund')], ...change };
+  }
+
+  it('names the four kinds of the SDK, and the two that build on the parent', () => {
+    const kinds: WalletSparkRenewKind[] = ['refund', 'node', 'zero', 'decrement'];
+    expect([...WALLET_SPARK_RENEW_KINDS]).toEqual(kinds);
+    expect([...WALLET_SPARK_RENEW_PARENT_KINDS]).toEqual(['refund', 'node']);
+  });
+
+  it.each(['refund', 'node'] as const)('reads a leaf of the kind %s with the parent node transaction', (kind) => {
+    const expected: WalletSparkRenewContext = {
+      purpose: 'renew',
+      leaves: [{ leafId: 'leaf-1', nodeTx: TX, refundSequence: 2000, verifyingKey: KEY, kind, parentNodeTx: PARENT }],
+    };
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [renewLeaf(kind)] }))).toEqual(expected);
+    // Without the parent there is nothing to build the new node transaction on.
+    expect(
+      decodeWalletSparkRenewContext(renewal({ leaves: [without(renewLeaf(kind), 'parentNodeTx')] })),
+    ).toBeUndefined();
+  });
+
+  it.each(['zero', 'decrement'] as const)('reads a leaf of the kind %s without a parent, and none with one', (kind) => {
+    const expected: WalletSparkRenewLeaf = {
+      leafId: 'leaf-1',
+      nodeTx: TX,
+      refundSequence: 2000,
+      verifyingKey: KEY,
+      kind,
+    };
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [renewLeaf(kind)] }))?.leaves).toEqual([expected]);
+    expect(
+      Object.keys(decodeWalletSparkRenewContext(renewal({ leaves: [renewLeaf(kind)] }))?.leaves[0] as object),
+    ).toEqual(['leafId', 'nodeTx', 'refundSequence', 'verifyingKey', 'kind']);
+    // A field the kind does not use is not ignored: the context is unreadable.
+    expect(
+      decodeWalletSparkRenewContext(renewal({ leaves: [renewLeaf(kind, { parentNodeTx: PARENT })] })),
+    ).toBeUndefined();
+  });
+
+  it('reads the direct transaction of a leaf, and several leaves of different kinds in their order', () => {
+    const leaves = [
+      renewLeaf('decrement', { directTx: `${TX}ef` }),
+      renewLeaf('refund', { leafId: 'leaf-2' }),
+      renewLeaf('zero', { leafId: 'leaf-3' }),
+      renewLeaf('node', { leafId: 'leaf-4', directTx: TX }),
+    ];
+    const decoded = decodeWalletSparkRenewContext(renewal({ leaves }));
+    expect(decoded?.leaves.map((item) => [item.leafId, item.kind, item.directTx, item.parentNodeTx])).toEqual([
+      ['leaf-1', 'decrement', `${TX}ef`, undefined],
+      ['leaf-2', 'refund', undefined, PARENT],
+      ['leaf-3', 'zero', undefined, undefined],
+      ['leaf-4', 'node', TX, PARENT],
+    ]);
+  });
+
+  it('answers a copy: a later change of what it read changes nothing', () => {
+    const input = renewal();
+    const decoded = decodeWalletSparkRenewContext(input) as WalletSparkRenewContext;
+    (input.leaves as Record<string, unknown>[])[0].parentNodeTx = 'ff';
+    (input.leaves as Record<string, unknown>[])[0].kind = 'zero';
+    (input.leaves as unknown[]).push(renewLeaf('zero', { leafId: 'late' }));
+    expect(decoded.leaves).toEqual([
+      { leafId: 'leaf-1', nodeTx: TX, refundSequence: 2000, verifyingKey: KEY, kind: 'refund', parentNodeTx: PARENT },
+    ]);
+  });
+
+  it.each([
+    ['nothing', undefined],
+    ['null', null],
+    ['a text', JSON.stringify(renewal())],
+    ['a list', [renewal()]],
+    ['the purpose of a send', renewal({ purpose: 'send' })],
+    ['the purpose of a swap', renewal({ purpose: 'swap' })],
+    ['the purpose of a claim', renewal({ purpose: 'claim' })],
+    ['a purpose in another case', renewal({ purpose: 'Renew' })],
+    ['no purpose', without(renewal(), 'purpose')],
+    ['no leaves', without(renewal(), 'leaves')],
+    ['an empty list of leaves', renewal({ leaves: [] })],
+    ['leaves that are no list', renewal({ leaves: { 0: renewLeaf('zero') } })],
+    ['an unknown field', renewal({ kind: 'refund' })],
+    ['a leaf that is no object', renewal({ leaves: ['leaf-1'] })],
+    ['a leaf that is a list', renewal({ leaves: [[renewLeaf('zero')]] })],
+    ['a leaf that is null', renewal({ leaves: [null] })],
+    ['the same leaf twice', renewal({ leaves: [renewLeaf('zero'), renewLeaf('zero')] })],
+    ['the same leaf in two kinds', renewal({ leaves: [renewLeaf('zero'), renewLeaf('decrement')] })],
+  ])('reads nothing from %s', (_label, value) => {
+    expect(decodeWalletSparkRenewContext(value)).toBeUndefined();
+  });
+
+  it.each([
+    ['without a kind', leaf()],
+    ['with a kind that is undefined', { ...leaf(), kind: undefined }],
+    ['with an unknown kind', renewLeaf('refund', { kind: 'swap' })],
+    ['with a kind in another case', renewLeaf('refund', { kind: 'Refund' })],
+    ['with a kind from the prototype of an object', renewLeaf('refund', { kind: 'constructor' })],
+    ['with a kind as a number', renewLeaf('refund', { kind: 0 })],
+    ['with a parent that is no hex', renewLeaf('refund', { parentNodeTx: 'xy' })],
+    ['with a parent in upper case', renewLeaf('node', { parentNodeTx: PARENT.toUpperCase() })],
+    ['with an empty parent', renewLeaf('node', { parentNodeTx: '' })],
+    ['with a parent of null', renewLeaf('refund', { parentNodeTx: null })],
+    ['with a parent that is named and undefined', renewLeaf('refund', { parentNodeTx: undefined })],
+    ['with a parent that is too long', renewLeaf('refund', { parentNodeTx: 'ab'.repeat(4097) })],
+    ['of a kind without a parent, with one that is undefined', renewLeaf('zero', { parentNodeTx: undefined })],
+    ['without a node transaction', without(renewLeaf('zero'), 'nodeTx')],
+    ['without a sequence', without(renewLeaf('decrement'), 'refundSequence')],
+    ['without a verifying key', without(renewLeaf('refund'), 'verifyingKey')],
+    ['with a verifying key in upper case', renewLeaf('refund', { verifyingKey: KEY.toUpperCase() })],
+    ['with an unknown field', renewLeaf('refund', { value: 1000 })],
+    ['with the refund transaction', renewLeaf('decrement', { refundTx: TX })],
+  ])('reads nothing from a context with a leaf %s, also next to a good leaf', (_label, bad) => {
+    const good = renewLeaf('zero', { leafId: 'good' });
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [bad] }))).toBeUndefined();
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [good, bad] }))).toBeUndefined();
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [bad, good] }))).toBeUndefined();
+  });
+
+  it('reads only an object of its own fields: no list that carries them, and no fields of a prototype', () => {
+    expect(decodeWalletSparkRenewContext(Object.assign([], renewal()))).toBeUndefined();
+    expect(decodeWalletSparkRenewContext(Object.create(renewal()))).toBeUndefined();
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [Object.create(renewLeaf('zero'))] }))).toBeUndefined();
+    // A leaf that owns all fields but its kind, which its prototype has.
+    const partly = Object.assign(Object.create({ kind: 'zero' }), leaf());
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [partly] }))).toBeUndefined();
+  });
+
+  it(`reads at most ${WALLET_SPARK_SIGN_MAX_LEAVES} leaves, and the longest parent`, () => {
+    const leaves = (count: number) =>
+      Array.from({ length: count }, (_, index) => renewLeaf('zero', { leafId: `leaf-${index}` }));
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: leaves(48) }))?.leaves).toHaveLength(48);
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: leaves(49) }))).toBeUndefined();
+    const longest = renewLeaf('refund', { parentNodeTx: 'ab'.repeat(4096) });
+    expect(decodeWalletSparkRenewContext(renewal({ leaves: [longest] }))).toBeDefined();
+  });
+
+  it('is no context of a send, a swap or a claim, and none of them is one of a renewal', () => {
+    expect(decodeWalletSparkSignContext(renewal())).toBeUndefined();
+    expect(decodeWalletSparkSignContext(renewal({ leaves: [renewLeaf('zero')] }))).toBeUndefined();
+    for (const purpose of WALLET_SPARK_SIGN_PURPOSES) {
+      expect(decodeWalletSparkRenewContext(context({ purpose }))).toBeUndefined();
+      // The leaves of a renewal under the purpose of a payment are read by neither decoder.
+      expect(decodeWalletSparkSignContext(renewal({ purpose }))).toBeUndefined();
+      expect(decodeWalletSparkRenewContext(renewal({ purpose }))).toBeUndefined();
+    }
   });
 });
