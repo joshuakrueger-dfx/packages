@@ -843,7 +843,7 @@ describe('SparkDeviceSession.send: renewing a package', () => {
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
   });
 
-  it('renews when wallet-api answers that the package ran out on the way, and signs the new one', async () => {
+  it('renews when wallet-api answers that the package ran out on the way, and signs the new one after a second yes', async () => {
     const context = await start();
     const { api, signers } = context;
     api.sparkCreateSend.mockResolvedValue(sendRow('prepared'));
@@ -869,7 +869,8 @@ describe('SparkDeviceSession.send: renewing a package', () => {
     await tick();
 
     expect((await outcome).result?.outcome).toBe('published');
-    expect(shown).toHaveLength(1);
+    // The yes went into the first signature: the renewed package, with the same amount and fee, is confirmed again.
+    expect(shown).toHaveLength(2);
     expect(api.sparkRenewSend).toHaveBeenCalledTimes(1);
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenLastCalledWith(expect.objectContaining({ transferId: 't2' }));

@@ -340,10 +340,22 @@ seed, and only as ciphertext (section "Imported seeds").
   `SparkRequestExpired`), a send that expired unsigned, and an unsigned send that already holds the invoice (409
   `SparkInvoiceSendOpen` with `sendId`) are renewed with `POST send/:id/renew` and go through prepare, check and
   confirm again, at most `SPARK_SEND_MAX_RENEWALS` times (`spark-send-expired` then). Rule, once the user has
-  confirmed: a renewed package with exactly the confirmed amount and fee is signed without a second question (while
-  "passkey before every payment" is on it is confirmed again, for its own passkey prompt); one with a higher fee is
-  rejected (see "The confirmed fee is binding"); one with a lower fee or another amount is shown and confirmed
-  again. Nothing is renewed once wallet-api holds a signature or may hold one
+  confirmed and the device has signed nothing yet: a renewed package with exactly the confirmed amount and fee is
+  signed without a second question (while "passkey before every payment" is on it is confirmed again, for its own
+  passkey prompt); one with a higher fee is rejected (see "The confirmed fee is binding"); one with a lower fee or
+  another amount is shown and confirmed again.
+- **One signed package per confirmation:** a yes of the user signs one package. When wallet-api did not take the
+  signed package because it ran out on the way (410 `SparkRequestExpired` after the signature), the yes is used up:
+  the renewed package is shown and confirmed again, also with exactly the same amount and fee (a higher fee is still
+  rejected without a question), and between the run-out and the new yes the send is unbound, so the device answers
+  no signing request of its job, also none for the leaves of the package that ran out. The device signs a package
+  only while a yes for that send stands (`spark-send-unconfirmed` otherwise, for example for a send declined between
+  the yes and the signature). What the user confirmed is kept in the memory of the session only: the app stores no
+  wallet data on the device. The rule holds without storage, because a confirmation is never restored, only given:
+  after a reload (a new `SparkDeviceSession`), and after `disconnect()`, a pause or a stop of the session, the device
+  knows no send, answers no signing request of any send job, and signs a package only inside a `send()` call, which
+  asks the user before every package it signs. A send signed before a reload is only followed.
+- **When nothing is renewed:** nothing is renewed once wallet-api holds a signature or may hold one
   (the answer of the signature was lost): such a send is only followed. An invoice whose send is already signed
   throws `SparkSendOpenError` with its `sendId`.
 - **Following:** after the signature `send` reads the send (`GET send/:id`, every second, up to

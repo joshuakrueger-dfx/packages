@@ -318,7 +318,9 @@ interface SendIntent {
 interface BoundSend {
   /**
    * The user said yes to this send on this device. Only then are the signing requests of its job answered
-   * (`prepareTransfer`, `prepareClaim`, `signFrost`, `signLeafRefundSpend`, `signMessage`).
+   * (`prepareTransfer`, `prepareClaim`, `signFrost`, `signLeafRefundSpend`, `signMessage`), and only then does the
+   * device sign a package of it. One yes signs one package: when the signed package ran out on its way to wallet-api,
+   * the send is unconfirmed again.
    */
   confirmed: boolean;
   /**
@@ -634,10 +636,12 @@ export class SparkDeviceSession implements SparkWalletSession {
    * A package that has run out before the signature, also while the user decided or on the way to wallet-api (410
    * `SparkRequestExpired`), is renewed (`POST send/:id/renew`) and prepared, checked and confirmed again, at most
    * `SPARK_SEND_MAX_RENEWALS` times (`spark-send-expired` then); `confirm` may ask for that itself with `'renew'`.
-   * Rule for a package renewed after the user's yes: with exactly the confirmed amount and fee it is signed without
-   * a second question (confirmed again while the passkey is required, for its own prompt); with a higher fee the send
-   * is rejected (`SparkFeeIncreasedError`: the confirmed fee is binding, nothing is signed); with a lower fee or
-   * another amount it is shown and confirmed again. Once wallet-api holds a
+   * Rule for a package renewed after the user's yes and before any signature: with exactly the confirmed amount and
+   * fee it is signed without a second question (confirmed again while the passkey is required, for its own prompt);
+   * with a higher fee the send is rejected (`SparkFeeIncreasedError`: the confirmed fee is binding, nothing is
+   * signed); with a lower fee or another amount it is shown and confirmed again. One yes signs one package: a package
+   * renewed after the device signed one (410 on its way) is always confirmed again, and until then the send is
+   * unbound. Once wallet-api holds a
    * signature, or may hold one (the answer was lost), the send is never renewed or signed again, only followed.
    *
    * The result names where the payment ended (`sparkSendResult`): `unknown` and `pending` must not be paid again.
@@ -732,7 +736,10 @@ export class SparkDeviceSession implements SparkWalletSession {
         // signature), and a passkey prompt opens only inside a click. So a renewed package is confirmed again then,
         // with a fresh challenge, even with the same amount and fee.
         let assertion: WalletPaymentConfirmation | undefined;
-        if (passkeyRequired || confirmed?.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat) {
+        // One signed package per confirmation: a yes the device has signed a package with is used up, so a package
+        // renewed after the signature (410 on its way) is confirmed again, whatever it costs.
+        const stands = this.boundSends.get(row.id)?.confirmed === true;
+        if (passkeyRequired || !stands || confirmed?.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat) {
           const sendId = row.id;
           // Everything asynchronous of the passkey runs here, before the confirm step is offered: the challenge for
           // this send is fetched now, so the confirming click opens the prompt with nothing in between.
@@ -789,9 +796,13 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
         progress('signing', row.id);
+        const signer = this.requireRunning();
+        // No package is signed without a yes of the user that stands: not for a send declined meanwhile, and not for
+        // one whose yes went into a signature before.
+        this.requireConfirmed(row.id);
         const signature = {
           type: 'transfer' as const,
-          signed: encodeSparkJson(await this.requireRunning().prepareTransfer(transfer)),
+          signed: encodeSparkJson(await signer.prepareTransfer(transfer)),
         };
         signedTransfer = true;
         // The device signed this package: its leaves are the ones it gives FROST shares for in the job of this send.
@@ -809,7 +820,8 @@ export class SparkDeviceSession implements SparkWalletSession {
             // nothing is signed for its leaves.
             signedTransfer = false;
             runOut = true;
-            remember(this.boundSends, row.id, { confirmed: true });
+            // The yes went into that signature: the send is unbound until the user confirms the new package.
+            remember(this.boundSends, row.id, { confirmed: false });
           } else if (isSparkAnswerTooLarge(error)) {
             // wallet-api did not take the signature and never will: it is not posted again. The send is closed
             // (refused below) and ends with its own code.
@@ -947,6 +959,16 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   private know(id: string): void {
     remember(this.boundSends, id, this.boundSends.get(id) ?? { confirmed: false });
+  }
+
+  /**
+   * Throws `spark-send-unconfirmed` unless the user's yes for the send `id` stands: the send was declined
+   * meanwhile, or the session forgot it.
+   */
+  private requireConfirmed(id: string): void {
+    if (this.boundSends.get(id)?.confirmed !== true) {
+      throw new WalletError('spark-send-unconfirmed', 'The send has no confirmation of the user that stands');
+    }
   }
 
   /**

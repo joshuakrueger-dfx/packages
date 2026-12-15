@@ -424,15 +424,16 @@ describe('SparkDeviceSession.send: every signature has its own assertion, starte
     expect(posts(context.api).map((post) => post.confirmation?.challengeId)).toEqual(['challenge-2']);
   });
 
-  it('still signs a renewed package with the same sats without a second question while the setting is off', async () => {
+  it('asks again for a package renewed after its signature ran out on the way, also while the setting is off', async () => {
     const context = await start(false);
     context.api.sparkSignSend.mockRejectedValueOnce(apiError('SparkRequestExpired', 410));
     context.api.sparkRenewSend.mockResolvedValue(sendRow('prepared', {}, 't2'));
 
     const { confirm, outcome } = send(context);
 
+    // One signed package per confirmation: the yes went into the first signature, with the same sats or not.
     expect((await outcome).result?.outcome).toBe('published');
-    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledTimes(2);
   });
 
   it(`fetches a new challenge every ${PAYMENT_CHALLENGE_REFRESH_MS / 1000} s while the user decides, and opens the newest`, async () => {
