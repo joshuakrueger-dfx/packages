@@ -138,6 +138,25 @@ describe('decodeWalletSparkSignContext', () => {
     expect(decodeWalletSparkSignContext(context({ leaves: [bad, leaf({ leafId: 'good' })] }))).toBeUndefined();
   });
 
+  it('reads only an object of its own fields: no list that carries them, and no fields of a prototype', () => {
+    expect(decodeWalletSparkSignContext(Object.assign([], context()))).toBeUndefined();
+    expect(decodeWalletSparkSignContext(Object.create(context()))).toBeUndefined();
+    expect(decodeWalletSparkSignContext(context({ leaves: [Object.assign([], leaf())] }))).toBeUndefined();
+    expect(decodeWalletSparkSignContext(context({ leaves: [Object.create(leaf())] }))).toBeUndefined();
+    // A leaf that owns all fields but one, which its prototype has.
+    const partly = Object.assign(Object.create({ verifyingKey: KEY }), without(leaf(), 'verifyingKey'));
+    expect(decodeWalletSparkSignContext(context({ leaves: [partly] }))).toBeUndefined();
+  });
+
+  it('reads a verifying key only as a compressed key: 33 bytes that begin with 02 or 03', () => {
+    const one = (verifyingKey: string) => decodeWalletSparkSignContext(context({ leaves: [leaf({ verifyingKey })] }));
+    expect(one(`02${'ab'.repeat(32)}`)).toBeDefined();
+    expect(one(`03${'ab'.repeat(32)}`)).toBeDefined();
+    for (const first of ['00', '01', '04', '05', '0a', '12', 'ff']) {
+      expect(one(`${first}${'ab'.repeat(32)}`)).toBeUndefined();
+    }
+  });
+
   it('reads the largest sequence, the longest id and the longest transaction, and nothing beyond them', () => {
     expect(WALLET_SPARK_SIGN_MAX_ID_LENGTH).toBe(128);
     expect(WALLET_SPARK_SIGN_MAX_TX_HEX).toBe(8192);
