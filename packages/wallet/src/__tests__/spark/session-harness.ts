@@ -63,8 +63,18 @@ export function signRequest(change: Partial<WalletSparkSignRequest>): WalletSpar
   };
 }
 
+/** The event loop's own `setImmediate`, taken before a test replaces the timers. */
+const realSetImmediate = setImmediate;
+
+/**
+ * Lets everything that is due run: the fake timers, and one turn of the real event loop for a signer that computes
+ * outside of them (the SDK's own signer).
+ */
 export async function flush(): Promise<void> {
-  for (let i = 0; i < 10; i++) await jest.advanceTimersByTimeAsync(0);
+  for (let i = 0; i < 10; i++) {
+    await jest.advanceTimersByTimeAsync(0);
+    await new Promise<void>((resolve) => realSetImmediate(resolve));
+  }
 }
 
 export interface SendShape {
