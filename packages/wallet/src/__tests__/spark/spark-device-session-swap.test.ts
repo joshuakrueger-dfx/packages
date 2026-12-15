@@ -210,16 +210,6 @@ describe('a send that needs a leaf swap: the confirmation', () => {
     await harness.session.disconnect();
   });
 
-  it('reports a read that fails while the send is being prepared', async () => {
-    const harness = await start();
-    harness.api.sparkSend.mockReset();
-    harness.api.sparkSend.mockRejectedValueOnce(apiError('Network error', 0));
-    const { ended } = await run(harness, swapSend(SEND_1, 1000, { status: 'requested' }));
-    await tick();
-    expect(ended.error).toMatchObject({ statusCode: 0 });
-    await harness.session.disconnect();
-  });
-
   it.each([
     ['declines', false, 'spark-send-declined', 'user-declined'],
     ['answers nothing that is a yes', 'yes' as unknown as boolean, 'spark-send-declined', 'user-declined'],
@@ -340,18 +330,19 @@ describe('a send that needs a leaf swap: what is checked before the user is aske
     });
   });
 
-  it.each([
-    ['a swap that is no object', 'swap'],
-    ['no swap', null],
-    ['no swap field', undefined],
-  ])(
-    'takes a prepared send without a package and with %s as a send without a package: refused',
-    async (_label, swap) => {
-      // No swap to confirm and no package to read: there is nothing the device could show or sign.
-      const ends: [unknown, Record<string, unknown>, string][] = [
-        [null, { code: 'spark-send-mismatch', mismatch: 'package-invalid' }, 'policy'],
-        [undefined, { code: 'spark-codec-invalid' }, 'invalid-request'],
-      ];
+  it('takes a prepared send without a package as a swap to confirm only when it names a swap, with or without the package field', async () => {
+    for (const pkg of [null, undefined]) {
+      const harness = await start();
+      const { shown } = await run(harness, swapSend(SEND_1, 1000, { package: pkg }), NEVER);
+      expect(shown.map((prepared) => prepared.swapSats)).toEqual([1000]);
+      await harness.session.disconnect();
+    }
+    // No swap to confirm and no package to read: there is nothing the device could show or sign.
+    const ends: [unknown, Record<string, unknown>, string][] = [
+      [null, { code: 'spark-send-mismatch', mismatch: 'package-invalid' }, 'policy'],
+      [undefined, { code: 'spark-codec-invalid' }, 'invalid-request'],
+    ];
+    for (const swap of ['swap', null, undefined]) {
       for (const [pkg, error, refusal] of ends) {
         const harness = await start();
         const { confirm, ended } = await run(harness, swapSend(SEND_1, 1000, { swap: swap as never, package: pkg }));
@@ -362,8 +353,8 @@ describe('a send that needs a leaf swap: what is checked before the user is aske
         expect(harness.signerCalls()).toEqual([]);
         await harness.session.disconnect();
       }
-    },
-  );
+    }
+  });
 
   it('checks the quote of an amount entered in fiat before the swap is shown', async () => {
     const fiat = { amount: '10.50', currency: 'chf' as const };
@@ -534,6 +525,15 @@ describe('a send that needs a leaf swap: while the swap runs', () => {
     await tick();
     expect(ended.error).toMatchObject({ code: 'SessionInvalid' });
     await harness.session.disconnect();
+
+    // Only while a swap runs: a read that is lost while the send is still being prepared ends the call, as before.
+    const preparing = await start();
+    preparing.api.sparkSend.mockReset();
+    preparing.api.sparkSend.mockRejectedValueOnce(apiError('Network error', 0));
+    const requested = await run(preparing, swapSend(SEND_1, 1000, { status: 'requested' }));
+    await tick();
+    expect(requested.ended.error).toMatchObject({ statusCode: 0 });
+    await preparing.session.disconnect();
   });
 
   it('gives up when no package is stored in time, and answers nothing of the job after that', async () => {
