@@ -224,6 +224,8 @@ describe('the sign policy pins the operators of every call that names them', () 
   const context: SparkSignContext = {
     receives: new Map([['r-1', { method: 'bolt11' }]]),
     sends: new Set(['s-1']),
+    // The user confirmed these sends: only then are the signing requests of their jobs answered.
+    confirmedSend: () => true,
   };
   const transfer = (change: Record<string, unknown> = {}) => ({
     transferId: 't',

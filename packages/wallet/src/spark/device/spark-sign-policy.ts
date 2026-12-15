@@ -41,8 +41,18 @@ export interface StartedReceive {
 export interface SparkSignContext {
   /** Receives the user started on this device, by id. */
   receives: ReadonlyMap<string, StartedReceive>;
-  /** Sends the user confirmed on this device (ids; a `Set` or the keys of a `Map`). */
+  /**
+   * Sends this device created or took up (ids; a `Set` or the keys of a `Map`): the `send` jobs it knows. Knowing a
+   * send is not a confirmation: see {@link confirmedSend}.
+   */
   sends: { has(id: string): boolean };
+  /**
+   * Whether the user has confirmed the send `sendId` on this device (the answer `true` of `confirm`, and the passkey
+   * where it is required). Before that, and after a decline, a `send` job gets public keys only: no
+   * `prepareTransfer`, `prepareClaim`, `signFrost`, `signLeafRefundSpend` or `signMessage`. Without this function no
+   * send counts as confirmed.
+   */
+  confirmedSend?: (sendId: string) => boolean;
   /**
    * Spark network of the session (default mainnet): a leaf swap is signed only to the SSP pinned for this network
    * (`SPARK_NETWORKS`), so never to the SSP of the other one. An unknown network refuses every transfer.
@@ -104,6 +114,8 @@ export type SparkRefusalReason =
   | 'unknown-job'
   | 'invalid-job-ref'
   | 'unbound-job'
+  /** A request that signs, encrypts key shares or prepares a claim in a `send` job the user has not confirmed. */
+  | 'unconfirmed-send'
   | 'method-not-allowed'
   | 'wrong-job'
   | 'wrong-receive'
@@ -207,6 +219,9 @@ const NEVER: readonly string[] = [
   'signSparkInvoice',
 ];
 
+/** The methods that answer public keys: nothing is signed, encrypted or prepared by them. */
+const PUBLIC_DATA: readonly string[] = ['getIdentityPublicKey', 'getPublicKeyForLeaf'];
+
 /** The `userStatement` of a request object (the first argument). */
 function userStatement(args: unknown[]): unknown {
   return isRecord(args[0]) ? args[0].userStatement : undefined;
@@ -246,7 +261,13 @@ function bindJob(request: DecodedSignRequest, context: SparkSignContext): SparkS
   }
   if (typeof request.jobRef !== 'string') return refuse('invalid-request', 'invalid-job-ref');
   const bound = job === 'receive' ? context.receives.has(request.jobRef) : context.sends.has(request.jobRef);
-  return bound ? ALLOW : refuse('policy', 'unbound-job');
+  if (!bound) return refuse('policy', 'unbound-job');
+  // A send is bound at the user's confirmation, not at its creation: until the user said yes, its job gets public
+  // keys and nothing else.
+  if (job === 'send' && !PUBLIC_DATA.includes(request.method) && context.confirmedSend?.(request.jobRef) !== true) {
+    return refuse('policy', 'unconfirmed-send');
+  }
+  return ALLOW;
 }
 
 function decideBreez(request: DecodedSignRequest, args: unknown[], context: SparkSignContext): SparkSignDecision {

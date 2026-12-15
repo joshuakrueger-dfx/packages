@@ -293,9 +293,11 @@ describe('FROST rule: only a leaf of a request the device answered in the same j
   });
 
   it('does not sign for the leaf of one job in another job', async () => {
-    const { frost, refund, claim, signedLeaves, session, openSend } = await start();
-    await openSend(SEND_1, [transferLeaf('leaf-p')]);
-    await openSend(SEND_2, [transferLeaf('leaf-q')]);
+    const { api, frost, refund, claim, signedLeaves, session, openSend } = await start();
+    // Both sends are confirmed and on their way: only then are the requests of their jobs answered.
+    api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
+    await openSend(SEND_1, [transferLeaf('leaf-p')], true);
+    await openSend(SEND_2, [transferLeaf('leaf-q')], true);
     expect(await claim(CLAIM, ['leaf-a'])).toBe('signed');
     expect(await claim(sendJob('s-1'), ['leaf-s'], OTHER_TRANSFER)).toBe('signed');
 
@@ -361,8 +363,10 @@ describe('FROST rule: a signature with an adaptor only for the leaves of a leaf 
   const adaptor = { adaptorPublicKey: [2, 1] };
 
   it('signs with an adaptor for a leaf the device gave away in a leaf swap of the same job, and no other', async () => {
-    const { frost, refund, claim, swap, signedLeaves, session, openSend } = await start();
-    await openSend(SEND_1, [transferLeaf('leaf-p')]);
+    const { api, frost, refund, claim, swap, signedLeaves, session, openSend } = await start();
+    // The send is confirmed and on its way: only then are the requests of its job answered.
+    api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
+    await openSend(SEND_1, [transferLeaf('leaf-p')], true);
     const job = sendJob('s-1');
     expect(await frost(job, frostJob('leaf-w', adaptor))).toBe(REFUSED);
     expect(await swap(job, [transferLeaf('leaf-w'), transferLeaf('leaf-v')])).toBe('signed');
@@ -567,6 +571,8 @@ describe('FROST rule: the policy on its own', () => {
     return {
       receives: new Map([['r-1', { method: 'bolt11' }]]),
       sends: new Set(['s-1', 's-2']),
+      // The user confirmed these sends: only then are the signing requests of their jobs answered.
+      confirmedSend: () => true,
       leaves,
       packageLeaves: (sendId) => (sendId === 's-2' ? ['leaf-p'] : undefined),
     };

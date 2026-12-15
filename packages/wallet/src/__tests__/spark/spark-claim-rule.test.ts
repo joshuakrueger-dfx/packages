@@ -280,13 +280,14 @@ async function start(claims: Claim[] = [CLAIM], options: Partial<SparkDeviceSess
   /** Every message the SDK's signer was asked to sign, as hex. The identity proof is not signed by this signer. */
   const signedMessages = () =>
     signers.sparkSigner.signMessage.mock.calls.map(([bytes]) => Buffer.from(bytes as Uint8Array).toString('hex'));
-  /** Starts a send of this device and leaves it waiting for the user, so that the session is bound to send `id`. */
+  /**
+   * Starts a send of this device that the user confirms, so that the session is bound to send `id`: a send is bound
+   * at the user's yes. The answer to its signature does not come back, so the send stays on its way.
+   */
   const openSend = async (id: string, clientRequestId: string) => {
     api.sparkCreateSend.mockResolvedValueOnce(preparedSend(id, clientRequestId));
-    void session.send(
-      { destination: RECEIVER.address, amountSats: 1000, clientRequestId },
-      () => new Promise<boolean>(() => undefined),
-    );
+    api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
+    void session.send({ destination: RECEIVER.address, amountSats: 1000, clientRequestId }, () => true);
     await flush();
   };
   return { api, signers, session, deliver, prepareClaim, signMessage, signedMessages, openSend };
@@ -606,6 +607,8 @@ describe('Claim signature rule: the policy checks the job on its own, before it 
   const context = {
     receives: new Map([['r-1', { method: 'bolt11' as const }]]),
     sends: new Set(['s-1']),
+    // The user confirmed these sends: only then are the signing requests of their jobs answered.
+    confirmedSend: () => true,
     claims: yesToAll,
   };
   const decide = (job: string, jobRef: string | null) =>

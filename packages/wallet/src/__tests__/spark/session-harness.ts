@@ -1,0 +1,342 @@
+import type { WalletSparkReceive, WalletSparkSend, WalletSparkSignRequest } from '@dfx.swiss/core';
+import fixture from '../fixtures/derivation-v1.json';
+import { KeyRing } from '../../derivation/keyring';
+import { SparkDeviceSession, SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../index';
+import type { SparkDeviceSessionOptions } from '../../index';
+import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
+import type { SdkExternalSigners } from '../../spark/sdk-types';
+import {
+  apiError,
+  claimLeaf,
+  claimRequest,
+  FAKE_ACCOUNT_ID,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  OPERATOR_RECIPIENTS,
+  OPERATOR_THRESHOLD,
+} from './fake-signers';
+
+/**
+ * A running `SparkDeviceSession` for tests in which wallet-api is the party under suspicion: the session, its policy
+ * and its rules are the real ones, wallet-api is a fake the test scripts, and the SDK's signer is a fake that records
+ * what it was asked to sign (or the real one, when the test passes a loader).
+ */
+
+export const NOW = Date.parse('2026-12-01T12:00:00.000Z');
+/** The wallet of another vector: the receiver of the sends, and the second key ring. */
+export const OTHER = fixture.vectors[1];
+export const RECEIVER = OTHER.spark;
+export const SSP = Array.from(Buffer.from(SPARK_SSP_IDENTITY_PUBLIC_KEY, 'hex'));
+export const RECEIVER_KEY = Array.from(Buffer.from(RECEIVER.identityPublicKey, 'hex'));
+export const TRANSFER = '01a26576-a3f9-7f03-8dc2-a1264c16aaad';
+
+export type Job = { job: string; jobRef: string | null };
+export const SESSION: Job = { job: 'session', jobRef: null };
+export const CLAIM: Job = { job: 'claim', jobRef: null };
+export const sendJob = (id: string): Job => ({ job: 'send', jobRef: id });
+export const receiveJob = (id: string): Job => ({ job: 'receive', jobRef: id });
+
+export const REFUSED = 'refused: policy';
+
+/** The second key ring: another wallet on the same device. */
+export function otherKeys(): KeyRing {
+  return KeyRing.fromMnemonic(OTHER.mnemonic, { bitcoinNetwork: 'mainnet' });
+}
+
+let nextId = 0;
+
+export function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRequest {
+  nextId++;
+  return {
+    id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
+    job: 'claim',
+    jobRef: null,
+    signer: 'spark',
+    method: 'signFrost',
+    request: { args: [] },
+    createdAt: new Date(Date.now()).toISOString(),
+    expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    ...change,
+  };
+}
+
+export async function flush(): Promise<void> {
+  for (let i = 0; i < 10; i++) await jest.advanceTimersByTimeAsync(0);
+}
+
+export interface SendShape {
+  id: string;
+  clientRequestId: string;
+  amountSat?: number;
+  feeSat?: number;
+  /** The receiver of the transfer; default the identity inside the confirmed address. */
+  receiverPublicKey?: number[];
+  transferId?: string;
+}
+
+/** A prepared Spark-address send to {@link RECEIVER} whose package gives away `leaves`. */
+export function preparedSend(
+  send: SendShape,
+  leaves: unknown[],
+  change: Partial<WalletSparkSend> = {},
+): WalletSparkSend {
+  const amountSat = send.amountSat ?? 1000;
+  const feeSat = send.feeSat ?? 5;
+  const pkg = {
+    type: 'transfer',
+    prepareTransfer: {
+      transferId: send.transferId ?? 't',
+      receiverPublicKey: send.receiverPublicKey ?? RECEIVER_KEY,
+      leaves,
+      operatorRecipients: OPERATOR_RECIPIENTS,
+      threshold: OPERATOR_THRESHOLD,
+    },
+    amountSat,
+    feeSat,
+    target: { type: 'spark', address: RECEIVER.address },
+  };
+  return {
+    id: send.id,
+    destination: RECEIVER.address,
+    kind: 'sparkAddress',
+    invoiceExpiresAt: null,
+    amountSats: 1000,
+    amountFiat: null,
+    rate: null,
+    clientRequestId: send.clientRequestId,
+    status: 'prepared',
+    package: pkg,
+    amountSat,
+    feeSat,
+    target: pkg.target,
+    paymentId: null,
+    errorCode: null,
+    createdAt: new Date(NOW).toISOString(),
+    preparedAt: null,
+    signedAt: null,
+    publishedAt: null,
+    expiresAt: new Date(NOW + 600_000).toISOString(),
+    updatedAt: new Date(NOW).toISOString(),
+    ...change,
+  };
+}
+
+export const SEND_1: SendShape = { id: 's-1', clientRequestId: '0193002d-0000-7000-8000-0000000000a1' };
+export const SEND_2: SendShape = { id: 's-2', clientRequestId: '0193002d-0000-7000-8000-0000000000a2' };
+
+export function receiveRow(id: string, change: Partial<WalletSparkReceive> = {}): WalletSparkReceive {
+  return {
+    id,
+    method: 'bolt11',
+    amountSats: 1000,
+    description: null,
+    status: 'ready',
+    paymentRequest: 'lnbc1example',
+    feeSats: 0,
+    errorCode: null,
+    createdAt: new Date(NOW).toISOString(),
+    updatedAt: new Date(NOW).toISOString(),
+    ...change,
+  } as WalletSparkReceive;
+}
+
+function environment() {
+  const state = { visible: true };
+  const listeners = new Set<() => void>();
+  return {
+    visible: () => state.visible,
+    online: () => true,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    show(visible: boolean) {
+      state.visible = visible;
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+export type FakeSigners = ReturnType<typeof fakeSigners>;
+
+export interface HarnessOptions {
+  /** Options of the session, e.g. a loader of the real SDK. */
+  session?: Partial<SparkDeviceSessionOptions>;
+  /** The key ring the session connects with first; default the known-answer wallet. */
+  keys?: KeyRing;
+}
+
+/**
+ * Starts a session for the known-answer wallet. Its fake loader hands out one set of fake signers per mnemonic:
+ * `signers` for the known-answer wallet, `otherSigners` for {@link otherKeys}.
+ */
+export async function startSession(options: HarnessOptions = {}) {
+  const api = fakeWalletApi();
+  const signers = fakeSigners();
+  const otherSigners = fakeSigners(OTHER.spark.identityPublicKey);
+  const env = environment();
+  const loader = {
+    load: jest.fn(async () => ({
+      defaultExternalSigners: jest.fn(
+        (mnemonic: string): SdkExternalSigners => (mnemonic === OTHER.mnemonic ? otherSigners : signers),
+      ),
+    })),
+  };
+  let waiting: ((value: { requests: WalletSparkSignRequest[] }) => void)[] = [];
+  let failing: ((error: unknown) => void)[] = [];
+  api.sparkSignRequests.mockImplementation(
+    () =>
+      new Promise((resolve, reject) => {
+        waiting.push(resolve);
+        failing.push(reject);
+      }),
+  );
+  const session = new SparkDeviceSession({
+    paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
+    enabled: true,
+    api,
+    loader,
+    environment: env,
+    token: 'tok',
+    accountId: FAKE_ACCOUNT_ID,
+    random: () => 0,
+    ...options.session,
+  });
+  await session.connect(options.keys ?? katKeys());
+  await flush();
+
+  /** Hands the session sign requests, as its long poll would, and lets it answer them. */
+  const deliver = async (requests: WalletSparkSignRequest[]): Promise<void> => {
+    await flush();
+    const resolve = waiting[waiting.length - 1];
+    waiting = [];
+    failing = [];
+    resolve({ requests });
+    await flush();
+  };
+  /** What the device did with `request`: `signed`, or `refused: <code>`. */
+  const outcome = (request: WalletSparkSignRequest): string => {
+    const refused = api.sparkRefuseSignRequest.mock.calls.find(([id]) => id === request.id);
+    if (refused) return `refused: ${(refused[1] as { code: string }).code}`;
+    expect(api.sparkAnswerSignRequest.mock.calls.map(([id]) => id)).toContain(request.id);
+    return 'signed';
+  };
+  /** The answer the device posted for `request` (still in the wire format), or `undefined` when it refused. */
+  const answerOf = (request: WalletSparkSignRequest): unknown =>
+    (api.sparkAnswerSignRequest.mock.calls.find(([id]) => id === request.id)?.[1] as { answer: unknown } | undefined)
+      ?.answer;
+  /** Hands the session one sign request and answers how the device decided: `signed` or `refused: <code>`. */
+  const ask = async (job: Job, method: string, args: unknown[]): Promise<string> => {
+    const request = signRequest({ ...job, method, request: { args } });
+    await deliver([request]);
+    return outcome(request);
+  };
+  /** The round of the long poll fails: the session is announced again, with the signer kept. */
+  const failRound = async () => {
+    await flush();
+    const reject = failing[failing.length - 1];
+    waiting = [];
+    failing = [];
+    reject(apiError('SparkSessionRequired', 409));
+    await flush();
+  };
+  const frost = (job: Job, ...jobs: unknown[]) => ask(job, 'signFrost', [jobs]);
+  const refund = (job: Job, leafId: string) => ask(job, 'signLeafRefundSpend', [{ id: leafId }, { $bytes: '0101' }]);
+  /** The sync service asks the device to prepare the claim of `leaves` in `job`. */
+  const claim = (job: Job, leaves: string[], transferId = TRANSFER, change: Record<string, unknown> = {}) =>
+    ask(job, 'prepareClaim', [claimRequest(transferId, { leaves: leaves.map(claimLeaf), ...change })]);
+  /** The sync service asks the device to sign a transfer that gives `leaves` away in `job`, by default to the SSP. */
+  const transfer = (job: Job, leaves: unknown[], change: Record<string, unknown> = {}) =>
+    ask(job, 'prepareTransfer', [
+      {
+        transferId: 't',
+        receiverPublicKey: SSP,
+        leaves,
+        operatorRecipients: OPERATOR_RECIPIENTS,
+        threshold: OPERATOR_THRESHOLD,
+        ...change,
+      },
+    ]);
+  /** The sync service asks for the preimage shares of the receive of `job`. */
+  const lightningReceive = (job: Job) =>
+    ask(job, 'prepareLightningReceive', [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: OPERATOR_THRESHOLD }]);
+  /** Every call of a signer that signs, encrypts key shares or prepares a claim: `[method, first argument]`. */
+  const signerCalls = (of: FakeSigners = signers): [string, unknown][] =>
+    ['prepareTransfer', 'prepareClaim', 'signFrost', 'signLeafRefundSpend', 'signMessage', 'prepareLightningReceive']
+      .flatMap((method) => of.sparkSigner[method].mock.calls.map((call): [string, unknown] => [method, call[0]]))
+      .concat(
+        of.sparkSigner.signSparkInvoice.mock.calls.map((call): [string, unknown] => ['signSparkInvoice', call[0]]),
+      );
+  /**
+   * Starts a send of this device with `rows` as the answers of wallet-api: the first to `POST send`, the following to
+   * each renewal. `decide` answers the user each time the device asks; the default never answers. Returns the calls
+   * of `confirm` and the promise of the send, whose rejection is caught (read it with `ended`).
+   */
+  const openSend = async (
+    rows: WalletSparkSend[],
+    decide: (asked: number) => boolean | 'renew' | Promise<boolean | 'renew'> = () => new Promise(() => undefined),
+  ) => {
+    const [first, ...renewed] = rows;
+    api.sparkCreateSend.mockResolvedValueOnce(first);
+    for (const row of renewed) api.sparkRenewSend.mockResolvedValueOnce(row);
+    const confirm = jest.fn((_prepared: unknown) => decide(confirm.mock.calls.length));
+    const state: { error?: unknown; result?: unknown } = {};
+    void session
+      .send(
+        { destination: RECEIVER.address, amountSats: 1000, clientRequestId: first.clientRequestId as string },
+        confirm,
+      )
+      .then(
+        (result) => (state.result = result),
+        (error: unknown) => (state.error = error),
+      );
+    await flush();
+    return { confirm, ended: state };
+  };
+  /** Starts a BOLT11 receive of this device: `POST receive` answers a ready row with `id`. */
+  const openReceive = async (id: string, change: Partial<WalletSparkReceive> = {}) => {
+    api.sparkCreateReceive.mockResolvedValueOnce(receiveRow(id, change));
+    return session.receive({ method: (change.method as 'bolt11' | undefined) ?? 'bolt11', amountSats: 1000 });
+  };
+  /** The long poll comes back without a request: the loop goes round once. */
+  const idle = () => deliver([]);
+  /** Ends the session and starts it again with `keys`. */
+  const reconnect = async (keys: KeyRing) => {
+    await session.disconnect();
+    await session.connect(keys);
+    await flush();
+  };
+  return {
+    api,
+    signers,
+    otherSigners,
+    session,
+    env,
+    loader,
+    deliver,
+    outcome,
+    answerOf,
+    ask,
+    frost,
+    refund,
+    claim,
+    transfer,
+    lightningReceive,
+    signerCalls,
+    openSend,
+    openReceive,
+    failRound,
+    idle,
+    reconnect,
+  };
+}
+
+export function useFakeClock(): void {
+  beforeEach(() => {
+    jest.useFakeTimers({ now: NOW });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+}

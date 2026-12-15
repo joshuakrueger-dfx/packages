@@ -314,6 +314,20 @@ interface SendIntent {
   clientRequestId: string;
 }
 
+/** What the session keeps of a send it created or took up. */
+interface BoundSend {
+  /**
+   * The user said yes to this send on this device. Only then are the signing requests of its job answered
+   * (`prepareTransfer`, `prepareClaim`, `signFrost`, `signLeafRefundSpend`, `signMessage`).
+   */
+  confirmed: boolean;
+  /**
+   * The leaves of the package the device signed for this send (the ids of the keys they are held under): the leaves
+   * it gives FROST shares for in the job of the send. Absent while no package is signed.
+   */
+  leaves?: readonly string[];
+}
+
 const STOP_CODES: Readonly<Record<string, SparkDeviceStopReason>> = {
   'keyring-wiped': 'locked',
   'spark-identity-mismatch': 'identity-mismatch',
@@ -406,11 +420,11 @@ export class SparkDeviceSession implements SparkWalletSession {
   private creating = 0;
   private readonly receives = new Map<string, StartedReceive>();
   /**
-   * Sends the user confirmed in this session; only their sign requests are answered. Once the device has signed the
-   * package of a send, the value holds the leaves of that package (the ids of the keys they are held under): the
-   * leaves the device gives FROST shares for in the job of that send.
+   * The sends this device created or took up in this session ({@link BoundSend}). A send is bound at the user's
+   * confirmation, not at its creation: until `confirm` answered `true` (and the passkey, where it is required), the
+   * sign requests of its job get public keys only.
    */
-  private readonly confirmedSends = new Map<string, readonly string[] | true>();
+  private readonly boundSends = new Map<string, BoundSend>();
   /**
    * The leaves of the `prepareClaim` and `prepareTransfer` sign requests this device answered, per job: the only
    * leaves `signFrost` and `signLeafRefundSpend` sign for (README "FROST rule"). They end with the open claims.
@@ -593,7 +607,7 @@ export class SparkDeviceSession implements SparkWalletSession {
    * wallet-api refuses this for a send that is not `prepared` (409 `SparkRequestClosed`).
    */
   async declineSend(id: string): Promise<WalletSparkSend> {
-    this.confirmedSends.delete(id);
+    this.boundSends.delete(id);
     return this.stored(id, () => this.options.api.sparkRefuseSend(id, { code: 'user-declined' }, this.options.token));
   }
 
@@ -682,7 +696,7 @@ export class SparkDeviceSession implements SparkWalletSession {
             continue;
           }
           // Failed or refused before any signature: closed; a new payment needs a new request id.
-          this.confirmedSends.delete(row.id);
+          this.boundSends.delete(row.id);
           return sparkSendResult(row);
         }
 
@@ -754,6 +768,7 @@ export class SparkDeviceSession implements SparkWalletSession {
             // The user asked for a current package instead of confirming: nothing is confirmed any more, and the
             // new package is shown with whatever it costs.
             confirmed = undefined;
+            remember(this.boundSends, row.id, { confirmed: false });
             row = await renew();
             continue;
           }
@@ -763,6 +778,8 @@ export class SparkDeviceSession implements SparkWalletSession {
           // (`passkey-declined`), or one that was not started in the click (`passkey-not-started`), ends the send
           // unsigned; it is refused at wallet-api.
           assertion = await approval.confirmation();
+          // Only now is the send bound: from the user's yes on, the sign requests of its job are answered.
+          remember(this.boundSends, row.id, { confirmed: true });
         }
 
         // Checked again: the user may have taken long enough for the package to run out.
@@ -778,7 +795,7 @@ export class SparkDeviceSession implements SparkWalletSession {
         };
         signedTransfer = true;
         // The device signed this package: its leaves are the ones it gives FROST shares for in the job of this send.
-        remember(this.confirmedSends, row.id, sparkTransferLeafIds(transfer));
+        remember(this.boundSends, row.id, { confirmed: true, leaves: sparkTransferLeafIds(transfer) });
         let runOut = false;
         try {
           row = await api.sparkSignSend(
@@ -792,7 +809,7 @@ export class SparkDeviceSession implements SparkWalletSession {
             // nothing is signed for its leaves.
             signedTransfer = false;
             runOut = true;
-            remember(this.confirmedSends, row.id, true);
+            remember(this.boundSends, row.id, { confirmed: true });
           } else if (isSparkAnswerTooLarge(error)) {
             // wallet-api did not take the signature and never will: it is not posted again. The send is closed
             // (refused below) and ends with its own code.
@@ -820,7 +837,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       // Nothing more is signed for a send that failed its check, was declined or could not be signed. A send whose
       // transfer is signed stays bound even if posting the signature failed: wallet-api may have stored it.
       if (!signedTransfer) {
-        this.confirmedSends.delete(row.id);
+        this.boundSends.delete(row.id);
         // A prepared send this device will not sign is closed at once, so it does not count as open until it expires.
         if (row.status === 'prepared') await this.refuseSend(row.id, error);
       }
@@ -901,7 +918,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     for (let attempt = 1; ; attempt++) {
       try {
         const created = await api.sparkCreateSend(body, token);
-        remember(this.confirmedSends, created.id, true);
+        this.know(created.id);
         return created;
       } catch (error) {
         const sendId = (error as { sendId?: unknown } | null)?.sendId;
@@ -910,7 +927,7 @@ export class SparkDeviceSession implements SparkWalletSession {
           // Another destination cannot hold this invoice; such an answer is not taken up.
           if (open.destination !== text) throw error;
           if (isSigned(open)) throw new SparkSendOpenError(open.id);
-          remember(this.confirmedSends, open.id, true);
+          this.know(open.id);
           return open.status === 'requested' ? open : await api.sparkRenewSend(open.id, token);
         }
         // 429: the account used the requests of this minute (the budget `POST send` shares with the destination
@@ -922,6 +939,14 @@ export class SparkDeviceSession implements SparkWalletSession {
         await wait(SPARK_REQUEST_POLL_MS);
       }
     }
+  }
+
+  /**
+   * The device knows the send `id` from now on: a send it created or took up. That is no confirmation; a send it
+   * knows already keeps what the user decided about it.
+   */
+  private know(id: string): void {
+    remember(this.boundSends, id, this.boundSends.get(id) ?? { confirmed: false });
   }
 
   /**
@@ -1103,13 +1128,11 @@ export class SparkDeviceSession implements SparkWalletSession {
       { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args },
       {
         receives: this.receives,
-        sends: this.confirmedSends,
+        sends: this.boundSends,
+        confirmedSend: (sendId) => this.boundSends.get(sendId)?.confirmed === true,
         claims: this.claims,
         leaves: this.leaves,
-        packageLeaves: (sendId) => {
-          const leaves = this.confirmedSends.get(sendId);
-          return Array.isArray(leaves) ? leaves : undefined;
-        },
+        packageLeaves: (sendId) => this.boundSends.get(sendId)?.leaves,
         network: this.network,
         // A login challenge is signed only for the identity of this signer, at the time of this device.
         identityPublicKey: signer.identityPublicKey,

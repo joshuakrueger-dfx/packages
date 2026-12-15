@@ -36,6 +36,8 @@ const context: SparkSignContext = {
     ['r-spark', { method: 'sparkAddress' }],
   ]),
   sends: new Set(['s-1']),
+  // The user confirmed these sends: only then are the signing requests of their jobs answered.
+  confirmedSend: () => true,
   identityPublicKey: KAT_IDENTITY,
   now: NOW,
   // The leaf `leaf` came with a claim the device answered in the job `claim`, and is one of a leaf swap it answered

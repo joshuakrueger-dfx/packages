@@ -87,6 +87,8 @@ function splice(bytes: Buffer, at: number, count: number, ...replacement: (Buffe
 const context: SparkSignContext = {
   receives: new Map([['r-1', { method: 'bolt11' }]]),
   sends: new Set(['s-1']),
+  // The user confirmed these sends: only then are the signing requests of their jobs answered.
+  confirmedSend: () => true,
   identityPublicKey: KAT_IDENTITY,
   now: NOW,
 };

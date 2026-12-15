@@ -173,12 +173,20 @@ seed, and only as ciphertext (section "Imported seeds").
   `disconnect()` when the wallet locks; otherwise the session notices the wiped key ring at its next round.
 - **Policy (spike 6.2):** every sign request names the job of the sync service that caused it. The device signs
   `signAuthenticationChallenge` only for job `session` and only for a login challenge of this identity
-  ([Login challenge rule](#login-challenge-rule)), `prepareClaim` only for `claim` and for a `send` of this device
-  (whose leaf swap with the SSP ends with the claim of the leaves that come back), `prepareLightningReceive`
+  ([Login challenge rule](#login-challenge-rule)), `prepareClaim` only for `claim` and for a `send` the user
+  confirmed on this device (whose leaf swap with the SSP ends with the claim of the leaves that come back),
+  `prepareLightningReceive`
   only for a BOLT11 `receive` the user started on this device,
   `prepareTransfer` only as a leaf swap whose receiver is the pinned SSP identity, and `signFrost` and
   `signLeafRefundSpend` never in the job `session` and only for a leaf the device has seen in a request it accepted
   in the same job ([FROST rule](#frost-rule); a `receive` or `send` job must be one of this device).
+  **A send is bound at the user's confirmation, not at its creation:** from `POST send` until `confirm` answered
+  `true` (and the passkey answered, where it is required) the device knows the send but answers only public keys in
+  its job; `prepareTransfer`, `prepareClaim`, `signFrost`, `signLeafRefundSpend` and `signMessage` are refused with
+  `policy` (reason `unconfirmed-send`), at once and without holding the request back. The same holds while the user
+  asked for a current package with `'renew'`, and after a decline the send is unknown again. So a leaf swap with the
+  SSP is signed only inside a confirmed send: a sync service that swaps while it prepares a send, before the user
+  saw it, gets no signature for that swap.
   Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. The complete list of what the identity
   key signs, and the table of every method the device answers, are in
   [What the device signs](#what-the-device-signs). `signMessage` signs one message only: the
@@ -750,7 +758,8 @@ invoice (`ReceivePaymentMethod::SparkInvoice`, `create_spark_invoice`), which wa
 **Every signer method the device answers, and what it checks.** A method not listed is refused: the static-deposit
 methods, watchtower recovery, `prepareTokenTransaction`, `signSparkInvoice` and the whole Breez signer with `policy`,
 an unknown method with `unknown-method`. Every request must name a known job, and a `receive` or `send` job must be one this device
-started (`policy` otherwise).
+started (`policy` otherwise). In the job of a send the user has not confirmed yet, only the two public-key methods
+are answered; `send` in the table below means a send the user confirmed.
 
 | Method                        | Jobs                                    | What the device checks before the signer is called                                                                                                                                                              | What it cannot check                                             |
 | ----------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
