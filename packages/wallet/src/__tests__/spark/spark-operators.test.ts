@@ -34,6 +34,7 @@ import {
   fakeModule,
   fakeSigners,
   katKeys,
+  withRequestContext,
 } from './fake-signers';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -242,7 +243,6 @@ describe('the sign policy pins the operators of every call that names them', () 
     ['prepareClaim', 'claim', null, (change) => claimRequest(TRANSFER_ID, change)],
     ['prepareClaim', 'send', 's-1', (change) => claimRequest(TRANSFER_ID, change)],
     ['prepareTransfer', 'send', 's-1', transfer],
-    ['prepareTransfer', 'claim', null, transfer],
     ['prepareLightningReceive', 'receive', 'r-1', request],
   ];
   const decide = (
@@ -483,7 +483,7 @@ describe('SparkDeviceSession on a local network answers a claim only for the ope
 
   function prepareClaim(operatorRecipients: unknown, threshold: number): WalletSparkSignRequest {
     nextId++;
-    return {
+    return withRequestContext({
       id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
       job: 'claim',
       jobRef: null,
@@ -492,7 +492,7 @@ describe('SparkDeviceSession on a local network answers a claim only for the ope
       request: { args: [claimRequest(TRANSFER_ID, { operatorRecipients, threshold })] },
       createdAt: new Date(NOW).toISOString(),
       expiresAt: new Date(NOW + 60_000).toISOString(),
-    };
+    });
   }
 
   async function run(localOperators: SparkOperatorSet | undefined, requests: WalletSparkSignRequest[]) {

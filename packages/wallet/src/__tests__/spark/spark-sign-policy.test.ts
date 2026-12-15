@@ -12,12 +12,10 @@ import {
   KAT_IDENTITY,
   OTHER_IDENTITY,
   OPERATOR_RECIPIENTS,
-  claimLeaf,
   claimRequest,
   operatorLoginChallenge,
-  transferLeaf,
 } from './fake-signers';
-import { SparkLeafRule } from '../../spark/device/spark-leaf-rule';
+import { SparkSighashRule } from '../../spark/device/spark-sighash-rule';
 
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
 const OTHER = Array.from(hexToBytes(OTHER_IDENTITY));
@@ -26,9 +24,11 @@ const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 /** A login challenge of an operator for the identity of the context, of now. */
 const CHALLENGE = Uint8Array.from(operatorLoginChallenge({ timestamp: NOW / 1000 }));
 
-const LEAVES = new SparkLeafRule();
-LEAVES.answered('claim', null, 'prepareClaim', { leaves: [claimLeaf('leaf')] });
-LEAVES.answered('send', 's-1', 'prepareTransfer', { leaves: [transferLeaf('leaf')] });
+/** The hash `01` of the leaf `leaf`, verifying key `02`: what the FROST jobs below ask to sign. */
+const EXPECTED = { leafId: 'leaf', sighash: '01', verifyingKey: '02' };
+const SIGHASHES = new SparkSighashRule();
+SIGHASHES.expect('claim', null, [{ ...EXPECTED, adaptor: false }]);
+SIGHASHES.expect('send', 's-1', [{ ...EXPECTED, adaptor: true }]);
 
 const context: SparkSignContext = {
   receives: new Map([
@@ -40,9 +40,9 @@ const context: SparkSignContext = {
   confirmedSend: () => true,
   identityPublicKey: KAT_IDENTITY,
   now: NOW,
-  // The leaf `leaf` came with a claim the device answered in the job `claim`, and is one of a leaf swap it answered
-  // in its send `s-1` (`spark-leaf-rule.test.ts` has the rule itself).
-  leaves: LEAVES,
+  // The device computed that hash for a claim it answered in the job `claim`, and for the cpfp refund of a leaf swap
+  // it answered in its send `s-1` (`spark-sighash-rule.test.ts` has the rule itself).
+  sighashes: SIGHASHES,
 };
 
 /** The jobs as the sync service names them, each bound to a request of this device where it needs one. */
@@ -90,9 +90,9 @@ const ALLOWED_IN: Record<string, JobName[]> = {
   getStaticDepositPublicKey: [],
   signAuthenticationChallenge: ['session'],
   signMessage: [], // only a claim signing payload of this device, which this context has none of
-  signLeafRefundSpend: ['claim', 'send'], // only for a leaf of the job, and never in `session`
-  signFrost: ['claim', 'send'],
-  prepareTransfer: ALL_JOBS, // receiver = pinned SSP (leaf swap)
+  signLeafRefundSpend: [], // a full signature of a leaf key over given bytes: never
+  signFrost: ['claim', 'send'], // only a hash the device computed itself in the job
+  prepareTransfer: ['send'], // a leaf swap with the pinned SSP, inside a send the user confirmed
   prepareClaim: ['claim', 'send'], // a send of this device claims what its leaf swap brings back
   prepareLightningReceive: ['receive bolt11'],
   prepareStaticDeposit: [],
@@ -128,13 +128,23 @@ describe('Spark sign policy: every Spark signer method in every job', () => {
 });
 
 describe('Spark sign policy: details', () => {
-  it.each(ALL_JOBS)('refuses a transfer to anyone but the pinned SSP in job %s', (job) => {
+  it('refuses a transfer to anyone but the pinned SSP, and any transfer outside a send', () => {
     const args = [{ ...(ARGS.prepareTransfer[0] as object), receiverPublicKey: OTHER }];
-    expect(decideSignRequest(request(job, 'prepareTransfer', args), context)).toEqual({
+    expect(decideSignRequest(request('send', 'prepareTransfer', args), context)).toEqual({
       allow: false,
       code: 'policy',
       reason: 'receiver-not-ssp',
     });
+    // No other job moves leaves away: not the session, not a claim, not a receive, also to the pinned SSP.
+    for (const job of ALL_JOBS.filter((name) => name !== 'send')) {
+      for (const transfer of [ARGS.prepareTransfer, args]) {
+        expect(decideSignRequest(request(job, 'prepareTransfer', transfer), context)).toEqual({
+          allow: false,
+          code: 'policy',
+          reason: 'wrong-job',
+        });
+      }
+    }
   });
 
   it('compares the SSP identity in any case and takes another pinned key from the context', () => {
@@ -174,11 +184,14 @@ describe('Spark sign policy: details', () => {
   });
 
   it.each([
-    ['without an adaptor', [{ ...LEAF_KEY, sighash: [1], adaptorV2: false }]],
-    ['with a version 1 adaptor', [{ ...LEAF_KEY, sighash: [1], adaptorPublicKey: [2], adaptorV2: false }]],
+    ['without an adaptor', [{ ...LEAF_KEY, sighash: [1], verifyingKey: [2], adaptorV2: false }]],
+    [
+      'with a version 1 adaptor',
+      [{ ...LEAF_KEY, sighash: [1], verifyingKey: [2], adaptorPublicKey: [2], adaptorV2: false }],
+    ],
     ['in an empty list', []],
-  ])('signs FROST jobs of SDK 0.28.3 %s for a leaf of the job, and never in the job session', (label, jobs) => {
-    // An adaptor signature belongs to a leaf swap: the leaf of the claim gets none.
+  ])('signs FROST jobs of SDK 0.28.3 %s for a hash of the job, and never in the job session', (label, jobs) => {
+    // An adaptor signature belongs to the cpfp refund of a leaf swap: the hash of the claim gets none.
     const signedIn: JobName[] =
       label === 'with a version 1 adaptor'
         ? ['send']
@@ -267,8 +280,6 @@ describe('Spark sign policy: details', () => {
     ['getPublicKeyForLeaf with a string', request('session', 'getPublicKeyForLeaf', ['leaf'])],
     ['getPublicKeyForLeaf with a numeric id', request('session', 'getPublicKeyForLeaf', [{ id: 1 }])],
     ['a challenge that is not bytes', request('session', 'signAuthenticationChallenge', [[1, 2]])],
-    ['a refund spend without sighash bytes', request('claim', 'signLeafRefundSpend', [{ id: 'l' }, 'x'])],
-    ['a refund spend without leaf', request('claim', 'signLeafRefundSpend', [BYTES, BYTES])],
     ['FROST jobs that are not objects', request('claim', 'signFrost', [[1]])],
     ['FROST jobs that are not a list', request('claim', 'signFrost', [{ adaptorV2: false }])],
     ['a FROST job without adaptorV2 (SDK 0.27 form)', request('claim', 'signFrost', [[{ ...LEAF_KEY, sighash: [1] }]])],

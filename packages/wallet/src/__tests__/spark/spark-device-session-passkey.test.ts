@@ -42,6 +42,7 @@ import {
   fakeWalletApi,
   katKeys,
   OPERATOR_RECIPIENTS,
+  withSignContext,
 } from './fake-signers';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -90,7 +91,7 @@ function sendRow(status: string, change: Partial<WalletSparkSend> = {}, transfer
     feeSat: 5,
     target: { type: 'spark', address: RECEIVER.address },
   };
-  return {
+  return withSignContext({
     id: 's-1',
     destination: RECEIVER.address,
     kind: 'sparkAddress',
@@ -113,7 +114,7 @@ function sendRow(status: string, change: Partial<WalletSparkSend> = {}, transfer
     expiresAt: ready ? new Date(Date.now() + 60_000).toISOString() : null,
     updatedAt: new Date(NOW).toISOString(),
     ...change,
-  };
+  });
 }
 
 async function flush(): Promise<void> {

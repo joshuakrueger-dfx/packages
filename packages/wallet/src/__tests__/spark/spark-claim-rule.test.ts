@@ -60,6 +60,8 @@ import {
   claimRequest,
   KAT_MNEMONIC,
   OTHER_IDENTITY,
+  withSignContext,
+  withRequestContext,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 import { KeyRing } from '../../derivation/keyring';
@@ -154,7 +156,7 @@ let nextId = 0;
 
 function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRequest {
   nextId++;
-  return {
+  return withRequestContext({
     id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
     job: 'claim',
     jobRef: null,
@@ -164,7 +166,7 @@ function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRe
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 600_000).toISOString(),
     ...change,
-  };
+  });
 }
 
 type Job = { job: string; jobRef: string | null };
@@ -192,7 +194,7 @@ function preparedSend(id: string, clientRequestId: string): WalletSparkSend {
     feeSat: 5,
     target: { type: 'spark', address: RECEIVER.address },
   };
-  return {
+  return withSignContext({
     id,
     destination: RECEIVER.address,
     kind: 'sparkAddress',
@@ -214,7 +216,7 @@ function preparedSend(id: string, clientRequestId: string): WalletSparkSend {
     publishedAt: null,
     expiresAt: new Date(NOW + 600_000).toISOString(),
     updatedAt: new Date(NOW).toISOString(),
-  };
+  });
 }
 
 /**

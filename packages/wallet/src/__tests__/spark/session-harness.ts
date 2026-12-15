@@ -1,7 +1,16 @@
 import type { WalletSparkReceive, WalletSparkSend, WalletSparkSignRequest } from '@dfx.swiss/core';
 import fixture from '../fixtures/derivation-v1.json';
 import { KeyRing } from '../../derivation/keyring';
-import { SparkDeviceSession, SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../index';
+import {
+  buildSparkRefunds,
+  sparkClaimSequences,
+  SparkDeviceSession,
+  sparkHtlcScript,
+  sparkKeyScript,
+  sparkTransferSequences,
+  SPARK_SSP_IDENTITY_PUBLIC_KEY,
+} from '../../index';
+import type { SparkRefundSequences, SparkRefundVariant } from '../../index';
 import type { SparkDeviceSessionOptions } from '../../index';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 import type { SdkExternalSigners } from '../../spark/sdk-types';
@@ -10,13 +19,18 @@ import {
   apiError,
   claimLeaf,
   claimRequest,
+  contextOf,
   FAKE_ACCOUNT_ID,
   FAKE_PAYMENT_HASH,
+  KAT_IDENTITY,
   fakeSigners,
   fakeWalletApi,
   katKeys,
+  leafData,
   OPERATOR_RECIPIENTS,
   OPERATOR_THRESHOLD,
+  ownLeafKey,
+  withSignContext,
 } from './fake-signers';
 
 /**
@@ -85,6 +99,8 @@ export interface SendShape {
   /** The receiver of the transfer; default the identity inside the confirmed address. */
   receiverPublicKey?: number[];
   transferId?: string;
+  /** The Spark address the send goes to; default the mainnet address of {@link RECEIVER}. */
+  address?: string;
 }
 
 /** A prepared Spark-address send to {@link RECEIVER} whose package gives away `leaves`. */
@@ -106,11 +122,11 @@ export function preparedSend(
     },
     amountSat,
     feeSat,
-    target: { type: 'spark', address: RECEIVER.address },
+    target: { type: 'spark', address: send.address ?? RECEIVER.address },
   };
-  return {
+  const row: WalletSparkSend = {
     id: send.id,
-    destination: RECEIVER.address,
+    destination: send.address ?? RECEIVER.address,
     kind: 'sparkAddress',
     invoiceExpiresAt: null,
     amountSats: 1000,
@@ -130,7 +146,64 @@ export function preparedSend(
     publishedAt: null,
     expiresAt: new Date(NOW + 600_000).toISOString(),
     updatedAt: new Date(NOW).toISOString(),
-    ...change,
+  };
+  // The sync service hands the sign context of the package over with it: the leaves and their values.
+  return { ...withSignContext(row), ...change };
+}
+
+/**
+ * The FROST job the sync service asks for one refund of the made-up leaf `leafId` (`leafData`), with the hash of the
+ * refund that pays what the `purpose` says: a `send` the receiver {@link RECEIVER}, a `swap` the pinned service
+ * provider of mainnet, a `claim` the wallet's own key of the leaf; `receiver` names another key. `leaf` replaces the
+ * data of the leaf, `change` fields of the job.
+ */
+export function refundJob(
+  purpose: 'send' | 'swap' | 'claim',
+  leafId: string,
+  options: {
+    variant?: SparkRefundVariant;
+    value?: number;
+    receiver?: string;
+    /** The payment hash of a Lightning send (hex): the refund is the HTLC of it, between the SSP and this wallet. */
+    paymentHash?: string;
+    leaf?: Record<string, unknown>;
+    change?: Record<string, unknown>;
+  } = {},
+): Record<string, unknown> {
+  const leaf = (options.leaf ?? leafData(leafId, options.value)) as {
+    nodeTx: string;
+    directTx?: string;
+    refundSequence: number;
+    verifyingKey: string;
+  };
+  const paid =
+    options.receiver ??
+    { send: RECEIVER.identityPublicKey, swap: SPARK_SSP_IDENTITY_PUBLIC_KEY, claim: ownLeafKey(leafId) }[purpose];
+  const htlc = options.paymentHash !== undefined;
+  const sequences =
+    purpose === 'claim' ? sparkClaimSequences(leaf.refundSequence) : sparkTransferSequences(leaf.refundSequence, htlc);
+  const script =
+    options.paymentHash === undefined
+      ? sparkKeyScript(Buffer.from(paid, 'hex'))
+      : sparkHtlcScript(
+          Buffer.from(options.paymentHash, 'hex'),
+          Buffer.from(options.receiver ?? SPARK_SSP_IDENTITY_PUBLIC_KEY, 'hex'),
+          Buffer.from(KAT_IDENTITY, 'hex'),
+        );
+  const refunds = buildSparkRefunds({
+    nodeTx: Buffer.from(leaf.nodeTx, 'hex'),
+    ...(leaf.directTx === undefined ? {} : { directTx: Buffer.from(leaf.directTx, 'hex') }),
+    sequences: sequences as SparkRefundSequences,
+    script,
+  });
+  const refund = refunds.find((item) => item.variant === (options.variant ?? 'cpfp'));
+  return {
+    derivation: { type: 'signingLeaf', leafId: { id: leafId } },
+    sighash: Array.from((refund as { sighash: Uint8Array }).sighash),
+    verifyingKey: Array.from(Buffer.from(leaf.verifyingKey, 'hex')),
+    operatorCommitments: [],
+    adaptorV2: false,
+    ...options.change,
   };
 }
 
@@ -240,8 +313,8 @@ export async function startSession(options: HarnessOptions = {}) {
     (api.sparkAnswerSignRequest.mock.calls.find(([id]) => id === request.id)?.[1] as { answer: unknown } | undefined)
       ?.answer;
   /** Hands the session one sign request and answers how the device decided: `signed` or `refused: <code>`. */
-  const ask = async (job: Job, method: string, args: unknown[]): Promise<string> => {
-    const request = signRequest({ ...job, method, request: { args } });
+  const ask = async (job: Job, method: string, args: unknown[], context?: unknown): Promise<string> => {
+    const request = signRequest({ ...job, method, request: { args, ...(context === undefined ? {} : { context }) } });
     await deliver([request]);
     return outcome(request);
   };
@@ -256,21 +329,41 @@ export async function startSession(options: HarnessOptions = {}) {
   };
   const frost = (job: Job, ...jobs: unknown[]) => ask(job, 'signFrost', [jobs]);
   const refund = (job: Job, leafId: string) => ask(job, 'signLeafRefundSpend', [{ id: leafId }, { $bytes: '0101' }]);
-  /** The sync service asks the device to prepare the claim of `leaves` in `job`. */
-  const claim = (job: Job, leaves: string[], transferId = TRANSFER, change: Record<string, unknown> = {}) =>
-    ask(job, 'prepareClaim', [claimRequest(transferId, { leaves: leaves.map(claimLeaf), ...change })]);
-  /** The sync service asks the device to sign a transfer that gives `leaves` away in `job`, by default to the SSP. */
-  const transfer = (job: Job, leaves: unknown[], change: Record<string, unknown> = {}) =>
-    ask(job, 'prepareTransfer', [
-      {
-        transferId: 't',
-        receiverPublicKey: SSP,
-        leaves,
-        operatorRecipients: OPERATOR_RECIPIENTS,
-        threshold: OPERATOR_THRESHOLD,
-        ...change,
-      },
-    ]);
+  /**
+   * The sync service asks the device to prepare the claim of `leaves` in `job`. `context` is the sign context it
+   * hands over; the default names these leaves, `null` leaves it out.
+   */
+  const claim = (
+    job: Job,
+    leaves: string[],
+    transferId = TRANSFER,
+    change: Record<string, unknown> = {},
+    context?: unknown,
+  ) => {
+    const request = claimRequest(transferId, { leaves: leaves.map(claimLeaf), ...change });
+    const own = contextOf('claim', request.leaves as unknown[]);
+    return ask(job, 'prepareClaim', [request], context === null ? undefined : (context ?? own));
+  };
+  /**
+   * The sync service asks the device to sign a transfer that gives `leaves` away in `job`, by default to the SSP: a
+   * leaf swap. `context` is the sign context it hands over; the default names these leaves, `null` leaves it out.
+   */
+  const transfer = (job: Job, leaves: unknown[], change: Record<string, unknown> = {}, context?: unknown) =>
+    ask(
+      job,
+      'prepareTransfer',
+      [
+        {
+          transferId: 't',
+          receiverPublicKey: SSP,
+          leaves,
+          operatorRecipients: OPERATOR_RECIPIENTS,
+          threshold: OPERATOR_THRESHOLD,
+          ...change,
+        },
+      ],
+      context === null ? undefined : (context ?? contextOf('swap', leaves)),
+    );
   /** The sync service asks for the preimage shares of the receive of `job`. */
   const lightningReceive = (job: Job) =>
     ask(job, 'prepareLightningReceive', [{ operatorRecipients: OPERATOR_RECIPIENTS, threshold: OPERATOR_THRESHOLD }]);
@@ -297,7 +390,7 @@ export async function startSession(options: HarnessOptions = {}) {
     const state: { error?: unknown; result?: unknown } = {};
     void session
       .send(
-        { destination: RECEIVER.address, amountSats: 1000, clientRequestId: first.clientRequestId as string },
+        { destination: first.destination, amountSats: 1000, clientRequestId: first.clientRequestId as string },
         confirm,
       )
       .then(

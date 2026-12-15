@@ -26,6 +26,7 @@ import {
   fakeWalletApi,
   katKeys,
   OPERATOR_RECIPIENTS,
+  withSignContext,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -55,7 +56,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
     target: { type: 'spark', address: RECEIVER.address },
     ...packageChange,
   };
-  return {
+  return withSignContext({
     id: 's-1',
     destination: RECEIVER.address,
     kind: 'sparkAddress',
@@ -78,7 +79,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
     expiresAt: ready ? new Date(Date.now() + 60_000).toISOString() : null,
     updatedAt: new Date(NOW).toISOString(),
     ...change,
-  };
+  });
 }
 
 /** A prepared send of `amount` sats with `feeSat` and the transfer `transferId`, to the Spark address. */

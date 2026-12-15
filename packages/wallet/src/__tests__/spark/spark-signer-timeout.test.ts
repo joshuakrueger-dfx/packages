@@ -20,12 +20,16 @@ import {
   katKeys,
   OPERATOR_RECIPIENTS,
   seenLeafRequest,
+  withRequestContext,
+  withSignContext,
 } from './fake-signers';
+import { refundJob } from './session-harness';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
-const JOBS = [{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, sighash: [1], adaptorV2: false }];
+/** The FROST job of the refund the device computed itself for the claim of the leaf `leaf` (see `start`). */
+const JOBS = [refundJob('claim', 'leaf')];
 
 /** What wallet-api's sync service waits for an answer: a sign request, and the operator login. */
 const SERVER_SIGN_WAIT_MS = 60_000;
@@ -43,7 +47,7 @@ let nextId = 0;
 
 function signRequest(change: Partial<WalletSparkSignRequest> = {}): WalletSparkSignRequest {
   nextId++;
-  return {
+  return withRequestContext({
     id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
     job: 'claim',
     jobRef: null,
@@ -53,7 +57,7 @@ function signRequest(change: Partial<WalletSparkSignRequest> = {}): WalletSparkS
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + SERVER_SIGN_WAIT_MS).toISOString(),
     ...change,
-  };
+  });
 }
 
 function never<T>(): Promise<T> {
@@ -248,17 +252,19 @@ describe('SparkDeviceSession: a signer call that hangs', () => {
       feeSat: 5,
       target: { type: 'spark', address: RECEIVER.address },
     };
-    api.sparkCreateSend.mockResolvedValue({
-      id: 's-1',
-      destination: RECEIVER.address,
-      status: 'prepared',
-      package: pkg,
-      amountSats: 1000,
-      amountSat: 1000,
-      feeSat: 5,
-      signedAt: null,
-      expiresAt: new Date(Date.now() + 120_000).toISOString(),
-    } as unknown as WalletSparkSend);
+    api.sparkCreateSend.mockResolvedValue(
+      withSignContext({
+        id: 's-1',
+        destination: RECEIVER.address,
+        status: 'prepared',
+        package: pkg,
+        amountSats: 1000,
+        amountSat: 1000,
+        feeSat: 5,
+        signedAt: null,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      } as unknown as WalletSparkSend),
+    );
     const outcome = session
       .send({ destination: RECEIVER.address, amountSats: 1000 }, () => true)
       .catch((error: unknown) => codeOf(error));

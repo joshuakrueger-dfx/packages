@@ -41,7 +41,10 @@ import {
   KAT,
   katKeys,
   OPERATOR_RECIPIENTS,
+  withSignContext,
+  transferLeaf,
 } from './fake-signers';
+import { preparedSend, refundJob, REFUSED, SEND_1, sendJob, startSession } from './session-harness';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -375,12 +378,13 @@ describe.each(SPARK_NETWORK_NAMES)('destinations and packages of a %s session', 
   });
 
   it('signs a leaf swap only with the SSP of its network', () => {
-    const context = { receives: new Map(), sends: new Set<string>(), network };
+    // A leaf swap is signed inside a send the user confirmed, and nowhere else.
+    const context = { receives: new Map(), sends: new Set(['s-1']), confirmedSend: () => true, network };
     const swap = (receiver: number[]) =>
       decideSignRequest(
         {
-          job: 'claim',
-          jobRef: null,
+          job: 'send',
+          jobRef: 's-1',
           signer: 'spark',
           method: 'prepareTransfer',
           args: [
@@ -402,14 +406,15 @@ describe('sign policy and send check without a usable network', () => {
     operatorRecipients: OPERATOR_RECIPIENTS,
     threshold: 2,
   };
-  const request = { job: 'claim', jobRef: null, signer: 'spark', method: 'prepareTransfer', args: [swap] };
+  const request = { job: 'send', jobRef: 's-1', signer: 'spark', method: 'prepareTransfer', args: [swap] };
+  const sends = { sends: new Set(['s-1']), confirmedSend: () => true };
 
   it('pins the mainnet SSP when the context names no network', () => {
-    expect(decideSignRequest(request, { receives: new Map(), sends: new Set<string>() })).toEqual({ allow: true });
+    expect(decideSignRequest(request, { receives: new Map(), ...sends })).toEqual({ allow: true });
   });
 
   it('signs no leaf swap for a network it has no SSP for', () => {
-    const context = { receives: new Map(), sends: new Set<string>(), network: 'signet' as SparkNetwork };
+    const context = { receives: new Map(), ...sends, network: 'signet' as SparkNetwork };
     expect(decideSignRequest(request, context)).toEqual({ allow: false, code: 'policy', reason: 'receiver-not-ssp' });
     const noReceiver = { ...request, args: [{ transferId: 't', receiverPublicKey: [] }] };
     expect(decideSignRequest(noReceiver, context)).toMatchObject({ allow: false });
@@ -487,23 +492,6 @@ describe('SparkDeviceSession on a network', () => {
     for (let i = 0; i < 10; i++) await jest.advanceTimersByTimeAsync(0);
   }
 
-  let nextId = 0;
-
-  function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRequest {
-    nextId++;
-    return {
-      id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
-      job: 'claim',
-      jobRef: null,
-      signer: 'spark',
-      method: 'prepareTransfer',
-      request: { args: [] },
-      createdAt: new Date(NOW).toISOString(),
-      expiresAt: new Date(NOW + 60_000).toISOString(),
-      ...change,
-    };
-  }
-
   async function start(network: SparkNetwork | undefined, gate: SparkNetworkGate = GATE) {
     const api = fakeWalletApi();
     const signers = fakeSigners();
@@ -551,7 +539,7 @@ describe('SparkDeviceSession on a network', () => {
       feeSat: 5,
       target,
     };
-    return {
+    return withSignContext({
       id: 's-1',
       destination: ADDRESS[network],
       amountSats: amountSat,
@@ -568,7 +556,7 @@ describe('SparkDeviceSession on a network', () => {
       publishedAt: null,
       expiresAt: ready ? new Date(NOW + 60_000).toISOString() : null,
       updatedAt: new Date(NOW).toISOString(),
-    };
+    });
   }
 
   beforeEach(() => {
@@ -702,38 +690,25 @@ describe('SparkDeviceSession on a network', () => {
   });
 
   it.each(SPARK_NETWORK_NAMES)('on %s signs a leaf swap only with the SSP of its network', async (network) => {
-    const { api, signers, session, respond } = await start(network);
-    const own = signRequest({
-      request: {
-        args: [
-          {
-            transferId: 'a',
-            receiverPublicKey: SSP_OF[network],
-            operatorRecipients: OPERATOR_RECIPIENTS,
-            threshold: 2,
-          },
-        ],
-      },
-    });
-    const foreign = signRequest({
-      request: {
-        args: [
-          {
-            transferId: 'b',
-            receiverPublicKey: SSP_OF[OTHER[network]],
-            operatorRecipients: OPERATOR_RECIPIENTS,
-            threshold: 2,
-          },
-        ],
-      },
-    });
+    // A leaf swap is signed inside a send the user confirmed: a send to an address of the session's network.
+    const harness = await startSession({ session: { network, env: 'stg' } });
+    harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
+    const address = network === 'mainnet' ? RECEIVER.address : RECEIVER.regtest.address;
+    await harness.openSend([preparedSend({ ...SEND_1, address }, [transferLeaf('leaf-p')])], () => true);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
 
-    await respond([foreign, own]);
-
-    expect(api.sparkRefuseSignRequest).toHaveBeenCalledWith(foreign.id, { code: 'policy' }, 'tok');
-    expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(own.id, expect.anything(), 'tok');
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledWith(expect.objectContaining({ transferId: 'a' }));
-    await session.disconnect();
+    const swap = (receiverPublicKey: number[]) =>
+      harness.transfer(sendJob('s-1'), [transferLeaf('leaf-w')], { transferId: 'a', receiverPublicKey });
+    expect(await swap(SSP_OF[OTHER[network]])).toBe(REFUSED);
+    expect(await swap(SSP_OF[network])).toBe('signed');
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ transferId: 'a' }),
+    );
+    // The refunds of the swap pay that SSP: the device signs their hash, and none of a refund to the other one.
+    const refundTo = (receiver: string) => harness.frost(sendJob('s-1'), refundJob('swap', 'leaf-w', { receiver }));
+    expect(await refundTo(SPARK_NETWORKS[OTHER[network]].sspIdentityPublicKey)).toBe(REFUSED);
+    expect(await refundTo(SPARK_NETWORKS[network].sspIdentityPublicKey)).toBe('signed');
+    await harness.session.disconnect();
   });
 });

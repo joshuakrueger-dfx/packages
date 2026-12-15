@@ -7,12 +7,24 @@
  *
  * The tests run the real `SparkDeviceSession`; wallet-api and the SDK's signer are fakes.
  */
-import { apiError, frostJob, transferLeaf } from './fake-signers';
-import { flush, preparedSend, RECEIVER, REFUSED, SEND_1, sendJob, startSession, useFakeClock } from './session-harness';
+import { apiError, transferLeaf } from './fake-signers';
+import {
+  flush,
+  preparedSend,
+  RECEIVER,
+  REFUSED,
+  SEND_1,
+  sendJob,
+  startSession,
+  useFakeClock,
+  refundJob,
+} from './session-harness';
 
 useFakeClock();
 
 const JOB = sendJob('s-1');
+/** The FROST job of the refund of a package's leaf, worth the 1005 sats of the send, to the confirmed receiver. */
+const refund = (leafId: string) => refundJob('send', leafId, { value: 1005 });
 /** The first package and the one wallet-api prepares after the first ran out: another transfer, the same sats. */
 const rows = () => [
   preparedSend({ ...SEND_1, transferId: 't1' }, [transferLeaf('leaf-p')]),
@@ -52,18 +64,17 @@ describe('one signed package per confirmation', () => {
     // share for a leaf of the old package or of the new one.
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe(REFUSED);
     expect(await harness.claim(JOB, ['leaf-c'])).toBe(REFUSED);
-    expect(await harness.frost(JOB, frostJob('leaf-p'))).toBe(REFUSED);
-    expect(await harness.frost(JOB, frostJob('leaf-q'))).toBe(REFUSED);
-    expect(await harness.refund(JOB, 'leaf-p')).toBe(REFUSED);
+    expect(await harness.frost(JOB, refund('leaf-p'))).toBe(REFUSED);
+    expect(await harness.frost(JOB, refund('leaf-q'))).toBe(REFUSED);
     expect(harness.signerCalls().map(([method]) => method)).toEqual(['prepareTransfer']);
 
     answer(true);
     await flush();
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenLastCalledWith(expect.objectContaining({ transferId: 't2' }));
-    expect(await harness.frost(JOB, frostJob('leaf-q'))).toBe('signed');
+    expect(await harness.frost(JOB, refund('leaf-q'))).toBe('signed');
     // The leaves of the package that ran out are no leaves of the send any more.
-    expect(await harness.frost(JOB, frostJob('leaf-p'))).toBe(REFUSED);
+    expect(await harness.frost(JOB, refund('leaf-p'))).toBe(REFUSED);
     await harness.session.disconnect();
   });
 

@@ -30,20 +30,26 @@ import {
   startSession,
   TRANSFER,
   useFakeClock,
+  refundJob,
 } from './session-harness';
 
 useFakeClock();
 
 const JOB = sendJob('s-1');
 const CLAIM_MESSAGE = { $bytes: '2c80844601' };
+/**
+ * The FROST job of the cpfp refund of the package's leaf `leaf-p`, which is worth the 1005 sats of the send and pays
+ * the confirmed receiver: the hash the device computes itself for the package.
+ */
+const PACKAGE_REFUND = refundJob('send', 'leaf-p', { value: 1005 });
 
 /** Every request of a send job that signs, encrypts key shares or prepares a claim. */
 async function askAll(session: Awaited<ReturnType<typeof startSession>>): Promise<string[]> {
   return [
     await session.transfer(JOB, [transferLeaf('leaf-w')]),
     await session.claim(JOB, ['leaf-c']),
-    await session.frost(JOB, frostJob('leaf-p')),
-    await session.frost(JOB, frostJob('leaf-w', { adaptorPublicKey: [2] })),
+    await session.frost(JOB, PACKAGE_REFUND),
+    await session.frost(JOB, refundJob('swap', 'leaf-w', { change: { adaptorPublicKey: [2] } })),
     await session.refund(JOB, 'leaf-p'),
     await session.ask(JOB, 'signMessage', [CLAIM_MESSAGE]),
   ];
@@ -72,8 +78,9 @@ describe('a send is bound at the confirmation, not at its creation', () => {
     answer(true);
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
     expect(await harness.claim(JOB, ['leaf-c'])).toBe('signed');
-    expect(await harness.frost(JOB, frostJob('leaf-p'), frostJob('leaf-c'))).toBe('signed');
-    expect(await harness.frost(JOB, frostJob('leaf-w', { adaptorPublicKey: [2] }))).toBe('signed');
+    expect(await harness.frost(JOB, PACKAGE_REFUND)).toBe('signed');
+    expect(await harness.frost(JOB, refundJob('claim', 'leaf-c'))).toBe('signed');
+    expect(await harness.frost(JOB, refundJob('swap', 'leaf-w', { change: { adaptorPublicKey: [2] } }))).toBe('signed');
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
     await session.disconnect();
   });
@@ -134,7 +141,7 @@ describe('a send is bound at the confirmation, not at its creation', () => {
     api.sparkSend.mockResolvedValue(signed);
     const { confirm } = await harness.openSend([signed]);
     expect(confirm).not.toHaveBeenCalled();
-    expect(await harness.frost(JOB, frostJob('leaf-p'))).toBe('signed');
+    expect(await harness.frost(JOB, PACKAGE_REFUND)).toBe('signed');
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await harness.session.disconnect();
   });
@@ -199,7 +206,7 @@ describe('the policy on its own: a send job before the confirmation', () => {
     sends: new Set(['s-1']),
     confirmedSend,
     claims: { allows: () => true },
-    leaves: { allows: () => true },
+    sighashes: { allows: () => true },
   });
   const requests: [string, unknown[]][] = [
     [
@@ -216,7 +223,6 @@ describe('the policy on its own: a send job before the confirmation', () => {
     ],
     ['prepareClaim', [claimRequest(TRANSFER, { leaves: [claimLeaf('leaf-c')] })]],
     ['signFrost', [[frostJob('leaf-p')]]],
-    ['signLeafRefundSpend', [{ id: 'leaf-p' }, new Uint8Array([1])]],
     ['signMessage', [new Uint8Array([1, 2, 3])]],
   ];
 

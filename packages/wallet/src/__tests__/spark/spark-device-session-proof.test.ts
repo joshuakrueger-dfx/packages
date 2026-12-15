@@ -26,6 +26,7 @@ import {
   katLoginChallengeHex,
   katSignMessage,
   serverProofMessage,
+  withRequestContext,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -40,7 +41,7 @@ let nextId = 0;
 
 function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRequest {
   nextId++;
-  return {
+  return withRequestContext({
     id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
     job: 'session',
     jobRef: null,
@@ -51,7 +52,7 @@ function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRe
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
     ...change,
-  };
+  });
 }
 
 async function start(

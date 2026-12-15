@@ -3,7 +3,8 @@
  * SSP of that network, and only a local build on regtest takes it. Everywhere else the pinned SSP stands and a server
  * that names one is refused. Everything an app needs is imported through the package root.
  */
-import type { WalletConfig, WalletSparkSignRequest } from '@dfx.swiss/core';
+import type { WalletConfig } from '@dfx.swiss/core';
+import fixture from '../fixtures/derivation-v1.json';
 import {
   checkSparkLocalSsp,
   SPARK_LOCAL_SSP_ENV,
@@ -14,16 +15,8 @@ import {
 } from '../../index';
 import type { SparkNetwork, WalletEnv } from '../../index';
 import { hexToBytes } from '../../util/bytes';
-import {
-  FAKE_ACCOUNT_ID,
-  fakeLoader,
-  fakeModule,
-  fakeSigners,
-  fakeWalletApi,
-  katKeys,
-  OTHER_IDENTITY,
-  OPERATOR_RECIPIENTS,
-} from './fake-signers';
+import { FAKE_ACCOUNT_ID, fakeLoader, fakeWalletApi, OTHER_IDENTITY, transferLeaf } from './fake-signers';
+import { preparedSend, refundJob, REFUSED, SEND_1, sendJob, startSession } from './session-harness';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -118,65 +111,6 @@ describe('the SSP of a local Spark network', () => {
 });
 
 describe('SparkDeviceSession on a local Spark network', () => {
-  let nextId = 0;
-
-  function swap(receiver: string): WalletSparkSignRequest {
-    nextId++;
-    return {
-      id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
-      job: 'claim',
-      jobRef: null,
-      signer: 'spark',
-      method: 'prepareTransfer',
-      request: {
-        args: [
-          {
-            transferId: 't',
-            receiverPublicKey: Array.from(hexToBytes(receiver)),
-            operatorRecipients: OPERATOR_RECIPIENTS,
-            threshold: 2,
-          },
-        ],
-      },
-      createdAt: new Date(NOW).toISOString(),
-      expiresAt: new Date(NOW + 60_000).toISOString(),
-    };
-  }
-
-  async function flush(): Promise<void> {
-    for (let i = 0; i < 10; i++) await jest.advanceTimersByTimeAsync(0);
-  }
-
-  async function run(localSspIdentityPublicKey: string | undefined, requests: WalletSparkSignRequest[]) {
-    const api = fakeWalletApi();
-    const signers = fakeSigners();
-    const queue = [requests];
-    api.sparkSignRequests.mockImplementation(() => {
-      const next = queue.shift();
-      return next ? Promise.resolve({ requests: next }) : new Promise(() => undefined);
-    });
-    const session = new SparkDeviceSession({
-      paymentConfirmation: PAYMENT_CONFIRMATION_DISABLED,
-      enabled: true,
-      api,
-      loader: fakeLoader(fakeModule(signers)),
-      environment: { visible: () => true, online: () => true, subscribe: () => () => undefined },
-      token: 'tok',
-      accountId: FAKE_ACCOUNT_ID,
-      random: () => 0.5,
-      network: 'regtest',
-      env: 'loc',
-      localSspIdentityPublicKey,
-    });
-    await session.connect(katKeys());
-    await flush();
-    await session.disconnect();
-    return {
-      signed: api.sparkAnswerSignRequest.mock.calls.map(([id]) => id as string),
-      refused: api.sparkRefuseSignRequest.mock.calls.map(([id, body]) => [id, (body as { code: string }).code]),
-    };
-  }
-
   beforeEach(() => {
     jest.useFakeTimers({ now: NOW });
   });
@@ -185,24 +119,40 @@ describe('SparkDeviceSession on a local Spark network', () => {
     jest.useRealTimers();
   });
 
+  /** A session on the local network whose user confirmed a send to a regtest address: a leaf swap needs one. */
+  async function confirmedSend(localSspIdentityPublicKey: string | undefined) {
+    const harness = await startSession({ session: { network: 'regtest', env: 'loc', localSspIdentityPublicKey } });
+    harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
+    const send = { ...SEND_1, address: fixture.vectors[1].spark.regtest.address };
+    await harness.openSend([preparedSend(send, [transferLeaf('leaf-p')])], () => true);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    const swap = (receiver: string) =>
+      harness.transfer(sendJob('s-1'), [transferLeaf('leaf-w')], {
+        receiverPublicKey: Array.from(hexToBytes(receiver)),
+      });
+    /** Whether the device signs the hash of the refund of the swapped leaf that pays `receiver`. */
+    const refundTo = (receiver: string) => harness.frost(sendJob('s-1'), refundJob('swap', 'leaf-w', { receiver }));
+    return { harness, swap, refundTo };
+  }
+
   it('signs a leaf swap only to the SSP of the local network, no longer to the pinned one', async () => {
-    const toLocal = swap(LOCAL_SSP);
-    const toPinned = swap(SPARK_NETWORKS.regtest.sspIdentityPublicKey);
-    const toMainnet = swap(SPARK_NETWORKS.mainnet.sspIdentityPublicKey);
-    const outcome = await run(LOCAL_SSP, [toLocal, toPinned, toMainnet]);
-    expect(outcome.signed).toEqual([toLocal.id]);
-    expect(outcome.refused).toEqual([
-      [toPinned.id, 'policy'],
-      [toMainnet.id, 'policy'],
-    ]);
+    const { harness, swap, refundTo } = await confirmedSend(LOCAL_SSP);
+    expect(await swap(SPARK_NETWORKS.regtest.sspIdentityPublicKey)).toBe(REFUSED);
+    expect(await swap(SPARK_NETWORKS.mainnet.sspIdentityPublicKey)).toBe(REFUSED);
+    expect(await swap(LOCAL_SSP)).toBe('signed');
+    // The refunds of that swap pay the local SSP: the device signs their hash, and not one of a refund to the pinned.
+    expect(await refundTo(SPARK_NETWORKS.regtest.sspIdentityPublicKey)).toBe(REFUSED);
+    expect(await refundTo(LOCAL_SSP)).toBe('signed');
+    await harness.session.disconnect();
   });
 
   it('keeps the pinned SSP of regtest without a local one', async () => {
-    const toLocal = swap(LOCAL_SSP);
-    const toPinned = swap(SPARK_NETWORKS.regtest.sspIdentityPublicKey);
-    const outcome = await run(undefined, [toLocal, toPinned]);
-    expect(outcome.signed).toEqual([toPinned.id]);
-    expect(outcome.refused).toEqual([[toLocal.id, 'policy']]);
+    const { harness, swap, refundTo } = await confirmedSend(undefined);
+    expect(await swap(LOCAL_SSP)).toBe(REFUSED);
+    expect(await swap(SPARK_NETWORKS.regtest.sspIdentityPublicKey)).toBe('signed');
+    expect(await refundTo(LOCAL_SSP)).toBe(REFUSED);
+    expect(await refundTo(SPARK_NETWORKS.regtest.sspIdentityPublicKey)).toBe('signed');
+    await harness.session.disconnect();
   });
 
   it.each([

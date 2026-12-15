@@ -34,9 +34,8 @@ import {
   operatorLoginChallenge,
   serverProofMessage,
   sspLoginChallenge,
-  transferLeaf,
 } from './fake-signers';
-import { SparkLeafRule } from '../../spark/device/spark-leaf-rule';
+import { SparkSighashRule } from '../../spark/device/spark-sighash-rule';
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { checkSparkClaimRequest } from '../../spark/device/spark-operators';
 
@@ -302,15 +301,17 @@ describe('device signer with the real Breez SDK Spark', () => {
     };
     // The same arguments pass the device's policy (`adaptorV2` is the field SDK 0.28.3 requires in every job), except
     // a version 2 adaptor signature: the real signer can make one, the policy refuses it (no flow of this stage does).
-    // The leaf is one of a leaf swap the device answered in this job: only then it signs for it, also with an adaptor.
-    const leaves = new SparkLeafRule();
-    leaves.answered('claim', null, 'prepareTransfer', { leaves: [transferLeaf('leaf')] });
+    // The hash is one the device computed itself for this leaf in this job (here: handed to the rule by the test),
+    // for a refund that may be signed with an adaptor: only then the policy lets the job through.
+    const sighashes = new SparkSighashRule();
+    const expected = { leafId: 'leaf', sighash: bytesToHex(INPUT), verifyingKey: KAT.spark.identityPublicKey };
+    sighashes.expect('claim', null, [{ ...expected, adaptor: true }]);
     const frost = { job: 'claim', jobRef: null, signer: 'spark', method: 'signFrost', args: [[job]] };
-    expect(decideSignRequest(frost, { ...context, leaves })).toEqual(
+    expect(decideSignRequest(frost, { ...context, sighashes })).toEqual(
       job.adaptorV2 ? { allow: false, code: 'policy', reason: 'adaptor-v2' } : { allow: true },
     );
     if (!job.adaptorV2) {
-      expect(decideSignRequest(frost, context)).toEqual({ allow: false, code: 'policy', reason: 'unknown-leaf' });
+      expect(decideSignRequest(frost, context)).toEqual({ allow: false, code: 'policy', reason: 'unexpected-sighash' });
     }
 
     const shares = (await signer.call('spark', 'signFrost', [[job]])) as Record<string, unknown>[];

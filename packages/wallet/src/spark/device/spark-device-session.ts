@@ -27,8 +27,14 @@ import type {
   WalletSparkSignRequest,
   WalletSparkState,
 } from '@dfx.swiss/core';
+import { WALLET_SPARK_SIGN_MAX_LEAVES } from '@dfx.swiss/core';
 import type { SparkNetwork } from '../../config/environment';
-import { checkSparkLocalOperators, checkSparkLocalSsp, checkSparkNetwork } from '../../config/spark-network';
+import {
+  checkSparkLocalOperators,
+  checkSparkLocalSsp,
+  checkSparkNetwork,
+  SPARK_NETWORKS,
+} from '../../config/spark-network';
 import type { SparkOperatorSet } from '../../config/spark-network';
 import type { SparkNetworkGate } from '../../config/spark-network';
 import type { KeyRing } from '../../derivation/keyring';
@@ -39,6 +45,7 @@ import {
   PaymentConfirmationRestartError,
 } from '../../session/payment-confirmation';
 import type { PaymentPasskey } from '../../session/payment-confirmation';
+import { hexToBytes } from '../../util/bytes';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
 import { browserEnvironment, SparkEnvironment, sparkRetryDelay } from '../environment';
@@ -66,7 +73,16 @@ import {
 } from './spark-send-check';
 import { SparkClaimRule } from './spark-claim-rule';
 import { SparkHeldLeafRule } from './spark-held-leaf-rule';
-import { SparkLeafRule, sparkTransferLeafIds } from './spark-leaf-rule';
+import { sparkClaimLeafIds, sparkTransferLeafIds } from './spark-leaf-rule';
+import { sparkHtlcScript, sparkKeyScript } from './spark-refund-tx';
+import {
+  checkSparkSendValue,
+  checkSparkSwapValue,
+  sparkExpectedSighashes,
+  SparkSighashError,
+  SparkSighashRule,
+} from './spark-sighash-rule';
+import type { SparkExpectedSighash } from './spark-sighash-rule';
 import {
   proveSparkIdentity,
   signSparkIdentityProof,
@@ -343,21 +359,21 @@ export class SparkReceiveMismatchError extends WalletError {
   }
 }
 
-/** What the session keeps of a send it created or took up. */
-interface BoundSend {
-  /**
-   * The user said yes to this send on this device. Only then are the signing requests of its job answered
-   * (`prepareTransfer`, `prepareClaim`, `signFrost`, `signLeafRefundSpend`, `signMessage`), and only then does the
-   * device sign a package of it. One yes signs one package: when the signed package ran out on its way to wallet-api,
-   * the send is unconfirmed again.
-   */
-  confirmed: boolean;
-  /**
-   * The leaves of the package the device signed for this send (the ids of the keys they are held under): the leaves
-   * it gives FROST shares for in the job of the send. Absent while no package is signed.
-   */
-  leaves?: readonly string[];
-}
+/**
+ * What the session keeps of a send it created or took up: whether the user said yes to it on this device. Only then
+ * are the signing requests of its job answered (`prepareTransfer`, `prepareClaim`, `signFrost`, `signMessage`), and
+ * only then does the device sign a package of it. One yes signs one package: when the signed package ran out on its
+ * way to wallet-api, the send is unconfirmed again.
+ */
+type BoundSend =
+  | { confirmed: false }
+  | {
+      confirmed: true;
+      /** The amount and the fee the user said yes to, in sats: what a leaf swap of this send may be for. */
+      totalSats: number;
+      /** The device answered a leaf swap for this yes. One yes, one swap. */
+      swapped: boolean;
+    };
 
 const STOP_CODES: Readonly<Record<string, SparkDeviceStopReason>> = {
   'keyring-wiped': 'locked',
@@ -457,10 +473,17 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   private readonly boundSends = new Map<string, BoundSend>();
   /**
-   * The leaves of the `prepareClaim` and `prepareTransfer` sign requests this device answered, per job: the only
-   * leaves `signFrost` and `signLeafRefundSpend` sign for (README "FROST rule"). They end with the open claims.
+   * The hashes the device computed for the leaves of the `prepareClaim` and `prepareTransfer` sign requests it
+   * answered, per job: the only hashes `signFrost` signs besides those of {@link packageSighashes} (README "FROST
+   * rule"). They end with the open claims.
    */
-  private leaves = new SparkLeafRule();
+  private sighashes = new SparkSighashRule();
+  /**
+   * The hashes the device computed for the package of each send it signed after the user's yes. They come from the
+   * user's confirmation, not from a sign request, and stay while the send is bound: until the signer is freed, the
+   * send is unbound, or its package ran out.
+   */
+  private packageSighashes = new SparkSighashRule();
   /**
    * The claims this device prepared and has not signed yet: the only messages `signMessage` signs. They belong to
    * one signer and one announced session: {@link forgetClaims} replaces the rule whenever the signer is closed
@@ -527,10 +550,27 @@ export class SparkDeviceSession implements SparkWalletSession {
     };
   }
 
-  /** Closes every open claim and forgets the leaves of every sign request: new, empty rules. */
+  /** Closes every open claim and forgets the hashes of every sign request: new, empty rules. */
   private forgetClaims(): void {
     this.claims = new SparkClaimRule();
-    this.leaves = new SparkLeafRule();
+    this.sighashes = new SparkSighashRule();
+  }
+
+  /** The device knows the send `id` no longer: nothing is signed for it, also not for its package. */
+  private unbind(id: string): void {
+    this.boundSends.delete(id);
+    this.packageSighashes.forget('send', id);
+  }
+
+  /** The send `id` has no yes of the user that stands (any more): it is known, and nothing of it is signed. */
+  private unconfirm(id: string): void {
+    remember(this.boundSends, id, { confirmed: false });
+    this.packageSighashes.forget('send', id);
+  }
+
+  /** The identity key of the service provider a Lightning payment and a leaf swap go to: pinned, or the local one. */
+  private sspKey(): string {
+    return (this.localSsp ?? SPARK_NETWORKS[this.network].sspIdentityPublicKey).toLowerCase();
   }
 
   /** Starts the session for `keys`; the newest `connect`/`disconnect` call wins. Returns once the loop runs. */
@@ -701,7 +741,7 @@ export class SparkDeviceSession implements SparkWalletSession {
    * wallet-api refuses this for a send that is not `prepared` (409 `SparkRequestClosed`).
    */
   async declineSend(id: string): Promise<WalletSparkSend> {
-    this.boundSends.delete(id);
+    this.unbind(id);
     return this.stored(id, () => this.options.api.sparkRefuseSend(id, { code: 'user-declined' }, this.options.token));
   }
 
@@ -793,17 +833,22 @@ export class SparkDeviceSession implements SparkWalletSession {
             continue;
           }
           // Failed or refused before any signature: closed; a new payment needs a new request id.
-          this.boundSends.delete(row.id);
+          this.unbind(row.id);
           return sparkSendResult(row);
         }
 
         const prepared = { ...row, package: decodeSparkJson(row.package) };
         const confirmation = this.confirmationOf(intent, destination, prepared);
         const pkg = prepared.package as Extract<SdkUnsignedTransferPackage, { type: 'transfer' }>;
-        /** The transfer to sign, or `undefined` when only the time of the package has run out. */
-        const checked = (): SdkPrepareTransferRequest | undefined => {
+        /**
+         * The transfer to sign and the hashes of its refunds, which the device builds itself from the sign context
+         * of the send; or `undefined` when only the time of the package has run out.
+         */
+        const checked = (): { transfer: SdkPrepareTransferRequest; expected: SparkExpectedSighash[] } | undefined => {
           try {
-            return checkSparkSend(prepared, confirmation(), { now: this.now(), ...check });
+            const transfer = checkSparkSend(prepared, confirmation(), { now: this.now(), ...check });
+            const totalSats = pkg.amountSat + pkg.feeSat;
+            return { transfer, expected: this.packageRefunds(row.signContext, transfer, destination, totalSats, keys) };
           } catch (error) {
             if (error instanceof SparkSendMismatchError && error.mismatch === 'expired') return undefined;
             throw error;
@@ -868,7 +913,7 @@ export class SparkDeviceSession implements SparkWalletSession {
             // The user asked for a current package instead of confirming: nothing is confirmed any more, and the
             // new package is shown with whatever it costs.
             confirmed = undefined;
-            remember(this.boundSends, row.id, { confirmed: false });
+            this.unconfirm(row.id);
             row = await renew();
             continue;
           }
@@ -881,15 +926,17 @@ export class SparkDeviceSession implements SparkWalletSession {
           // Only now is the send bound: from the user's yes on, the sign requests of its job are answered. The yes
           // binds it for the wallet it was given for: not when the session was started for another one meanwhile.
           this.requireSameKeys(keys);
-          remember(this.boundSends, row.id, { confirmed: true });
+          const totalSats = pkg.amountSat + pkg.feeSat;
+          remember(this.boundSends, row.id, { confirmed: true, totalSats, swapped: false });
         }
 
         // Checked again: the user may have taken long enough for the package to run out.
-        const transfer = checked();
-        if (!transfer) {
+        const signable = checked();
+        if (!signable) {
           row = await renew();
           continue;
         }
+        const { transfer, expected } = signable;
         progress('signing', row.id);
         const signer = this.requireRunning();
         // No package is signed without a yes of the user that stands: not for a send declined meanwhile, and not for
@@ -901,8 +948,9 @@ export class SparkDeviceSession implements SparkWalletSession {
         };
         signedTransfer = true;
         this.held.givenAway(transfer);
-        // The device signed this package: its leaves are the ones it gives FROST shares for in the job of this send.
-        remember(this.boundSends, row.id, { confirmed: true, leaves: sparkTransferLeafIds(transfer) });
+        // The device signed this package: the hashes of its refunds, which the device built itself, are the ones it
+        // gives FROST shares for in the job of this send.
+        this.packageSighashes.expect('send', row.id, expected);
         let runOut = false;
         try {
           row = await api.sparkSignSend(
@@ -917,7 +965,7 @@ export class SparkDeviceSession implements SparkWalletSession {
             signedTransfer = false;
             runOut = true;
             // The yes went into that signature: the send is unbound until the user confirms the new package.
-            remember(this.boundSends, row.id, { confirmed: false });
+            this.unconfirm(row.id);
           } else if (isSparkAnswerTooLarge(error)) {
             // wallet-api did not take the signature and never will: it is not posted again. The send is closed
             // (refused below) and ends with its own code.
@@ -945,7 +993,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       // Nothing more is signed for a send that failed its check, was declined or could not be signed. A send whose
       // transfer is signed stays bound even if posting the signature failed: wallet-api may have stored it.
       if (!signedTransfer) {
-        this.boundSends.delete(row.id);
+        this.unbind(row.id);
         // A prepared send this device will not sign is closed at once, so it does not count as open until it expires.
         if (row.status === 'prepared') await this.refuseSend(row.id, error);
       }
@@ -1050,6 +1098,86 @@ export class SparkDeviceSession implements SparkWalletSession {
   }
 
   /**
+   * The hashes of the refunds of the package `transfer`, built on the device from the sign context of the send
+   * (`signContext`, untrusted). The refunds pay what the user confirmed: the identity key inside the confirmed Spark
+   * address, or, for a Lightning payment, the HTLC of the payment hash the device decodes from the confirmed invoice,
+   * which the pinned service provider takes with the preimage and the wallet gets back otherwise. The leaves are
+   * worth exactly the confirmed amount and fee. Throws when the device cannot build them; nothing is signed then.
+   */
+  private packageRefunds(
+    context: unknown,
+    transfer: SdkPrepareTransferRequest,
+    destination: SparkDestination,
+    totalSats: number,
+    keys: KeyRing | undefined,
+  ): SparkExpectedSighash[] {
+    const htlc = destination.kind === 'bolt11';
+    let script: Uint8Array;
+    if (destination.kind === 'bolt11') {
+      const { paymentHash } = decodeBolt11(destination.invoice, this.network);
+      // An invoice whose payment hash the device cannot read beyond doubt is not paid.
+      if (paymentHash === undefined) throw new SparkSendMismatchError('payment-hash');
+      const identity = (keys as KeyRing).sparkIdentity().publicKey;
+      script = sparkHtlcScript(hexToBytes(paymentHash), hexToBytes(this.sspKey()), identity);
+    } else {
+      script = sparkKeyScript(hexToBytes(destination.identityPublicKey));
+    }
+    const leafIds = sparkTransferLeafIds(transfer);
+    // A leaf of the package that names no key is no leaf the device can sign for.
+    if (leafIds.length !== transfer.leaves.length) throw new SparkSighashError('leaves');
+    const refunds = sparkExpectedSighashes({ context, purpose: 'send', leafIds, script: () => script, htlc });
+    checkSparkSendValue(refunds.values, totalSats);
+    return refunds.expected;
+  }
+
+  /**
+   * The hashes of the refunds of the leaves a sign request names, built on the device from the sign context of the
+   * request (`request.context`, untrusted). Only `prepareTransfer` and `prepareClaim` name leaves; other methods
+   * expect nothing.
+   *
+   * - `prepareTransfer` is a leaf swap inside a send the user confirmed (the policy allowed nothing else): once per
+   *   yes, its refunds pay the pinned service provider, and its leaves are worth no more than the swap may give
+   *   away and include none the confirmed total does not need.
+   * - `prepareClaim`: the refunds pay the wallet's own key of each leaf, which the signer derives from the leaf id.
+   *
+   * Throws when the device cannot build them; the request is refused then.
+   */
+  private async requestRefunds(
+    request: WalletSparkSignRequest,
+    args: unknown[],
+    context: unknown,
+    signer: SparkDeviceSigner,
+    budget: number,
+  ): Promise<SparkExpectedSighash[]> {
+    if (request.method === 'prepareTransfer') {
+      const bound = this.boundSends.get(request.jobRef as string) as Extract<BoundSend, { confirmed: true }>;
+      if (bound.swapped) throw new SparkSighashError('swap-used');
+      const transfer = args[0] as SdkPrepareTransferRequest;
+      const leafIds = sparkTransferLeafIds(transfer);
+      if (!Array.isArray(transfer.leaves) || leafIds.length !== transfer.leaves.length) {
+        throw new SparkSighashError('leaves');
+      }
+      const script = sparkKeyScript(hexToBytes(this.sspKey()));
+      const refunds = sparkExpectedSighashes({ context, purpose: 'swap', leafIds, script: () => script });
+      checkSparkSwapValue(refunds.values, bound.totalSats);
+      bound.swapped = true;
+      return refunds.expected;
+    }
+    if (request.method !== 'prepareClaim') return [];
+    const leafIds = sparkClaimLeafIds(args[0]);
+    if (leafIds.length > WALLET_SPARK_SIGN_MAX_LEAVES) throw new SparkSighashError('leaves');
+    const scripts = new Map<string, Uint8Array>();
+    for (const id of leafIds) {
+      const key = (await signer.call('spark', 'getPublicKeyForLeaf', [{ id }], budget)) as { bytes?: unknown } | null;
+      const publicKey = byteArrayHex(key?.bytes);
+      if (publicKey === undefined) throw new SparkSighashError('leaf-key');
+      scripts.set(id, sparkKeyScript(hexToBytes(publicKey)));
+    }
+    const script = (leaf: { leafId: string }) => scripts.get(leaf.leafId) as Uint8Array;
+    return sparkExpectedSighashes({ context, purpose: 'claim', leafIds, script }).expected;
+  }
+
+  /**
    * The device knows the send `id` from now on: a send it created or took up. That is no confirmation; a send it
    * knows already keeps what the user decided about it.
    */
@@ -1120,7 +1248,9 @@ export class SparkDeviceSession implements SparkWalletSession {
     const code: WalletSparkRefusalCode =
       error instanceof SparkSendTooLargeError
         ? 'answer-too-large'
-        : error instanceof SparkSendMismatchError || error instanceof SparkFeeIncreasedError
+        : error instanceof SparkSendMismatchError ||
+            error instanceof SparkFeeIncreasedError ||
+            error instanceof SparkSighashError
           ? 'policy'
           : codeOf(error) === 'spark-send-declined' || codeOf(error) === 'passkey-declined'
             ? 'user-declined'
@@ -1249,9 +1379,11 @@ export class SparkDeviceSession implements SparkWalletSession {
         sends: this.boundSends,
         confirmedSend: (sendId) => this.boundSends.get(sendId)?.confirmed === true,
         claims: this.claims,
-        leaves: this.leaves,
+        sighashes: {
+          allows: (job, jobRef, jobs) =>
+            this.sighashes.allows(job, jobRef, jobs) || this.packageSighashes.allows(job, jobRef, jobs),
+        },
         heldLeaves: this.held,
-        packageLeaves: (sendId) => this.boundSends.get(sendId)?.leaves,
         network: this.network,
         // A login challenge is signed only for the identity of this signer, at the time of this device.
         identityPublicKey: signer.identityPublicKey,
@@ -1280,6 +1412,16 @@ export class SparkDeviceSession implements SparkWalletSession {
       await this.answer(request, { refuse: 'invalid-request' });
       return false;
     }
+    // The hashes `signFrost` may sign for the leaves of this request: the device builds them now, from the sign
+    // context of the request, and refuses a request it cannot build them for.
+    let expected: SparkExpectedSighash[] = [];
+    try {
+      expected = await this.requestRefunds(request, args as unknown[], envelope.context, signer, budget);
+    } catch (error) {
+      if (codeOf(error) === 'spark-signer-closed') throw error;
+      await this.answer(request, { refuse: 'policy' });
+      return false;
+    }
     let answer: unknown;
     let result: unknown;
     try {
@@ -1288,15 +1430,21 @@ export class SparkDeviceSession implements SparkWalletSession {
       if (request.method === 'signMessage') {
         this.claims.use(request.job, request.jobRef, sparkProofBytes((args as unknown[])[0]) as Uint8Array);
       }
+      // FROST rule: the hashes of these jobs are used up before the signer is called. Each is signed once.
+      if (request.method === 'signFrost') {
+        const jobs = (args as unknown[])[0] as unknown[];
+        this.sighashes.use(request.job, request.jobRef, jobs);
+        this.packageSighashes.use(request.job, request.jobRef, jobs);
+      }
       result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
       // A `prepareClaim` this device answered opens one claim: the payload built from the request and this answer.
       if (request.method === 'prepareClaim') {
         this.claims.prepared(request.job, request.jobRef, (args as unknown[])[0], result);
       }
-      // A `prepareClaim` or `prepareTransfer` this device answered names the leaves of its job: the only leaves the
-      // device signs FROST jobs and refund spends for, in that job.
-      this.leaves.answered(request.job, request.jobRef, request.method, (args as unknown[])[0]);
+      // A `prepareClaim` or `prepareTransfer` this device answered names the leaves of its job: the hashes the device
+      // built for them are the only ones it signs FROST jobs for, in that job.
+      this.sighashes.expect(request.job, request.jobRef, expected);
       // And it tells the device which leaves the wallet holds: those a claim brought, and those of a transfer it
       // signed, which may or may not have gone through.
       // The payment hash of a Lightning receive is made here, by this signer: the invoice of that receive is shown
@@ -1326,7 +1474,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       // and not at its expiry, and what the answer would have allowed (the signature of a claim) is taken back.
       remember(this.tooLarge, request.id, true);
       if (request.method === 'prepareClaim') this.claims.withdraw((args as unknown[])[0]);
-      this.leaves.withdraw(request.job, request.jobRef, request.method, (args as unknown[])[0]);
+      this.sighashes.withdraw(request.job, request.jobRef, expected);
       await this.answer(request, { refuse: 'answer-too-large' });
     }
     return false;
@@ -1398,6 +1546,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     this.forgetClaims();
     this.receives.clear();
     this.boundSends.clear();
+    this.packageSighashes = new SparkSighashRule();
     if (this.sessionOpen) {
       this.sessionOpen = false;
       await this.options.api.sparkEndSession(this.options.token).catch(() => undefined);

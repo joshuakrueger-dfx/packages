@@ -1,0 +1,286 @@
+import { decodeWalletSparkSignContext } from '@dfx.swiss/core';
+import type { WalletSparkSignLeaf, WalletSparkSignPurpose } from '@dfx.swiss/core';
+import { bytesToHex, hexToBytes, isBytes } from '../../util/bytes';
+import { WalletError } from '../../util/errors';
+import {
+  buildSparkRefunds,
+  sparkClaimSequences,
+  sparkKeyScript,
+  sparkPrevout,
+  sparkTransferSequences,
+} from './spark-refund-tx';
+
+/**
+ * The rule for `signFrost` (deny by default): **the device gives a FROST share only for a hash it computed itself in
+ * the same job.** The rule is described in the section "FROST rule" of `packages/wallet/README.md`; its tests are
+ * `src/__tests__/spark/spark-sighash-rule.test.ts`.
+ *
+ * A FROST job carries 32 bytes to sign and no transaction. The device does not sign them because a request names
+ * them. For every leaf a job is about, it builds the refund transactions itself (`spark-refund-tx.ts`), from the
+ * bytes of the leaf's node transaction and from data it checked itself, and keeps their hashes as the expected set
+ * of that job ({@link sparkExpectedSighashes}, {@link SparkSighashRule}):
+ *
+ * - the package of a send the user confirmed: refunds that pay the identity key inside the confirmed Spark address,
+ *   or, for a Lightning payment, the HTLC of the payment hash decoded on the device from the confirmed invoice;
+ * - a leaf swap inside a confirmed send: refunds that pay the pinned service provider;
+ * - a claim: refunds that pay the wallet's own key of each leaf.
+ *
+ * `signFrost` answers a job only when its leaf, its hash and its verifying key are one entry of that set, and uses
+ * the entry up: each hash is signed once.
+ */
+
+/** One hash the device may sign in a job: built by the device for the leaf `leafId`. */
+export interface SparkExpectedSighash {
+  /** The leaf whose key signs: `derivation.leafId.id` of the FROST job. */
+  leafId: string;
+  /** The hash of the refund the device built, 32 bytes as lower-case hex. */
+  sighash: string;
+  /** The verifying key of the leaf, whose script the refund spends: 33 bytes as lower-case hex. */
+  verifyingKey: string;
+  /** Whether the share may be one with an adaptor: only the cpfp refund of a leaf swap. */
+  adaptor: boolean;
+}
+
+/** What is wrong with the leaves of a request; see {@link SparkSighashError}. */
+export type SparkSighashMismatch =
+  /** The request has no sign context the device can read. */
+  | 'context'
+  /** The context is one for another purpose than the request. */
+  | 'purpose'
+  /** The context does not name exactly the leaves of the request, each once. */
+  | 'leaves'
+  /** A node or direct transaction is no transaction of a leaf: unreadable, or not exactly one input. */
+  | 'transaction'
+  /** A node or direct transaction does not pay the script of the leaf's verifying key. */
+  | 'leaf-script'
+  /** The timelock of a leaf's refund leaves no room for the next refund. */
+  | 'sequence'
+  /** The values of the leaves are not the amount and fee the user confirmed. */
+  | 'value'
+  /** A leaf swap gives away a leaf it does not need: without it the leaves still reach the confirmed total. */
+  | 'swap-not-minimal'
+  /** A leaf swap gives away more than {@link SPARK_SWAP_MAX_SATS}. */
+  | 'swap-cap'
+  /** A second leaf swap for one confirmation of the user. */
+  | 'swap-used'
+  /** The signer did not answer the wallet's own key of a leaf. */
+  | 'leaf-key';
+
+/** The device cannot rebuild what it is asked to sign for; nothing was signed. */
+export class SparkSighashError extends WalletError {
+  constructor(readonly mismatch: SparkSighashMismatch) {
+    super('spark-sighash-mismatch', `The device cannot rebuild what it is asked to sign (${mismatch})`);
+  }
+}
+
+/**
+ * Most a leaf swap with the service provider may give away per confirmed send, in sats. A swap moves whole leaves to
+ * the service provider, which returns leaves of the same total; nothing lets the device or the operators enforce
+ * that return. So what a dishonest sync service and a dishonest service provider can take together inside a
+ * confirmed send is what the swap gives away, and this number bounds it. A send that would need a larger swap is
+ * refused.
+ */
+export const SPARK_SWAP_MAX_SATS = BigInt(1_000_000);
+
+function sum(values: readonly bigint[]): bigint {
+  return values.reduce((total, value) => total + value, BigInt(0));
+}
+
+/**
+ * The value rule of a send: the leaves the package gives away are worth exactly the amount and the fee the user
+ * confirmed. The values are those of the node transactions whose hashes the device signs, so a value that is not the
+ * leaf's moves nothing.
+ */
+export function checkSparkSendValue(values: readonly bigint[], totalSats: number): void {
+  if (sum(values) !== BigInt(totalSats)) throw new SparkSighashError('value');
+}
+
+/**
+ * The value rule of a leaf swap inside a confirmed send of `totalSats` (amount and fee): the swap gives away at most
+ * {@link SPARK_SWAP_MAX_SATS}, and no leaf it does not need: without its smallest leaf the others do not reach the
+ * total. (A set from which a leaf can be left out and which still covers the total is larger than the payment
+ * needs.)
+ */
+export function checkSparkSwapValue(values: readonly bigint[], totalSats: number): void {
+  const total = sum(values);
+  if (total > SPARK_SWAP_MAX_SATS) throw new SparkSighashError('swap-cap');
+  const smallest = values.reduce((least, value) => (value < least ? value : least));
+  if (total - smallest >= BigInt(totalSats)) throw new SparkSighashError('swap-not-minimal');
+}
+
+/**
+ * Builds the refunds of the leaves a request names and answers their hashes and the values of the leaves.
+ *
+ * - `context` is what the request carries (`request.context`, or `signContext` of a send), untrusted and read
+ *   strictly; it must be one for `purpose` and name exactly the leaves `leafIds` of the request, each once.
+ * - Every node transaction (and direct transaction) must have one input and pay the script of the leaf's verifying
+ *   key: only then is the verifying key of a FROST job the key of the output its hash spends.
+ * - `script` is what the refunds of a leaf pay. The caller builds it from data it checked: the confirmed receiver,
+ *   the HTLC of the confirmed invoice, the pinned service provider, or the wallet's own key of the leaf.
+ * - The sequences are those of a claim for the purpose `claim`, else those of a transfer (`htlc`: of a Lightning
+ *   payment).
+ *
+ * Throws {@link SparkSighashError}; nothing is expected then.
+ */
+export function sparkExpectedSighashes(request: {
+  context: unknown;
+  purpose: WalletSparkSignPurpose;
+  leafIds: readonly string[];
+  script: (leaf: WalletSparkSignLeaf) => Uint8Array;
+  htlc?: boolean;
+}): { expected: SparkExpectedSighash[]; values: bigint[] } {
+  const context = decodeWalletSparkSignContext(request.context);
+  if (!context) throw new SparkSighashError('context');
+  if (context.purpose !== request.purpose) throw new SparkSighashError('purpose');
+  const named = new Set(request.leafIds);
+  if (
+    named.size !== request.leafIds.length ||
+    named.size !== context.leaves.length ||
+    !context.leaves.every((leaf) => named.has(leaf.leafId))
+  ) {
+    throw new SparkSighashError('leaves');
+  }
+  const expected: SparkExpectedSighash[] = [];
+  const values: bigint[] = [];
+  for (const leaf of context.leaves) {
+    const nodeTx = hexToBytes(leaf.nodeTx);
+    const directTx = leaf.directTx === undefined ? undefined : hexToBytes(leaf.directTx);
+    let spent: { value: bigint; script: Uint8Array }[];
+    let leafScript: Uint8Array;
+    try {
+      spent = [nodeTx, ...(directTx ? [directTx] : [])].map(sparkPrevout);
+      leafScript = sparkKeyScript(hexToBytes(leaf.verifyingKey));
+    } catch {
+      throw new SparkSighashError('transaction');
+    }
+    if (!spent.every((output) => bytesToHex(output.script) === bytesToHex(leafScript))) {
+      throw new SparkSighashError('leaf-script');
+    }
+    const sequences =
+      request.purpose === 'claim'
+        ? sparkClaimSequences(leaf.refundSequence)
+        : sparkTransferSequences(leaf.refundSequence, request.htlc === true);
+    if (!sequences) throw new SparkSighashError('sequence');
+    for (const refund of buildSparkRefunds({ nodeTx, directTx, sequences, script: request.script(leaf) })) {
+      expected.push({
+        leafId: leaf.leafId,
+        sighash: bytesToHex(refund.sighash),
+        verifyingKey: leaf.verifyingKey,
+        adaptor: request.purpose === 'swap' && refund.variant === 'cpfp',
+      });
+    }
+    values.push(spent[0].value);
+  }
+  return { expected, values };
+}
+
+/** Jobs whose hashes are kept at a time; the one that got hashes longest ago is dropped first. */
+export const SPARK_MAX_SIGHASH_JOBS = 64;
+/**
+ * Hashes kept per job; the one expected longest ago is dropped first. wallet-api asks a device to sign for at most
+ * 48 leaves at once, three refunds each.
+ */
+export const SPARK_MAX_JOB_SIGHASHES = 4096;
+
+/** One job of the sync service: its kind and, for a send, the id of the send. */
+function jobKey(job: string, jobRef: string | null): string {
+  return JSON.stringify([job, jobRef]);
+}
+
+function entryKey(leafId: string, sighash: string): string {
+  return JSON.stringify([leafId, sighash]);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && !isBytes(value);
+}
+
+/** Lower-case hex of an SDK byte field (a `Uint8Array` or an array of integers 0 to 255); `undefined` otherwise. */
+function hexOf(value: unknown): string | undefined {
+  if (isBytes(value)) return bytesToHex(value);
+  if (Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return bytesToHex(Uint8Array.from(value as number[]));
+  }
+  return undefined;
+}
+
+/** What a FROST job of SDK 0.28.3 (`ExternalFrostJob`) asks for, as far as the rule reads it. */
+function readFrostJob(job: unknown): { key: string; verifyingKey?: string; adaptor: boolean } | undefined {
+  if (!isRecord(job) || !isRecord(job.derivation) || !isRecord(job.derivation.leafId)) return undefined;
+  const leafId = job.derivation.leafId.id;
+  const sighash = hexOf(job.sighash);
+  if (typeof leafId !== 'string' || sighash === undefined) return undefined;
+  return {
+    key: entryKey(leafId, sighash),
+    verifyingKey: hexOf(job.verifyingKey),
+    adaptor: job.adaptorPublicKey != null,
+  };
+}
+
+export class SparkSighashRule {
+  /** Per job, the hashes the device expects, by leaf and hash. */
+  private readonly jobs = new Map<string, Map<string, SparkExpectedSighash>>();
+
+  /** The device built `expected` for `job`: these hashes may be signed in it from now on, each once. */
+  expect(job: string, jobRef: string | null, expected: readonly SparkExpectedSighash[]): void {
+    if (expected.length === 0) return;
+    const key = jobKey(job, jobRef);
+    const entries = this.jobs.get(key) ?? new Map<string, SparkExpectedSighash>();
+    // The job that got hashes last is the newest.
+    this.jobs.delete(key);
+    this.jobs.set(key, entries);
+    for (const entry of expected) {
+      const id = entryKey(entry.leafId, entry.sighash);
+      entries.delete(id);
+      entries.set(id, entry);
+      if (entries.size > SPARK_MAX_JOB_SIGHASHES) entries.delete(entries.keys().next().value as string);
+    }
+    if (this.jobs.size > SPARK_MAX_SIGHASH_JOBS) this.jobs.delete(this.jobs.keys().next().value as string);
+  }
+
+  /**
+   * The entries the FROST jobs `jobs` of one `signFrost` call would use up, or `undefined` when one of them is not
+   * expected in `job`: another leaf or hash, another verifying key than the leaf's, an adaptor where none belongs,
+   * or the same entry twice in the call.
+   */
+  private matches(job: string, jobRef: string | null, jobs: readonly unknown[]): string[] | undefined {
+    const entries = this.jobs.get(jobKey(job, jobRef));
+    const used = new Set<string>();
+    for (const item of jobs) {
+      const frost = readFrostJob(item);
+      const entry = frost && entries?.get(frost.key);
+      if (!frost || !entry || used.has(frost.key)) return undefined;
+      if (frost.verifyingKey !== entry.verifyingKey || (frost.adaptor && !entry.adaptor)) return undefined;
+      used.add(frost.key);
+    }
+    return [...used];
+  }
+
+  /** Whether the device signs the FROST jobs `jobs` in `job`: only when every one of them is an expected hash. */
+  allows(job: string, jobRef: string | null, jobs: readonly unknown[]): boolean {
+    return this.matches(job, jobRef, jobs) !== undefined;
+  }
+
+  /** Uses up the entries of `jobs`, before the signer is called: no hash is signed a second time. */
+  use(job: string, jobRef: string | null, jobs: readonly unknown[]): void {
+    // Entries that match exist only in a job that has some.
+    const entries = this.jobs.get(jobKey(job, jobRef)) as Map<string, SparkExpectedSighash>;
+    for (const key of this.matches(job, jobRef, jobs) ?? []) entries.delete(key);
+  }
+
+  /** Takes back `expected`: the request they were built for did not reach the sync service. */
+  withdraw(job: string, jobRef: string | null, expected: readonly SparkExpectedSighash[]): void {
+    const entries = this.jobs.get(jobKey(job, jobRef));
+    for (const entry of expected) entries?.delete(entryKey(entry.leafId, entry.sighash));
+  }
+
+  /** Forgets every hash of `job`. */
+  forget(job: string, jobRef: string | null): void {
+    this.jobs.delete(jobKey(job, jobRef));
+  }
+
+  /** How many hashes are expected in `job`. */
+  count(job: string, jobRef: string | null): number {
+    return this.jobs.get(jobKey(job, jobRef))?.size ?? 0;
+  }
+}

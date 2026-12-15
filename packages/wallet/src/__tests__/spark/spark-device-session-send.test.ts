@@ -23,7 +23,7 @@ import { SparkSendMismatchError } from '../../spark/device/spark-send-check';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
 import { hexToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
-import { BOLT11_250K, BOLT11_DONATION } from './bolt11-vectors';
+import { BOLT11_250K, BOLT11_DONATION, BOLT11_EXAMPLE_PAYMENT_HASH } from './bolt11-vectors';
 import {
   apiError,
   FAKE_ACCOUNT_ID,
@@ -34,7 +34,10 @@ import {
   katKeys,
   OPERATOR_RECIPIENTS,
   transferLeaf,
+  withSignContext,
+  withRequestContext,
 } from './fake-signers';
+import { refundJob } from './session-harness';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -68,7 +71,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
     target: { type: 'spark', address: RECEIVER.address },
     ...packageChange,
   };
-  return {
+  return withSignContext({
     id: 's-1',
     destination: RECEIVER.address,
     kind: 'sparkAddress',
@@ -91,7 +94,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
     expiresAt: ready ? new Date(Date.now() + 60_000).toISOString() : null,
     updatedAt: new Date(NOW).toISOString(),
     ...change,
-  };
+  });
 }
 
 /** A prepared send of 10.50 CHF to the Spark address, as wallet-api quotes it. */
@@ -146,19 +149,27 @@ let nextId = 0;
 
 function signRequest(change: Partial<WalletSparkSignRequest>): WalletSparkSignRequest {
   nextId++;
-  return {
+  return withRequestContext({
     id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
     job: 'send',
     jobRef: 's-1',
     signer: 'spark',
     method: 'prepareTransfer',
     request: {
-      args: [{ transferId: 'u', receiverPublicKey: SSP, operatorRecipients: OPERATOR_RECIPIENTS, threshold: 2 }],
+      args: [
+        {
+          transferId: 'u',
+          receiverPublicKey: SSP,
+          leaves: [transferLeaf('leaf-w')],
+          operatorRecipients: OPERATOR_RECIPIENTS,
+          threshold: 2,
+        },
+      ],
     },
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
     ...change,
-  };
+  });
 }
 
 async function start(options: Partial<SparkDeviceSessionOptions> = {}) {
@@ -631,7 +642,8 @@ describe('SparkDeviceSession.send: confirmation and signature', () => {
     expect(context.api.sparkRenewSend).not.toHaveBeenCalled();
     const frost = signRequest({
       method: 'signFrost',
-      request: { args: [[{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, adaptorV2: false }]] },
+      // The hash of the refund of the package's leaf that pays the confirmed receiver, built by the device.
+      request: { args: [[refundJob('send', 'leaf', { value: 1005 })]] },
     });
     await context.signRequests([frost]);
     expect(context.api.sparkAnswerSignRequest).toHaveBeenCalledWith(frost.id, expect.anything(), 'tok');
@@ -945,7 +957,8 @@ describe('SparkDeviceSession.send: an invoice that already has a send', () => {
     // The send it took up is bound: its sign requests are answered.
     const frost = signRequest({
       method: 'signFrost',
-      request: { args: [[{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, adaptorV2: false }]] },
+      // The hash of the HTLC refund for the payment hash of the confirmed invoice, built by the device.
+      request: { args: [[refundJob('send', 'leaf', { value: 250_012, paymentHash: BOLT11_EXAMPLE_PAYMENT_HASH })]] },
     });
     await context.signRequests([frost]);
     expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(frost.id, expect.anything(), 'tok');

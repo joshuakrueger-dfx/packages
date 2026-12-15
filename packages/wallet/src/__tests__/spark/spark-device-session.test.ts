@@ -28,7 +28,9 @@ import {
   OPERATOR_RECIPIENTS,
   seenLeafRequest,
   FAKE_PAYMENT_HASH,
+  withRequestContext,
 } from './fake-signers';
+import { refundJob } from './session-harness';
 import { invoiceFor } from './bolt11-vectors';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -67,7 +69,7 @@ let nextId = 0;
 
 function signRequest(change: Partial<WalletSparkSignRequest> = {}): WalletSparkSignRequest {
   nextId++;
-  return {
+  return withRequestContext({
     id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
     job: 'session',
     jobRef: null,
@@ -78,7 +80,7 @@ function signRequest(change: Partial<WalletSparkSignRequest> = {}): WalletSparkS
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
     ...change,
-  };
+  });
 }
 
 function environment(visible = true, online = true) {
@@ -272,7 +274,8 @@ describe('SparkDeviceSession: loop', () => {
     // The claim that brought the leaf: the device signs FROST jobs only for leaves of a request it answered.
     await poll.respond([signRequest({ job: 'claim', method: 'prepareClaim', request: seenLeafRequest('leaf') })]);
     api.sparkAnswerSignRequest.mockClear();
-    const jobs = [{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, sighash: [1], adaptorV2: false }];
+    // The hash of the refund that pays the wallet's own key of that leaf: the one the device computed for the claim.
+    const jobs = [refundJob('claim', 'leaf')];
     const request = signRequest({ job: 'claim', method: 'signFrost', request: { args: [jobs] } });
     await poll.respond([request]);
     expect(signers.sparkSigner.signFrost).toHaveBeenCalledWith(jobs);
@@ -431,7 +434,7 @@ describe('SparkDeviceSession: loop', () => {
       signRequest({
         job: 'claim',
         method: 'signFrost',
-        request: { args: [[{ derivation: { type: 'signingLeaf', leafId: { id: 'leaf' } }, adaptorV2: false }]] },
+        request: { args: [[refundJob('claim', 'leaf')]] },
       }),
     ]);
     await session.disconnect();

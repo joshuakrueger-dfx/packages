@@ -20,6 +20,8 @@ import {
   katKeys,
   OPERATOR_RECIPIENTS,
   claimRequest,
+  withSignContext,
+  withRequestContext,
 } from './fake-signers';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
@@ -56,7 +58,7 @@ function sendRow(status: string): WalletSparkSend {
     feeSat: 5,
     target: { type: 'spark', address: RECEIVER.address },
   };
-  return {
+  return withSignContext({
     id: 's-1',
     destination: RECEIVER.address,
     kind: 'sparkAddress',
@@ -78,14 +80,14 @@ function sendRow(status: string): WalletSparkSend {
     publishedAt: null,
     expiresAt: ready ? new Date(Date.now() + 60_000).toISOString() : null,
     updatedAt: new Date(NOW).toISOString(),
-  };
+  });
 }
 
 let nextId = 0;
 
 function signRequest(change: Partial<WalletSparkSignRequest> = {}): WalletSparkSignRequest {
   nextId++;
-  return {
+  return withRequestContext({
     id: `0193002d-0000-7000-8000-${String(nextId).padStart(12, '0')}`,
     job: 'claim',
     jobRef: null,
@@ -95,7 +97,7 @@ function signRequest(change: Partial<WalletSparkSignRequest> = {}): WalletSparkS
     createdAt: new Date(Date.now()).toISOString(),
     expiresAt: new Date(Date.now() + 600_000).toISOString(),
     ...change,
-  };
+  });
 }
 
 const claimMessage = (): WalletSparkSignRequest =>

@@ -93,7 +93,9 @@ export type SparkSendMismatch =
   | 'operators'
   | 'network'
   | 'fiat'
-  | 'rate';
+  | 'rate'
+  /** The confirmed invoice carries no payment hash the device can read beyond doubt, so it builds no refund for it. */
+  | 'payment-hash';
 
 /** The prepared send does not match what the user confirmed; nothing was signed. */
 export class SparkSendMismatchError extends WalletError {

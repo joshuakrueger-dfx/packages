@@ -2,6 +2,7 @@ import fixture from '../fixtures/derivation-v1.json';
 import type { WalletApi } from '@dfx.swiss/core';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { sha256 } from '@noble/hashes/sha2';
+import { p2tr } from '@scure/btc-signer';
 import { KeyRing, withPrivateKey } from '../../derivation/keyring';
 import { hexToBytes } from '../../util/bytes';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from '../../spark/device/spark-device-signer';
@@ -128,6 +129,138 @@ export function katLoginChallengeHex(nowMs: number = Date.now()): string {
   return operatorLoginChallenge({ timestamp: Math.floor(nowMs / 1000) }).toString('hex');
 }
 
+/** A public key made up from a text: the key of the secret SHA-256 of it. Compressed, as hex. */
+export function madeUpKey(text: string): string {
+  return Buffer.from(secp256k1.getPublicKey(sha256(Buffer.from(text)), true)).toString('hex');
+}
+
+/** The key the fake signer answers `getPublicKeyForLeaf` with: the wallet's own key of the leaf `id`. */
+export function ownLeafKey(id: string): string {
+  return madeUpKey(`own key of ${id}`);
+}
+
+/** The verifying key of the made-up leaf `id` ({@link leafData}). */
+export function verifyingKeyOf(id: string): string {
+  return madeUpKey(`verifying key of ${id}`);
+}
+
+function le(value: number | bigint, bytes: number): Buffer {
+  const buffer = Buffer.alloc(8);
+  buffer.writeBigUInt64LE(BigInt(value));
+  return buffer.subarray(0, bytes);
+}
+
+/**
+ * A made-up leaf as the sync service describes it in a sign context (`WalletSparkSignLeaf` of `@dfx.swiss/core`),
+ * written out with Node's Buffer and `p2tr` of `@scure/btc-signer`, never with the builders under test: a node
+ * transaction (version 3, one input, sequence 2000) that pays `value` sats to the taproot script of the leaf's
+ * verifying key and carries the anchor, a direct transaction that pays 955 sats less without an anchor, and a refund
+ * whose sequence stands at `refundSequence`.
+ */
+export function leafData(id: string, value = 1000, change: Record<string, unknown> = {}): Record<string, unknown> {
+  const verifyingKey = verifyingKeyOf(id);
+  const script = Buffer.from(p2tr(Buffer.from(verifyingKey, 'hex').subarray(1)).script);
+  const input = (sequence: number) =>
+    Buffer.concat([Buffer.from(sha256(Buffer.from(`parent of ${id}`))), le(0, 4), Buffer.from([0]), le(sequence, 4)]);
+  const output = (sats: number) => Buffer.concat([le(sats, 8), Buffer.from([script.length]), script]);
+  const anchor = Buffer.from('00000000000000000451024e73', 'hex');
+  const nodeTx = Buffer.concat([
+    le(3, 4),
+    Buffer.from([1]),
+    input(2000),
+    Buffer.from([2]),
+    output(value),
+    anchor,
+    le(0, 4),
+  ]);
+  const directTx = Buffer.concat([
+    le(3, 4),
+    Buffer.from([1]),
+    input(2050),
+    Buffer.from([1]),
+    output(value > 955 ? value - 955 : value),
+    le(0, 4),
+  ]);
+  return {
+    leafId: id,
+    nodeTx: nodeTx.toString('hex'),
+    directTx: directTx.toString('hex'),
+    refundSequence: 2000,
+    verifyingKey,
+    ...change,
+  };
+}
+
+/** The sign context of a request about the leaves `ids` (`WalletSparkSignContext`), each worth `value` sats. */
+export function signContext(purpose: string, ids: string[], value = 1000): Record<string, unknown> {
+  return { purpose, leaves: ids.map((id) => leafData(id, value)) };
+}
+
+/** The id of the key a leaf of a `prepareTransfer` request is held under, or of the node of a claim leaf. */
+function idOfLeaf(leaf: unknown): string | undefined {
+  const item = leaf as { signingKey?: { derivedFrom?: { id?: unknown } }; nodeId?: { id?: unknown } } | null;
+  const id = item?.signingKey?.derivedFrom?.id ?? item?.nodeId?.id;
+  return typeof id === 'string' ? id : undefined;
+}
+
+/** The sign context of the leaves of a `prepareTransfer` or `prepareClaim` request, each worth `value` sats. */
+export function contextOf(purpose: string, leaves: unknown[], value = 1000): Record<string, unknown> {
+  return signContext(
+    purpose,
+    leaves.map(idOfLeaf).filter((id): id is string => id !== undefined),
+    value,
+  );
+}
+
+/**
+ * A sign request as a sync service sends it together with the sign context of its leaves: a `prepareClaim` (purpose
+ * `claim`) and a `prepareTransfer` (purpose `swap`) whose first argument names leaves get `request.context` for them.
+ * Any other request, and one that has a `context` already, is answered as it is.
+ */
+export function withRequestContext<T extends { method: string; request: unknown }>(request: T): T {
+  const envelope = request.request as { args?: unknown[]; context?: unknown } | null;
+  const purposes: Record<string, string> = { prepareClaim: 'claim', prepareTransfer: 'swap' };
+  const purpose = Object.prototype.hasOwnProperty.call(purposes, request.method) ? purposes[request.method] : undefined;
+  const first = envelope && Array.isArray(envelope.args) ? envelope.args[0] : undefined;
+  const leaves = (first as { leaves?: unknown } | null | undefined)?.leaves;
+  if (!purpose || !envelope || 'context' in envelope || !Array.isArray(leaves)) return request;
+  return { ...request, request: { ...envelope, context: contextOf(purpose, leaves) } };
+}
+
+/**
+ * A prepared send as a sync service answers it together with the sign context of its package: `signContext` names
+ * the leaves the package gives away, and their values add up to the amount and the fee of the package (the first
+ * leaf takes what the others leave). A package without leaves gets one. A row without a transfer
+ * package, and a row that has a `signContext` already, is answered as it is.
+ */
+export function withSignContext<T>(row: T): T {
+  const send = row as { package?: unknown; signContext?: unknown };
+  const pkg = send.package as {
+    type?: unknown;
+    prepareTransfer?: { leaves?: unknown };
+    amountSat?: unknown;
+    feeSat?: unknown;
+  } | null;
+  if (!pkg || pkg.type !== 'transfer' || !pkg.prepareTransfer || 'signContext' in send) return row;
+  const given = pkg.prepareTransfer.leaves;
+  const leaves = Array.isArray(given) && given.length > 0 ? given : [transferLeaf('leaf-of-the-package')];
+  const ids = leaves.map(idOfLeaf).filter((id): id is string => id !== undefined);
+  const total = Number(pkg.amountSat) + Number(pkg.feeSat);
+  // A package whose amounts are no sats has no leaves that could be worth them.
+  if (!Number.isSafeInteger(total) || total < ids.length) return row;
+  // What every leaf but the first is worth: 1000 sats, or one sat where the total is too small for that.
+  const share = total > 1000 * (ids.length - 1) ? 1000 : 1;
+  const context = {
+    purpose: 'send',
+    leaves: ids.map((id, index) => leafData(id, index === 0 ? total - share * (ids.length - 1) : share)),
+  };
+  return {
+    ...row,
+    package: { ...pkg, prepareTransfer: { ...pkg.prepareTransfer, leaves } },
+    signContext: context,
+  };
+}
+
 export type FakeHandle = Record<string, jest.Mock> & { free: jest.Mock };
 
 /**
@@ -149,6 +282,7 @@ export function fakeSigners(identity: string = KAT_IDENTITY): SdkExternalSigners
   for (const method of SPARK_SIGNER_METHODS) spark[method] = jest.fn(async () => ({ bytes: [1, 2, 3] }));
   spark.getIdentityPublicKey = jest.fn(async () => bytesOf(identity));
   spark.signMessage = jest.fn(async (message: Uint8Array) => katSignMessage(message));
+  spark.getPublicKeyForLeaf = jest.fn(async (leaf: { id: string }) => bytesOf(ownLeafKey(leaf.id)));
   spark.prepareLightningReceive = jest.fn(async () => ({
     paymentHash: Array.from(hexToBytes(FAKE_PAYMENT_HASH)),
     operatorPreimagePackages: [],

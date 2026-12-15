@@ -72,21 +72,16 @@ export interface SparkSignContext {
    */
   claims?: { allows(job: string, jobRef: string | null, message: Uint8Array): boolean };
   /**
-   * The leaves this device has seen in the `prepareClaim` and `prepareTransfer` requests it answered, per job
-   * (`SparkLeafRule`). `signFrost` and `signLeafRefundSpend` sign only for these, in that job, and with an adaptor
-   * only for the leaves of a leaf swap; without it (and without {@link packageLeaves}) they sign nothing.
+   * The hashes this device computed itself for the leaves of a job (`SparkSighashRule`): of the package of a
+   * confirmed send, of a leaf swap and of a claim it answered. `signFrost` signs only jobs whose leaf, hash and
+   * verifying key are one of them, in that job; without it `signFrost` signs nothing.
    */
-  leaves?: { allows(job: string, jobRef: string | null, leafId: string, adaptor: boolean): boolean };
+  sighashes?: { allows(job: string, jobRef: string | null, jobs: readonly unknown[]): boolean };
   /**
    * The leaves the device knows the wallet to hold (`SparkHeldLeafRule`): `prepareClaim` is refused for a request
    * that names one of them. Without it no claim is refused for its leaves.
    */
   heldLeaves?: { allows(request: unknown): boolean };
-  /**
-   * The leaves of the package this device signed itself for the send `sendId`, a send the user confirmed here
-   * (the ids of the keys the leaves are held under); `undefined` for a send it has signed no package of.
-   */
-  packageLeaves?: (sendId: string) => readonly string[] | undefined;
   /**
    * The identity public key of this session's signer: 33 bytes, compressed, as hex. `signAuthenticationChallenge`
    * signs only a login challenge issued to exactly this key; without it, it signs nothing.
@@ -136,12 +131,10 @@ export type SparkRefusalReason =
   | 'operators'
   /** The request names another threshold than the pinned one. */
   | 'operator-threshold'
-  /** A FROST share or refund signature for a leaf no request this device accepted in the same job has named. */
-  | 'unknown-leaf'
+  /** A FROST job whose leaf, hash and verifying key are no hash the device computed itself in the same job. */
+  | 'unexpected-sighash'
   /** A `prepareClaim` that names a leaf the device knows the wallet to hold. */
   | 'held-leaf'
-  /** A FROST job with an adaptor for a leaf that is not one of a leaf swap of the same job. */
-  | 'adaptor-leaf'
   /** The bytes to sign contain the title of the identity proof. */
   | 'identity-proof'
   /** The bytes to sign are neither a `Uint8Array` nor an array of integers 0 to 255, so they cannot be checked. */
@@ -193,8 +186,7 @@ function isFrostJob(value: unknown): value is SdkFrostJob {
  *
  * - `adaptorV2` false. The proxy signer of wallet-api's sync service answers `supportsAdaptorV2()` with false, and
  *   the SDK sets the flag only for a signer that answers true (`services/swap.rs`), so no legitimate job carries it.
- * - The derivation `signingLeaf` with the id of a leaf, which must be a leaf of the job ({@link leafRefusal}). In the
- *   SDK source of 0.28.3 every FROST job a flow builds
+ * - The derivation `signingLeaf` with the id of a leaf. In the SDK source of 0.28.3 every FROST job a flow builds
  *   (deposit claim, transfer and claim, leaf swap, Lightning send and receive, renewal) signs with a leaf signing
  *   key. `staticDeposit` belongs to static deposits, which are never signed here; no flow builds a job with
  *   `htlcPreimage` or `identity`, and the SDK's own local signer refuses both. A derivation the client does not know
@@ -224,6 +216,9 @@ const NEVER: readonly string[] = [
   // identity public key without a signature (`receive_payment`, `ReceivePaymentMethod::SparkAddress`, SDK 0.28.3);
   // only a Spark invoice (`ReceivePaymentMethod::SparkInvoice`) is signed, and wallet-api creates none.
   'signSparkInvoice',
+  // A full signature of a leaf key over 32 bytes the request brings. SDK 0.28.3 asks for it only for the fee ladder
+  // of a refund (`sign_refund_ladder`), which it treats as optional; the device builds no ladder and signs none.
+  'signLeafRefundSpend',
 ];
 
 /** The methods that answer public keys: nothing is signed, encrypted or prepared by them. */
@@ -252,7 +247,6 @@ const ARGS: Readonly<Record<string, (args: unknown[]) => boolean>> = {
   getIdentityPublicKey: (args) => args.length === 0,
   getPublicKeyForLeaf: (args) => args.length === 1 && isNodeId(args[0]),
   signAuthenticationChallenge: (args) => args.length === 1 && isBytes(args[0]),
-  signLeafRefundSpend: (args) => args.length === 2 && isNodeId(args[0]) && isBytes(args[1]),
   signFrost: (args) => args.length === 1 && Array.isArray(args[0]) && args[0].every(isFrostJob),
   prepareTransfer: (args) => args.length === 1 && isRecord(args[0]) && isByteArray(args[0].receiverPublicKey),
   prepareClaim: (args) => args.length === 1 && isRecord(args[0]),
@@ -367,7 +361,9 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
       return pinnedOperators(context, (pinned) => checkSparkOperatorRecipients(args[0], pinned));
     }
     case 'prepareTransfer': {
-      // Only a leaf swap with the pinned SSP; a transfer to anyone else is signed only as a confirmed package (6.1).
+      // Only a leaf swap with the pinned SSP, and only inside a send the user confirmed (`bindJob`); a transfer to
+      // anyone else is signed only as a confirmed package (6.1). No other job moves leaves away.
+      if (job !== 'send') return refuse('policy', 'wrong-job');
       const receiver = bytesToHex(Uint8Array.from((args[0] as { receiverPublicKey: number[] }).receiverPublicKey));
       const network = context.network ?? DEFAULT_SPARK_NETWORK;
       const pinned = isSparkNetwork(network) ? SPARK_NETWORKS[network].sspIdentityPublicKey : undefined;
@@ -376,47 +372,18 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
       // The shares of the leaf key tweaks go to the pinned operators only.
       return pinnedOperators(context, (pinned) => checkSparkOperatorRecipients(args[0], pinned));
     }
-    case 'signFrost': {
-      // The FROST rule (README "FROST rule"): never in the job `session`, only what a flow of this stage needs, and
-      // only for leaves the device has seen in a request it accepted in this very job.
+    default: {
+      // signFrost. The FROST rule (README "FROST rule"): never in the job `session`, only what a flow of this stage
+      // needs, and only for a hash the device computed itself in this very job.
       if (job === 'session') return refuse('policy', 'wrong-job');
       const jobs = args[0] as SdkFrostJob[];
-      const reason =
-        jobs.map(frostJobRefusal).find((found) => found !== undefined) ??
-        jobs
-          .map((frost) => {
-            const leafId = (frost.derivation as { leafId: { id: string } }).leafId.id;
-            return leafRefusal(request, context, leafId, frost.adaptorPublicKey != null);
-          })
-          .find((found) => found !== undefined);
-      return reason ? refuse('policy', reason) : ALLOW;
-    }
-    default: {
-      // signLeafRefundSpend, under the same rule: a refund signature only for a leaf of this job.
-      if (job === 'session') return refuse('policy', 'wrong-job');
-      const reason = leafRefusal(request, context, (args[0] as { id: string }).id, false);
-      return reason ? refuse('policy', reason) : ALLOW;
+      const reason = jobs.map(frostJobRefusal).find((found) => found !== undefined);
+      if (reason) return refuse('policy', reason);
+      return context.sighashes?.allows(request.job, request.jobRef, jobs) === true
+        ? ALLOW
+        : refuse('policy', 'unexpected-sighash');
     }
   }
-}
-
-/**
- * Why the device does not sign for the leaf `leafId` in the job of `request`: `unknown-leaf` when no request it
- * accepted in this job named the leaf (a `prepareClaim` or `prepareTransfer` it answered, `context.leaves`, or the
- * package of this send that it signed itself, `context.packageLeaves`), `adaptor-leaf` when the signature is one
- * with an adaptor and the leaf is not one of a leaf swap of this job. `undefined` when it signs.
- */
-function leafRefusal(
-  request: DecodedSignRequest,
-  context: SparkSignContext,
-  leafId: string,
-  adaptor: boolean,
-): SparkRefusalReason | undefined {
-  const { job, jobRef } = request;
-  const inPackage = job === 'send' && context.packageLeaves?.(jobRef as string)?.includes(leafId) === true;
-  if (!inPackage && context.leaves?.allows(job, jobRef, leafId, false) !== true) return 'unknown-leaf';
-  if (adaptor && context.leaves?.allows(job, jobRef, leafId, true) !== true) return 'adaptor-leaf';
-  return undefined;
 }
 
 /**

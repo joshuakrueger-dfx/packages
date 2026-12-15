@@ -356,13 +356,18 @@ export {
 } from './spark/device/spark-login-challenge';
 export type { SparkLoginChallenge, SparkLoginChallengeRefusal } from './spark/device/spark-login-challenge';
 export { SPARK_CLAIM_JOBS, SPARK_MAX_OPEN_CLAIMS, SparkClaimRule } from './spark/device/spark-claim-rule';
+export { sparkClaimLeafIds, sparkTransferLeafIds } from './spark/device/spark-leaf-rule';
 export {
-  SPARK_MAX_JOB_LEAVES,
-  SPARK_MAX_LEAF_JOBS,
-  SparkLeafRule,
-  sparkClaimLeafIds,
-  sparkTransferLeafIds,
-} from './spark/device/spark-leaf-rule';
+  SPARK_MAX_JOB_SIGHASHES,
+  SPARK_MAX_SIGHASH_JOBS,
+  SPARK_SWAP_MAX_SATS,
+  SparkSighashError,
+  SparkSighashRule,
+  checkSparkSendValue,
+  checkSparkSwapValue,
+  sparkExpectedSighashes,
+} from './spark/device/spark-sighash-rule';
+export type { SparkExpectedSighash, SparkSighashMismatch } from './spark/device/spark-sighash-rule';
 export { SPARK_MAX_HELD_LEAVES, SparkHeldLeafRule } from './spark/device/spark-held-leaf-rule';
 export {
   SPARK_DIRECT_FEE_SATS,

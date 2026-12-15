@@ -19,6 +19,7 @@ import {
   apiError,
   claimLeaf,
   claimRequest,
+  contextOf,
   frostJob,
   KAT,
   katKeys,
@@ -440,10 +441,13 @@ describe('with the signer of the real SDK 0.28.3', () => {
   it('prepares no forged claim for a leaf the wallet holds since a claim of this session', async () => {
     const harness = await real();
     const request = forgedClaim('019a0000-0000-7000-8000-00000000aaaa', TRANSFER);
-    expect(await harness.ask(CLAIM, 'prepareClaim', [request])).toBe('signed');
+    const context = contextOf('claim', request.leaves as unknown[]);
+    expect(await harness.ask(CLAIM, 'prepareClaim', [request], context)).toBe('signed');
     // The same leaf, another transfer, another key: shares of "that key minus the key the leaf is held under".
     const forged = forgedClaim('019a0000-0000-7000-8000-00000000aaaa');
-    expect(await harness.ask(CLAIM, 'prepareClaim', [forged])).toBe(REFUSED);
+    expect(await harness.ask(CLAIM, 'prepareClaim', [forged], contextOf('claim', forged.leaves as unknown[]))).toBe(
+      REFUSED,
+    );
     expect(harness.api.sparkAnswerSignRequest).toHaveBeenCalledTimes(1);
     await harness.session.disconnect();
   });

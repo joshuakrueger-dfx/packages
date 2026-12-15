@@ -17,7 +17,16 @@ import {
   SparkSendRateLimitedError,
   WalletError,
 } from '../../index';
-import { apiError, FAKE_ACCOUNT_ID, fakeLoader, fakeModule, fakeSigners, fakeWalletApi, katKeys } from './fake-signers';
+import {
+  apiError,
+  FAKE_ACCOUNT_ID,
+  fakeLoader,
+  fakeModule,
+  fakeSigners,
+  fakeWalletApi,
+  katKeys,
+  withSignContext,
+} from './fake-signers';
 
 const NOW = Date.parse('2026-12-14T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;
@@ -42,7 +51,7 @@ function rateLimited(): ApiException {
 const notFound = () => apiError('SparkRequestNotFound', 404);
 
 function row(status: string): WalletSparkSend {
-  return {
+  return withSignContext({
     id: SEND_ID,
     destination: RECEIVER.address,
     kind: 'sparkAddress',
@@ -64,7 +73,7 @@ function row(status: string): WalletSparkSend {
     publishedAt: null,
     expiresAt: null,
     updatedAt: new Date(NOW).toISOString(),
-  };
+  });
 }
 
 async function flush(): Promise<void> {
