@@ -6,7 +6,7 @@
  *
  * The tests run the real `SparkDeviceSession` with its policy and rules; wallet-api and the SDK's signer are fakes.
  */
-import { decideSignRequest } from '../../index';
+import { decideSignRequest, SPARK_MAX_STARTED } from '../../index';
 import type { SparkSignContext } from '../../index';
 import {
   claimLeaf,
@@ -18,8 +18,11 @@ import {
 } from './fake-signers';
 import {
   CLAIM,
+  flush,
   NOW,
   preparedSend,
+  receiveJob,
+  receiveRow,
   REFUSED,
   SEND_1,
   sendJob,
@@ -143,6 +146,49 @@ describe('a send is bound at the confirmation, not at its creation', () => {
     expect(harness.api.sparkRefuseSignRequest).toHaveBeenCalledTimes(1);
     // The job claim is no send: it is not touched by the confirmation of a send.
     expect(await harness.claim(CLAIM, ['leaf-a'])).toBe('signed');
+    await harness.session.disconnect();
+  });
+});
+
+describe('the session knows the newest 50 receives and the newest 50 sends', () => {
+  // The numbers are written out: a bound taken from the code under test would follow whatever the code says.
+  it('keeps 50 receives: the 51st drops the oldest and no other', async () => {
+    expect(SPARK_MAX_STARTED).toBe(50);
+    const harness = await startSession();
+    const { api, session } = harness;
+    // Receives that wait for their invoice: each is known from its creation on.
+    api.sparkReceive.mockImplementation(async (id: string) => receiveRow(id, { status: 'requested' }));
+    const start = async (index: number) => {
+      api.sparkCreateReceive.mockResolvedValueOnce(receiveRow(`r-${index}`, { status: 'requested' }));
+      void session.receive({ method: 'bolt11', amountSats: 1000 }).catch(() => undefined);
+      await flush();
+    };
+    for (let index = 0; index < 50; index++) await start(index);
+    // With 50, the oldest is still known.
+    expect(await harness.lightningReceive(receiveJob('r-0'))).toBe('signed');
+    await start(50);
+    expect(await harness.lightningReceive(receiveJob('r-0'))).toBe(REFUSED);
+    expect(await harness.lightningReceive(receiveJob('r-1'))).toBe('signed');
+    expect(await harness.lightningReceive(receiveJob('r-50'))).toBe('signed');
+    await session.disconnect();
+  });
+
+  it('keeps 50 sends: the 51st drops the oldest and no other', async () => {
+    const harness = await startSession();
+    const start = (index: number) =>
+      harness.openSend([
+        preparedSend(
+          { id: `s-${index}`, clientRequestId: `0193002d-0000-7000-8000-${String(index).padStart(12, '0')}` },
+          [transferLeaf('leaf-p')],
+        ),
+      ]);
+    const known = (index: number) => harness.ask(sendJob(`s-${index}`), 'getPublicKeyForLeaf', [{ id: 'leaf-p' }]);
+    for (let index = 0; index < 50; index++) await start(index);
+    expect(await known(0)).toBe('signed');
+    await start(50);
+    expect(await known(0)).toBe(REFUSED);
+    expect(await known(1)).toBe('signed');
+    expect(await known(50)).toBe('signed');
     await harness.session.disconnect();
   });
 });
