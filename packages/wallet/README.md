@@ -175,7 +175,7 @@ seed, and only as ciphertext (section "Imported seeds").
   `signAuthenticationChallenge` only for job `session` and only for a login challenge of this identity
   ([Login challenge rule](#login-challenge-rule)), `prepareClaim` only for `claim` and for a `send` of this device
   (whose leaf swap with the SSP ends with the claim of the leaves that come back), `prepareLightningReceive`
-  (BOLT11) and `signSparkInvoice` (Spark address, sats only) only for a `receive` the user started on this device,
+  only for a BOLT11 `receive` the user started on this device,
   `prepareTransfer` only as a leaf swap whose receiver is the pinned SSP identity, and `signFrost` and
   `signLeafRefundSpend` never in the job `session` and only for a leaf the device has seen in a request it accepted
   in the same job ([FROST rule](#frost-rule); a `receive` or `send` job must be one of this device).
@@ -187,7 +187,8 @@ seed, and only as ciphertext (section "Imported seeds").
   [Claim signature rule](#claim-signature-rule). It always
   refuses the static-deposit methods (`getStaticDepositPublicKey`,
   `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refunds: they would reveal the deposit secret),
-  watchtower recovery and token methods, and every call of the Breez signer (its allow-list of derivation paths is
+  watchtower recovery, the token methods and `signSparkInvoice` (a signature of the identity key over 32 bytes of the
+  request, see [What the device signs](#what-the-device-signs)), and every call of the Breez signer (its allow-list of derivation paths is
   empty and never contains `m`, the identity key). No sign request yields an identity proof: `signMessage`,
   `signAuthenticationChallenge` and the `userStatement` of `prepareStaticDepositClaim`, `startStaticDepositRefund` and
   `startWatchtowerExitRecovery` sign given bytes with the identity key in the proof's scheme, so each of them is
@@ -249,7 +250,9 @@ seed, and only as ciphertext (section "Imported seeds").
   refused with `invalid-request`): assigned to a plain object, `__proto__` would become its prototype, and a check
   of the request would read fields the request does not own.
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
-  waits (up to 60 s) for its payment request. Only receives started this way get their signatures. The answer
+  waits (up to 60 s) for its payment request. Only a BOLT11 receive started this way gets its preimage shares
+  (`prepareLightningReceive`); a Spark-address receive needs no signature of the device, its address is derived from
+  the identity public key. The answer
   carries `invoiceExpiresAt`, `paid` (`false`, then `true`; `null` for a Spark address), `paidAt` and `paymentId`.
   `followReceive(id, { intervalMs?, stopped?, onUpdate? })` reads `GET receive/:id` every 5 s
   (`SPARK_RECEIVE_FOLLOW_MS`; wallet-api stores a payment with its sync every 30 s) and answers
@@ -674,7 +677,7 @@ request only under its own rules:
   nothing. A request whose answer wallet-api did not take (413) is taken back.
 - A leaf is a leaf of exactly the job it was seen in: `claim`, or `send` with the id of that send. The leaf of one
   send is refused in another send and in `claim`, and the other way round.
-- A `receive` names no leaf (`prepareLightningReceive` and `signSparkInvoice` carry none), so nothing is signed for a
+- A `receive` names no leaf (`prepareLightningReceive` carries none), so nothing is signed for a
   leaf in a `receive` job. The payment of an invoice arrives as a transfer and is claimed in a `claim` job.
 - A signature with an adaptor (`adaptorPublicKey` set) is given only for the leaves of a leaf swap: in SDK 0.28.3 only
   the swap with the SSP makes one (`submit_swap`, `crates/spark/src/services/swap.rs`), for the leaves of the
@@ -730,15 +733,23 @@ a failed round; the bounds.
 In (d) the signed bytes are built by the SDK's signer itself (`prepare_transfer`,
 `crates/spark/src/signer/spark_signer_adapter.rs` of SDK 0.28.3): per leaf the leaf id, the transfer id and the
 ciphertext of the new key it just encrypted for the receiver, and once the tagged payload of the key packages it
-just encrypted for the operators. No request carries them. The same holds for the signature `signSparkInvoice` makes for a Spark
-invoice of a receive the user started (a Schnorr signature over the invoice hash, not the ECDSA scheme of a to c).
+just encrypted for the operators. No request carries them.
 Every other call that could sign with the identity key is refused: the static-deposit and watchtower calls with a
-`userStatement`, the token calls, a FROST job with the derivation `identity`, and every call of the Breez signer,
-whose root is the identity key.
+`userStatement`, the token calls, `signSparkInvoice`, a FROST job with the derivation `identity`, and every call of
+the Breez signer, whose root is the identity key.
+
+`signSparkInvoice` is refused in every job, also for a receive the user started. It is a BIP340 signature of the
+identity key over 32 bytes the request brings (`invoiceHash`), the operation of `prepareTokenTransaction`: the
+device cannot tell the hash of a Spark invoice from the hash of a token transaction or of a token allowance, and
+operators take such a signature as the owner's authorization of those. No flow of the wallet needs it. A
+Spark-address receive (`receive({ method: 'sparkAddress' })`) answers the plain address, which SDK 0.28.3 derives
+from the identity public key without a signer call (`receive_payment`, `ReceivePaymentMethod::SparkAddress`,
+`crates/breez-sdk/core/src/sdk/payments/receive.rs`); the SDK asks for the signature only when it creates a Spark
+invoice (`ReceivePaymentMethod::SparkInvoice`, `create_spark_invoice`), which wallet-api does not offer.
 
 **Every signer method the device answers, and what it checks.** A method not listed is refused: the static-deposit
-methods, watchtower recovery, `prepareTokenTransaction` and the whole Breez signer with `policy`, an unknown method
-with `unknown-method`. Every request must name a known job, and a `receive` or `send` job must be one this device
+methods, watchtower recovery, `prepareTokenTransaction`, `signSparkInvoice` and the whole Breez signer with `policy`,
+an unknown method with `unknown-method`. Every request must name a known job, and a `receive` or `send` job must be one this device
 started (`policy` otherwise).
 
 | Method                        | Jobs                                    | What the device checks before the signer is called                                                                                                                                                              | What it cannot check                                             |
@@ -750,7 +761,6 @@ started (`policy` otherwise).
 | `prepareClaim`                | `claim`, `send`                         | the shape of the request; exactly the pinned operators and threshold                                                                                                                                            | the transfer id and the leaves (the server's word)               |
 | `prepareTransfer`             | all                                     | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold                                                                                                             | the value of the leaves                                          |
 | `prepareLightningReceive`     | `receive` (BOLT11, started here)        | exactly the pinned operators and threshold                                                                                                                                                                      | nothing is signed; a preimage is split                           |
-| `signSparkInvoice`            | `receive` (Spark address, started here) | the kind is `sats`                                                                                                                                                                                              | the invoice behind the hash                                      |
 | `signFrost`                   | `claim`, `receive`, `send`              | every job: `adaptorV2` false; derivation `signingLeaf`; the leaf is one of this job ([FROST rule](#frost-rule)); with an adaptor only a leaf of a leaf swap                                                    | the sighash, the verifying key, the commitments                  |
 | `signLeafRefundSpend`         | `claim`, `receive`, `send`              | the leaf is one of this job                                                                                                                                                                                     | the sighash                                                      |
 

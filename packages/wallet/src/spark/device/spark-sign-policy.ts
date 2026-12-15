@@ -30,7 +30,10 @@ export const SPARK_SIGN_JOBS: readonly SparkSignJob[] = ['session', 'claim', 're
  */
 export const BREEZ_PATH_ALLOW_LIST: readonly string[] = [];
 
-/** A receive the user started on this device; only its own kind of signature is given for it. */
+/**
+ * A receive the user started on this device; only its own kind of signature is given for it: the preimage shares of
+ * a BOLT11 receive. A Spark-address receive needs no signature and gets none.
+ */
 export interface StartedReceive {
   method: 'bolt11' | 'sparkAddress';
 }
@@ -105,7 +108,6 @@ export type SparkRefusalReason =
   | 'wrong-job'
   | 'wrong-receive'
   | 'receiver-not-ssp'
-  | 'token-invoice'
   | 'breez-path'
   /** A FROST job asks for a version 2 adaptor signature; no flow of this stage makes one. */
   | 'adaptor-v2'
@@ -196,6 +198,13 @@ const NEVER: readonly string[] = [
   'startWatchtowerExitRecovery',
   'signWatchtowerExitRecovery',
   'prepareTokenTransaction',
+  // A BIP340 signature of the identity key over 32 bytes the request brings (`invoiceHash`): the operation of
+  // `prepareTokenTransaction`. The device cannot tell the hash of a Spark invoice from the hash of a token
+  // transaction or of a token allowance, and operators take such a signature as the owner's authorization of those.
+  // No flow of this product needs it: a Spark-address receive answers the plain address, which is derived from the
+  // identity public key without a signature (`receive_payment`, `ReceivePaymentMethod::SparkAddress`, SDK 0.28.3);
+  // only a Spark invoice (`ReceivePaymentMethod::SparkInvoice`) is signed, and wallet-api creates none.
+  'signSparkInvoice',
 ];
 
 /** The `userStatement` of a request object (the first argument). */
@@ -226,7 +235,6 @@ const ARGS: Readonly<Record<string, (args: unknown[]) => boolean>> = {
   prepareTransfer: (args) => args.length === 1 && isRecord(args[0]) && isByteArray(args[0].receiverPublicKey),
   prepareClaim: (args) => args.length === 1 && isRecord(args[0]),
   prepareLightningReceive: (args) => args.length === 1 && isRecord(args[0]),
-  signSparkInvoice: (args) => args.length === 1 && isRecord(args[0]) && typeof args[0].kind === 'string',
 };
 
 /** Checks the job and its reference: `receive`/`send` must name a request of this device, the others none. */
@@ -324,11 +332,6 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
       if (!decision.allow) return decision;
       // The shares of the preimage go to the pinned operators only.
       return pinnedOperators(context, (pinned) => checkSparkOperatorRecipients(args[0], pinned));
-    }
-    case 'signSparkInvoice': {
-      const decision = receiveOf(request, context, 'sparkAddress');
-      if (!decision.allow) return decision;
-      return (args[0] as { kind: string }).kind === 'sats' ? ALLOW : refuse('policy', 'token-invoice');
     }
     case 'prepareTransfer': {
       // Only a leaf swap with the pinned SSP; a transfer to anyone else is signed only as a confirmed package (6.1).

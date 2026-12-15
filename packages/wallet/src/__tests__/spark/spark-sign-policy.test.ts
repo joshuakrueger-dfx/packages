@@ -98,7 +98,7 @@ const ALLOWED_IN: Record<string, JobName[]> = {
   signStaticDepositRefund: [],
   startWatchtowerExitRecovery: [],
   signWatchtowerExitRecovery: [],
-  signSparkInvoice: ['receive sparkAddress'],
+  signSparkInvoice: [], // an identity-key signature over 32 given bytes: never, not even for a receive of this device
   prepareTokenTransaction: [],
   prepareStaticDepositClaim: [],
 };
@@ -142,13 +142,21 @@ describe('Spark sign policy: details', () => {
     expect(decideSignRequest(request('send', 'prepareTransfer'), other).allow).toBe(false);
   });
 
-  it('refuses a token invoice even for a Spark-address receive of this device', () => {
-    const args = [{ kind: 'tokens', invoiceHash: [1] }];
-    expect(decideSignRequest(request('receive sparkAddress', 'signSparkInvoice', args), context)).toEqual({
-      allow: false,
-      code: 'policy',
-      reason: 'token-invoice',
-    });
+  // `signSparkInvoice` is a BIP340 signature of the identity key over 32 bytes of the request. The device cannot tell
+  // the hash of a sats invoice from the hash of a token transaction or allowance, so it signs none of them.
+  it.each([
+    ['a sats invoice', { kind: 'sats', invoiceHash: Array.from({ length: 32 }, () => 7) }],
+    ['a token invoice', { kind: 'tokens', invoiceHash: Array.from({ length: 32 }, () => 7) }],
+    ['a request without kind', { invoiceHash: [1] }],
+    ['a request that is no object', 'sats'],
+  ])('refuses signSparkInvoice for %s in every job, also for a Spark-address receive of this device', (_label, arg) => {
+    for (const job of ALL_JOBS) {
+      expect(decideSignRequest(request(job, 'signSparkInvoice', [arg]), context)).toEqual({
+        allow: false,
+        code: 'policy',
+        reason: 'method-not-allowed',
+      });
+    }
   });
 
   it('names the reason of a receive signature for the wrong kind of receive or job', () => {
@@ -289,7 +297,6 @@ describe('Spark sign policy: details', () => {
     ['a claim given bytes', request('claim', 'prepareClaim', [BYTES])],
     ['a claim given a list', request('claim', 'prepareClaim', [[]])],
     ['a Lightning receive given null', request('receive bolt11', 'prepareLightningReceive', [null])],
-    ['a Spark invoice without kind', request('receive sparkAddress', 'signSparkInvoice', [{ kind: 1 }])],
   ])('refuses %s as invalid-request', (_label, decoded) => {
     expect(decideSignRequest(decoded, context)).toMatchObject({ allow: false, code: 'invalid-request' });
   });

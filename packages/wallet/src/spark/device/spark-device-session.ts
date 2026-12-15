@@ -519,8 +519,9 @@ export class SparkDeviceSession implements SparkWalletSession {
   }
 
   /**
-   * Starts a receive the user asked for on this device and waits for its payment request. Only receives started here
-   * get the signatures they need (`prepareLightningReceive`, `signSparkInvoice`).
+   * Starts a receive the user asked for on this device and waits for its payment request. Only a BOLT11 receive
+   * started here gets the preimage shares it needs (`prepareLightningReceive`); a Spark-address receive needs no
+   * signature.
    */
   async receive(
     request: WalletSparkCreateReceiveRequest,
