@@ -62,9 +62,7 @@ export type SparkSighashMismatch =
   /** A leaf swap gives away more than {@link SPARK_SWAP_MAX_SATS}. */
   | 'swap-cap'
   /** A second leaf swap for one confirmation of the user. */
-  | 'swap-used'
-  /** The signer did not answer the wallet's own key of a leaf. */
-  | 'leaf-key';
+  | 'swap-used';
 
 /** The device cannot rebuild what it is asked to sign for; nothing was signed. */
 export class SparkSighashError extends WalletError {

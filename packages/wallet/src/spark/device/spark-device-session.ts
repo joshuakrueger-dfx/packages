@@ -1169,9 +1169,8 @@ export class SparkDeviceSession implements SparkWalletSession {
     const scripts = new Map<string, Uint8Array>();
     for (const id of leafIds) {
       const key = (await signer.call('spark', 'getPublicKeyForLeaf', [{ id }], budget)) as { bytes?: unknown } | null;
-      const publicKey = byteArrayHex(key?.bytes);
-      if (publicKey === undefined) throw new SparkSighashError('leaf-key');
-      scripts.set(id, sparkKeyScript(hexToBytes(publicKey)));
+      // An answer that is no public key gives no script: the claim is refused.
+      scripts.set(id, sparkKeyScript(hexToBytes(byteArrayHex(key?.bytes) ?? '')));
     }
     const script = (leaf: { leafId: string }) => scripts.get(leaf.leafId) as Uint8Array;
     return sparkExpectedSighashes({ context, purpose: 'claim', leafIds, script }).expected;

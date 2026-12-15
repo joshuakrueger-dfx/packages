@@ -273,6 +273,10 @@ describe('reading a transaction', () => {
       ...plain.subarray(plain.length - 4),
     ]);
     expect(parseSparkTx(signed)).toEqual(parseSparkTx(plain));
+    // The same bytes with another flag than 01 are no transaction this reads.
+    const flagged = Uint8Array.from(signed);
+    flagged[5] = 2;
+    invalid(() => parseSparkTx(flagged));
     invalid(() => parseSparkTx(Uint8Array.from([...plain.subarray(0, 4), 0, 2, ...plain.subarray(4)])));
   });
 
