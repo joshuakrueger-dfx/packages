@@ -132,11 +132,80 @@ expected set per leaf, the proxy need not label jobs: a job's sighash is in the 
 
 ## D. Proposed rule set
 
-To be written.
+Already in place on a35d78a5 and kept: operators, threshold and SSP are pinned (`spark-operators.ts`,
+`spark-sign-policy.ts`); `signMessage` signs only claim payloads the device built.
+
+New sign-request field, on every `prepareTransfer`, `prepareClaim`, `signFrost` and `signLeafRefundSpend`
+request (untrusted, checked only by use):
+
+```ts
+leafData: Array<{
+  leafId: string;          // source: brz_tree_leaves.id, or the pending transfer
+  nodeTx: string;          // hex, TreeNode.node_tx
+  directTx?: string;       // hex, TreeNode.direct_tx
+  refundTx: string;        // hex, current TreeNode.refund_tx (old sequence)
+  directRefundTx?: string; // hex, TreeNode.direct_refund_tx
+  parentNodeTx?: string;   // hex, renewal only, brz_tree_ancestors
+  verifyingKey: string;    // hex, TreeNode.verifying_public_key
+}>;
+purpose: 'send' | 'swap' | 'claim' | 'renew';
+```
+
+Core rule, replacing "seen leaf": the device keeps, per job, a set of expected `(leafId, sighash)` pairs
+that it computed itself. `signFrost` answers a job only if its pair is in the set and unused, its
+`verifyingKey` equals the leaf's, and the prevout script equals P2TR(verifying key). Each pair is signed
+once. Anything else is refused, and one refused job refuses the batch.
+
+| Method, purpose | Device recomputes and compares | Refused |
+| --- | --- | --- |
+| `prepareTransfer`, send | job is a confirmation not yet used; receiver = confirmed identity key (Spark) or pinned SSP (Lightning); operators pinned; every leaf has data and an own derivable key; sum of prevout values = confirmed amount + fee, fee at most the confirmed maximum. Then fills the set: three refunds per leaf, plain to the receiver or HTLC(H of the confirmed invoice, SSP, own identity) | second call for the confirmation; unknown leaf; any sum mismatch |
+| `signFrost`, send | set membership | adaptor key present |
+| `prepareTransfer`, swap | only inside a confirmed send, once; receiver = pinned SSP; `targetAmounts` contain the confirmed total. Set: plain refunds to the SSP | swap without a confirmed send (so background leaf optimization is off) |
+| `signFrost`, swap | set membership; adaptor allowed on the cpfp job only | |
+| `prepareClaim` | operators pinned; fills the set with refunds paying P2TR of the device's own key for that leaf id | |
+| `signFrost`, claim | set membership | adaptor key present |
+| `signFrost`, renew | set: node txs whose output script equals the spent prevout's script and whose value is the prevout's (minus 955 sat for direct), refunds paying the own leaf key | any other output |
+| `signLeafRefundSpend` | refused in stage 1 (`watchtowerFeeLadderEnabled` off; the SDK treats a failing ladder as optional, `transfer.rs:1123-1125`) | always |
+
+One signed package per confirmation: the confirmation is consumed by its `prepareTransfer`; the set dies
+with the job. A retry needs a new confirmation.
+
+Leaf value: bound by the sum rule, because the values come from the bytes whose hash the device signs
+(section B). Change: the swap moves whole leaves, so inside a confirmed send up to the value of the swapped
+leaves goes to the SSP first; the return is claimed to own keys.
+
+Claim: every share signs a transaction that pays the device's own key, and the tweak goes to pinned
+operators only. A claim, forged or not, cannot lose funds; a forged `prepareClaim` naming owned leaves now
+only yields refunds from the wallet to itself, which closes finding 3.
+
+Renewal: device-verifiable, since every output stays under the same keys; no confirmation needed. Work: port
+the four node-tx builders (`sdk:utils/transactions.rs:129-235, 332-380`) and the sequence rules.
 
 ## E. What remains unverifiable, and who must collude
 
-To be written.
+Not verifiable by the device:
+
+1. That a leaf exists, and the operators' half of its verifying key. Harmless: a wrong one gives a useless
+   share.
+2. That the operators enforce what section B cites: byte-matching refunds, validating shares, releasing a
+   Lightning tweak only for the preimage, settling both swap transfers together
+   (`so:transfer_handler.go:433-439`). Read in the operator source, not tested against a live operator, and
+   not checked for every entry point that accepts a transfer package.
+3. That the SSP returns the full value of a swap. Whether operators compare the two swap values was not
+   verified.
+4. That an incoming transfer is real. A forged claim costs nothing but can show a receipt that did not
+   happen; balances shown to the user are server data today.
+5. The exact sequence. A wrong one is rejected by the operators.
+
+Who can cause a loss:
+
+- Sync service alone: nothing usable. It can refuse service and it can broadcast the stored, pre-signed exit
+  transactions; those pay the device's own leaf key, which signs only on the device.
+- Sync service and SSP: inside a confirmed send that needs a swap, up to the value of the swapped leaves
+  instead of the confirmed amount. For the Lightning leg the SSP still needs the preimage of the confirmed
+  invoice.
+- Sync service, the pinned threshold of operators and the receiver of a transfer: any leaf in that transfer.
+  This is Spark's own trust assumption and holds for an honest client too.
 
 ## F. Feasibility, effort, risks, interim rule
 
