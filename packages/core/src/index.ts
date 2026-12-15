@@ -422,9 +422,15 @@ export {
   sparkSendRequestOfSend,
   sparkSendResume,
   WALLET_PAYMENT_CONFIRMATION_DISABLED,
+  decodeWalletSparkSignContext,
+  WALLET_SPARK_SIGN_MAX_ID_LENGTH,
+  WALLET_SPARK_SIGN_MAX_LEAVES,
+  WALLET_SPARK_SIGN_MAX_TX_HEX,
+  WALLET_SPARK_SIGN_PURPOSES,
   walletQuery,
   walletReceiptQuery,
 } from './definitions';
+export type { WalletSparkSignContext, WalletSparkSignLeaf, WalletSparkSignPurpose } from './definitions';
 export type {
   WalletCoinTrackingQuery,
   WalletCoinTrackingScope,

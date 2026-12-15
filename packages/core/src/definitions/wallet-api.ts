@@ -2054,7 +2054,11 @@ export interface WalletSparkSignRequest {
   signer: WalletSparkSignerKind | string;
   /** SDK signer method in camelCase, e.g. `signAuthenticationChallenge`. */
   method: string;
-  /** `{ args: [...] }`, the method arguments in the JSON encoding above. */
+  /**
+   * `{ args: [...] }`, the method arguments in the JSON encoding above. A `prepareTransfer` and a `prepareClaim`
+   * request carry `context` next to `args`: the `WalletSparkSignContext` of the leaves they name
+   * (`decodeWalletSparkSignContext`), without which the device does not sign for them.
+   */
   request: unknown;
   createdAt: string;
   expiresAt: string;
@@ -2313,6 +2317,12 @@ export interface WalletSparkSend {
   status: WalletSparkSendStatus | string;
   /** The SDK's `UnsignedTransferPackage` in the JSON encoding above, while `prepared`. */
   package: unknown;
+  /**
+   * With `package`: the `WalletSparkSignContext` (purpose `send`) of the leaves the package gives away
+   * (`decodeWalletSparkSignContext`). The device signs no package without it: it rebuilds the refunds of these
+   * leaves and checks that their values are the confirmed amount and fee. Absent on a wallet-api before it.
+   */
+  signContext?: unknown;
   amountSat: number | null;
   feeSat: number | null;
   /** The SDK's `TransferTarget`. */

@@ -577,6 +577,14 @@ export {
   sparkSendResume,
   WALLET_PAYMENT_CONFIRMATION_DISABLED,
 } from './spark-wallet';
+export type { WalletSparkSignContext, WalletSparkSignLeaf, WalletSparkSignPurpose } from './spark-sign-context';
+export {
+  decodeWalletSparkSignContext,
+  WALLET_SPARK_SIGN_MAX_ID_LENGTH,
+  WALLET_SPARK_SIGN_MAX_LEAVES,
+  WALLET_SPARK_SIGN_MAX_TX_HEX,
+  WALLET_SPARK_SIGN_PURPOSES,
+} from './spark-sign-context';
 export type {
   WalletPaymentConfirmation,
   WalletPaymentConfirmationBeginRequest,
