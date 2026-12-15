@@ -10,7 +10,7 @@
  * `spark-renewal.test.ts`.
  */
 import fixture from '../fixtures/spark-renewal-vectors.json';
-import { SPARK_MAX_RENEWED_SIGHASHES } from '../../index';
+import { SPARK_MAX_RENEWED_SIGHASHES, SPARK_RENEWAL_MAX_SIGNATURES } from '../../index';
 import { apiError, bytesOf, frostJob, katKeys, transferLeaf } from './fake-signers';
 import {
   CLAIM,
@@ -136,31 +136,45 @@ describe('renewal rule: which requests are renewals', () => {
     expect(await renewal(harness, REFUND)).toBe('refused: invalid-request');
     harness.api.sparkAnswerSignRequest.mockRejectedValueOnce(apiError('SparkAnswerTooLarge', 413));
     expect(await renewal(harness, ZERO, CLAIM, 'leaf-z')).toBe('refused: answer-too-large');
-    // Both were given to the signer: neither is signed again.
-    expect(await renewal(harness, REFUND)).toBe(REFUSED);
-    expect(await renewal(harness, ZERO, CLAIM, 'leaf-z')).toBe(REFUSED);
-    expect(harness.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(2);
+    // Both were given to the signer and count as one signature each: the SDK's next attempt is signed.
+    expect(await renewal(harness, REFUND)).toBe('signed');
+    expect(await renewal(harness, ZERO, CLAIM, 'leaf-z')).toBe('signed');
+    expect(harness.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(4);
     await harness.session.disconnect();
   });
 });
 
-describe('renewal rule: each hash once, for one signer', () => {
-  it('keeps what it signed over a failed round, and starts with nothing when the signer is closed', async () => {
+describe('renewal rule: each hash a bounded number of times, for one signer', () => {
+  /** Asks for the renewal until the signer has signed it as often as it may. */
+  async function exhaust(harness: Harness, vector: Vector, leafId = 'leaf-r', from = 1): Promise<void> {
+    for (let attempt = from; attempt <= SPARK_RENEWAL_MAX_SIGNATURES; attempt++) {
+      expect(await renewal(harness, vector, CLAIM, leafId)).toBe('signed');
+    }
+  }
+
+  it('signs a renewal five times, keeps the count over a failed round, and starts anew when the signer is closed', async () => {
+    expect(SPARK_RENEWAL_MAX_SIGNATURES).toBe(5);
     const harness = await start();
     expect(await renewal(harness, DECREMENT)).toBe('signed');
     await harness.failRound();
+    await exhaust(harness, DECREMENT, 'leaf-r', 2);
     expect(await renewal(harness, DECREMENT)).toBe(REFUSED);
+    expect(harness.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(5);
+    // The count is the hash's own: another leaf, and another renewal, are not touched by it.
+    expect(await renewal(harness, DECREMENT, CLAIM, 'leaf-s')).toBe('signed');
+    expect(await renewal(harness, ZERO)).toBe('signed');
 
     // A pause frees the signer: the one that follows has signed nothing.
     harness.env.show(false);
     await harness.idle();
     harness.env.show(true);
-    expect(await renewal(harness, DECREMENT)).toBe('signed');
+    await exhaust(harness, DECREMENT);
     expect(await renewal(harness, DECREMENT)).toBe(REFUSED);
 
     // So has the signer of a new connect, also the one of another key ring.
     await harness.reconnect(katKeys());
-    expect(await renewal(harness, DECREMENT)).toBe('signed');
+    await exhaust(harness, DECREMENT);
+    expect(await renewal(harness, DECREMENT)).toBe(REFUSED);
     await harness.reconnect(otherKeys());
     harness.otherSigners.sparkSigner.getPublicKeyForLeaf.mockImplementation(async () => bytesOf(DECREMENT.ownKey));
     expect(await renewal(harness, DECREMENT)).toBe('signed');
@@ -168,10 +182,13 @@ describe('renewal rule: each hash once, for one signer', () => {
     await harness.session.disconnect();
   });
 
-  it(`remembers ${SPARK_MAX_RENEWED_SIGHASHES} hashes; beyond them the one signed longest ago is forgotten`, async () => {
+  it(`counts ${SPARK_MAX_RENEWED_SIGHASHES} hashes; beyond them the one signed longest ago is forgotten`, async () => {
     expect(SPARK_MAX_RENEWED_SIGHASHES).toBe(4096);
     const harness = await start();
-    // A decrement signs three hashes for a leaf; the hashes of a leaf depend on its id only through the entry.
+    // The first leaf is signed as often as it may be.
+    await exhaust(harness, DECREMENT, 'leaf-first');
+    expect(await renewal(harness, DECREMENT, CLAIM, 'leaf-first')).toBe(REFUSED);
+    // A decrement signs three hashes for a leaf; the hashes of a leaf are counted with its id.
     const perRequest = 48;
     const request = (round: number) => {
       const ids = Array.from({ length: perRequest }, (_, index) => `leaf-${round}-${index}`);
@@ -184,10 +201,14 @@ describe('renewal rule: each hash once, for one signer', () => {
     const rounds = Math.ceil(SPARK_MAX_RENEWED_SIGHASHES / (perRequest * 3));
     for (let round = 0; round < rounds; round++) expect(await request(round)).toBe('signed');
     expect(rounds * perRequest * 3).toBeGreaterThan(SPARK_MAX_RENEWED_SIGHASHES);
-    // The newest are remembered, the very first has been dropped.
+    // The newest are still counted: four more times, and no sixth.
+    for (let attempt = 2; attempt <= SPARK_RENEWAL_MAX_SIGNATURES; attempt++) {
+      expect(await request(rounds - 1)).toBe('signed');
+    }
     expect(await request(rounds - 1)).toBe(REFUSED);
     expect(await renewal(harness, DECREMENT, CLAIM, `leaf-${rounds - 1}-47`)).toBe(REFUSED);
-    expect(await renewal(harness, DECREMENT, CLAIM, 'leaf-0-0')).toBe('signed');
+    // The count of the very first leaf has been dropped: it is signed again.
+    expect(await renewal(harness, DECREMENT, CLAIM, 'leaf-first')).toBe('signed');
     await harness.session.disconnect();
   });
 });
