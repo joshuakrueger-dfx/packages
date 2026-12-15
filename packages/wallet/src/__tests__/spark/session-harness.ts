@@ -353,6 +353,12 @@ export async function startSession(options: HarnessOptions = {}) {
     await flush();
   };
   const frost = (job: Job, ...jobs: unknown[]) => ask(job, 'signFrost', [jobs]);
+  /**
+   * The sync service asks for the FROST shares of a renewal in `job`: the FROST jobs `jobs`, with the context of the
+   * leaves `leaves` it renews (`request.context`, purpose `renew`).
+   */
+  const renew = (job: Job, leaves: unknown[], ...jobs: unknown[]) =>
+    ask(job, 'signFrost', [jobs], { purpose: 'renew', leaves });
   const refund = (job: Job, leafId: string) => ask(job, 'signLeafRefundSpend', [{ id: leafId }, { $bytes: '0101' }]);
   /**
    * The sync service asks the device to prepare the claim of `leaves` in `job`. `context` is the sign context it
@@ -489,6 +495,7 @@ export async function startSession(options: HarnessOptions = {}) {
     answerOf,
     ask,
     frost,
+    renew,
     refund,
     claim,
     transfer,

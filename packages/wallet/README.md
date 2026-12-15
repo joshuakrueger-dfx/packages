@@ -185,8 +185,9 @@ seed, and only as ciphertext (section "Imported seeds").
   only for a BOLT11 `receive` the user started on this device,
   `prepareTransfer` only as a leaf swap inside a send the user confirmed together with that swap, of exactly the
   value the confirmation showed, to the pinned SSP identity, once per confirmation, and `signFrost` never in the job `session` and only for a hash the device computed itself in the
-  same job ([FROST rule](#frost-rule); a `receive` or `send` job must be one of this device). `signLeafRefundSpend`
-  is always refused.
+  same job ([FROST rule](#frost-rule); a `receive` or `send` job must be one of this device), or for the renewal of
+  a leaf whose every transaction the device built itself and found to stay with the wallet's own key
+  ([Renewal rule](#renewal-rule)). `signLeafRefundSpend` is always refused.
   **A send is bound at the user's confirmation, not at its creation:** from `POST send` until `confirm` answered
   `true` (and the passkey answered, where it is required) the device knows the send but answers only public keys in
   its job; `prepareTransfer`, `prepareClaim`, `signFrost` and `signMessage` are refused with
@@ -802,7 +803,9 @@ one shape, nothing corrected, nothing ignored):
 
 It travels as `signContext` of a send (purpose `send`, with the package), and as `request.context` of a
 `prepareTransfer` (purpose `swap`) and of a `prepareClaim` (purpose `claim`) sign request, next to `args`. A
-`signFrost` request carries none. Without a context the device can read, it does not sign: it fails closed.
+`signFrost` request carries none, with one exception: the renewal of leaves, whose context (purpose `renew`,
+`WalletSparkRenewContext`) travels on the `signFrost` request itself ([Renewal rule](#renewal-rule)). Without a
+context the device can read, it does not sign: it fails closed.
 
 The device trusts none of it. Each node and direct transaction must have exactly one input and pay the taproot
 script of the leaf's verifying key (so the verifying key of a FROST job is the key of the output its hash spends).
@@ -866,16 +869,147 @@ signer was asked for does, whatever became of it. No other job moves leaves away
   of a swap and what it costs" above).
 - **A second swap in one send.** When the leaves still do not add up after the one swap of a confirmation, the send
   fails (`swap-incomplete`); a new payment asks again.
-- **Timelock renewals.** The SDK renews a leaf whose refund timelock runs low, or which came back from a failed
-  Lightning payment (`timelock_manager.rs`), with `signFrost` jobs over new node transactions and refunds. The device
-  computes no hash for a renewal, so it signs none, also not for a leaf it just claimed; such a leaf stays
-  unspendable (not lost) until the device builds renewals. Their transactions keep every output under the keys the
-  leaf is held under, and the builder for them is the one of the refunds (`buildSparkTx`; the fixture holds the SDK's
-  renewed node transactions and their refunds), but the rule for them is not written.
+- **A timelock renewal the device cannot rebuild.** The SDK renews a leaf whose refund timelock runs low, or which
+  came back from a failed Lightning payment (`timelock_manager.rs`), with `signFrost` jobs over new node
+  transactions and refunds. The device signs the four kinds of SDK 0.28.3 under the
+  [Renewal rule](#renewal-rule); a renewal without its context, of another kind or shape, or in a send the user has
+  not confirmed is refused, and such a leaf stays unspendable (not lost) until it is renewed. The list is in that
+  section ("What stays refused").
 - **The refund fee ladder** (`sign_refund_ladder`): `signLeafRefundSpend` is refused; the SDK keeps the anchored
-  refund then.
+  refund then. The ladder of a renewed direct node transaction stays off as well ([Renewal rule](#renewal-rule)).
 - **An update of the SDK or of the operators that changes a refund by one byte.** The device then computes other
   hashes and refuses every share: it fails closed, and the vectors show it before a release.
+
+### Renewal rule
+
+Owner decision D of 2026-12-15, binding: **the device signs the renewal of a leaf only when it has itself built
+every transaction of it, with the builder of the refund hashes, and each of them stays with the wallet's own key: no
+other receiver, and the value unchanged but for the fee the SDK takes off a direct transaction. Each hash is signed
+once. No confirmation of the user is needed. Everything else stays refused.** The code is `buildSparkRenewal` and
+`sparkRenewalSighashes` (`src/spark/device/spark-renewal.ts`), `buildSparkNodeTxs` (`spark-refund-tx.ts`),
+`decodeWalletSparkRenewContext` of `@dfx.swiss/core`, and `handle` and `renewalHashes` of `SparkDeviceSession`; the
+tests are `src/__tests__/spark/spark-renewal.test.ts` (every byte against the SDK), `spark-renewal-rule.test.ts` and
+`spark-dishonest-server-renewal.test.ts`.
+
+**Why a rule.** Breez SDK Spark 0.28.3 renews a leaf whose refund timelock is at or below 100 blocks, and every leaf
+that came back from a failed Lightning payment (status `Returned`; `TreeNode::needs_renewal`). Until then the leaf is
+unspendable. A renewal makes no `prepareTransfer` and no `prepareClaim`: it is one `signFrost` call per leaf over
+new node transactions and new refunds (`crates/spark/src/services/timelock_manager.rs`, tag 0.28.3, commit
+`a2732768`). A FROST job carries 32 bytes and no transaction, so the device does here what it does for a refund: it
+builds the transactions itself and signs on equality only.
+
+**The four kinds.** The SDK takes one of four arms for a leaf (`RenewalArm::for_leaf`); the device builds all four:
+
+| Kind (`renew_leaf` job)                 | When the SDK takes it                                    | Transactions, each one FROST job, in the SDK's order                                                                                                                              |
+| --------------------------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `refund` (`RenewRefundTimelock`)        | the default: the node transaction's timelock is above 100 | node and direct node on output 0 of the parent, one step of 100 blocks lower (direct: 50 above); cpfp, direct and direct-from-cpfp refund on them at 2000 and 2050                 |
+| `node` (`RenewNodeTimelock`)            | the node transaction's timelock is 1 to 100               | split node and direct split node on output 0 of the parent at 0 and 50; node and direct node on the split node at 2000 and 2050; the three refunds on them at 2000 and 2050       |
+| `zero` (`RenewNodeZeroTimelock`)        | the node transaction's timelock is 0                      | node and direct node on output 0 of the leaf's own node transaction at 0 and 50; cpfp and direct-from-cpfp refund on the node at 2000 and 2050 (the SDK signs no direct refund)    |
+| `decrement` (`DecrementRefundTimelock`) | a returned leaf whose refund timelock is above 300        | no node transaction; the refunds the leaf has, on its node and direct transaction as they are, at the step of 100 blocks at or below one step lower (direct: 50 above), flag kept |
+
+Every node transaction spends output 0 of the transaction it builds on and pays **the script of that output**, the
+taproot script of the leaf's verifying key; a cpfp transaction pays the whole value and carries the anchor, a direct
+one pays the value less the fee. Every refund pays **the wallet's own key of the leaf**: the taproot script of the
+public key the device's own signer derives for the leaf id (`getPublicKeyForLeaf`). No field of a request names that
+key. `fixtures/spark-renewal-vectors.json` holds 35 leaves with the arm the SDK took for each and every transaction
+and hash of its renewal, recorded from the SDK's own builders at tag 0.28.3 (`scripts/kat/spark-renewal-vectors.rs`,
+appended to `timelock_manager.rs`: `RenewalArm::for_leaf`, `decrement_refund_signing_jobs`, and the builder calls of
+`renew_refund`, `renew_node` and `renew_zero_timelock` in their order); `spark-renewal.test.ts` compares every byte.
+
+**The fee.** A direct transaction leaves 955 sats to the miner: `DEFAULT_FEE_SATS`, which is `ESTIMATED_TX_SIZE`
+(191) times `DEFAULT_FEE_RATE` (5) in `crates/spark/src/utils/transactions.rs`. `maybe_apply_fee` takes it off only
+when the value is above 955 sats, else the direct transaction pays the whole value. It applies to the direct node,
+the direct split node, the direct refund and the direct-from-cpfp refund, once each (a direct refund on a direct
+node pays 1910 sats less than the leaf is worth), and never to a cpfp transaction. `SPARK_DIRECT_FEE_SATS` pins it.
+No other value leaves a renewal.
+
+**The context.** A renewal has no request of its own that names its leaves, so the sync service hands the data over
+on the `signFrost` sign request: `request.context` next to `request.args`
+(`WalletSparkRenewContext` of `@dfx.swiss/core`, read strictly with `decodeWalletSparkRenewContext`). A `signFrost`
+request with a context is a renewal and nothing else; one without is judged by the [FROST rule](#frost-rule).
+
+| Field            | Type                                         | Source (the `TreeNode` of the leaf in the SDK, before the renewal)                              |
+| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `purpose`        | `'renew'`                                    | fixed                                                                                            |
+| `leaves[]`       | 1 to 48 entries, each leaf once              | the leaves whose FROST jobs the request carries                                                  |
+| `leafId`         | string                                       | the id the signing key is derived from (`LeafSigningKey.derived_from`): `derivation.leafId.id` of the jobs |
+| `kind`           | `'refund'`, `'node'`, `'zero'`, `'decrement'` | `RenewalArm::for_leaf(leaf)`                                                                     |
+| `nodeTx`         | lower-case hex                               | `node_tx`, raw                                                                                   |
+| `directTx`       | lower-case hex, optional                     | `direct_tx`, raw; absent for a leaf without one                                                  |
+| `refundSequence` | unsigned 32-bit number                       | `refund_tx.input[0].sequence`                                                                    |
+| `verifyingKey`   | lower-case hex, 33 bytes                     | `verifying_public_key`                                                                           |
+| `parentNodeTx`   | lower-case hex; for `refund` and `node` only | `node_tx` of the node `parent_node_id` names, raw; absent for `zero` and `decrement`             |
+
+**What the device checks before it signs one hash**, from the bytes alone (`SparkSighashError` otherwise; the
+request is refused with `policy`):
+
+- the context is readable: one shape, nothing corrected, nothing ignored (`context`);
+- the leaf's node transaction, and its direct transaction when one is named, has exactly one input and pays the
+  taproot script of the verifying key (`transaction`, `leaf-script`);
+- for `refund` and `node`: the parent's node transaction has one input, its output 0 pays that same script
+  (`leaf-script`), the leaf's node transaction spends exactly that output (`renew-parent`), and both are worth the
+  same, so the renewed leaf keeps its value (`renew-value`);
+- the timelocks are Spark sequences, the low 16 bits with or without the Spark flag (`sequence`), and the kind is
+  the one the SDK takes for them (`renew-kind`). So a node transaction's timelock only moves as the SDK moves it:
+  one step of 100 blocks down, never below 1 that way; to 0 on a split node; or back to 2000 on a new node above
+  one at 0. A refund is reset to 2000, or, in a decrement, goes down to the next step, never below 200;
+- its own signer answers a public key for the leaf (`renew-own-key`);
+- every FROST job of the request is the hash of one of the transactions the device built, for the leaf id the key
+  is derived from and for the leaf's verifying key, without an adaptor, no hash twice (`renew-hash`), and none the
+  device has signed before (`renew-replay`);
+- the request comes in a sync (job `claim`) or in a send the user confirmed (`renew-job`; an unconfirmed send gets
+  public keys only, as always).
+
+**How the device ties a renewal to its own key, and what it cannot know.** The device talks to no operator, so
+nothing tells it which leaves exist or that the operators hold the other half of a key; a context is the server's
+word. What it knows by itself is its own key of a leaf id: `k`, which its signer derives, and its public key `K`.
+The verifying key of a leaf the wallet holds is `V = K + S`, with `S` the operators' share (the SDK's test leaves are
+built so: `create_test_leaf_held_under`). The device cannot check that equation: `S` would come from the server,
+and for any `V` and `K` a fitting `S` exists. It ties the renewal to its key in the two ways that need no trust:
+
+1. **It signs with `k` only, and only transactions that stay with `V` or go to `K`.** The share of a FROST job is
+   made with the key of the leaf id the job names, which must be the leaf of the context; the job's verifying key
+   must be the context's, and the device checks that it is the key of every output a node transaction spends and
+   pays. Refunds pay `K`. So whatever the server states, a signature that comes of it moves no value to anyone but
+   the holders of `V` (where it was) and the wallet's own key.
+2. **A leaf that is not the wallet's yields nothing.** For a `V` that is not built on `K` the operators hold no
+   share that completes a share made with `k`: no signature results. And the refunds of such a leaf as its owner's
+   SDK builds them pay the owner's key, not `K`: the device does not sign them, so it cannot be used to re-sign the
+   refunds of another wallet's leaf to that wallet or to anyone else.
+
+What is not refused, and cannot be: a context that names a leaf id of the wallet with the transactions and the
+verifying key of a leaf that is not the wallet's. The device then gives shares, made with its own key, for node
+transactions that pay that leaf's own script and for refunds that pay the wallet itself. They complete no signature
+and move nothing.
+
+**Once.** The hashes of a renewal are remembered before the signer is called, by leaf and hash, and none is signed
+a second time, also when the signer failed or wallet-api did not take the answer. The memory belongs to one signer:
+it ends when the signer is freed (`disconnect`, a new `connect`, a pause while the page is hidden or offline, a
+stop) and survives a failed round. It holds `SPARK_MAX_RENEWED_SIGHASHES` (4096) hashes; beyond them the one signed
+longest ago is forgotten. The SDK tries a renewal the operators did not take again on its next pass with the same
+transactions: the device refuses that repetition until its signer is opened anew.
+
+**What stays refused.**
+
+- A `signFrost` request with a context the device cannot read, of another purpose, or with one job that is no hash
+  of the renewal it built: the whole request.
+- A kind the SDK does not take for the timelocks of the leaf, and any kind a later SDK adds.
+- A leaf whose node transaction does not spend output 0 of the parent it names, a parent or node with more than one
+  input, a parent of another value than the leaf, and timelocks that are no Spark sequences.
+- A renewal in the job `session`, in a receive, and in a send the user has not confirmed. The SDK renews the leaves
+  it reserves for a payment before the user is asked; when the sync before did not renew them already, that send
+  fails and works after the next sync.
+- A share with an adaptor, with another derivation than the leaf's signing key, or for another verifying key.
+- A hash signed before, until the signer is opened anew.
+- **The fee ladder.** With the ladder on, the SDK signs further versions of the renewed direct node transaction
+  with higher fees (`DirectNodeLadderRung` jobs of `renew_refund`, `direct_node_ladder_txs`), which pay less than
+  955 sats under the leaf's value to the leaf's script; the device builds none of them, and `signLeafRefundSpend`
+  stays refused. It stays off: the SDK itself keeps `fee_ladder_enabled` false for a remote signer
+  (`finalize_spark_wallet_config`, `crates/breez-sdk/core/src/sdk_builder.rs`: asking for it with a remote signer is
+  an error), so the sync service's instance asks for no rung. What it means: the transactions a watchtower can
+  broadcast for a leaf while the user is offline, the direct node transaction and the direct refunds, carry the
+  fixed fee of 955 sats and cannot be raised; in a mempool that asks for more they may not confirm in time. The
+  user's own exit, the cpfp transactions with their anchor, is not affected.
 
 ### Held leaf rule
 
@@ -954,7 +1088,7 @@ yet, only the two public-key methods are answered; `send` in the table below mea
 | `prepareClaim`                | `claim`, `send`                  | the shape of the request; exactly the pinned operators and threshold; no leaf the device knows the wallet to hold ([Held leaf rule](#held-leaf-rule)); a sign context for exactly its leaves, from which the device builds refunds to the wallet's own keys | the transfer id, leaves held before this `connect`, that the leaves exist  |
 | `prepareTransfer`             | `send`                           | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold; a confirmation of the user that named a swap, and one swap per confirmation; a sign context for exactly its leaves; leaves worth exactly the confirmed swap value, a minimal set of at most `SPARK_SWAP_MAX_SATS` ([FROST rule](#frost-rule)) | that the SSP returns the value                                             |
 | `prepareLightningReceive`     | `receive` (BOLT11, started here) | exactly the pinned operators and threshold                                                                                                                                                                                                                 | nothing is signed; a preimage is split                                     |
-| `signFrost`                   | `claim`, `receive`, `send`       | every job: `adaptorV2` false; derivation `signingLeaf`; leaf, hash and verifying key are a hash the device computed itself in this job and has not signed yet; an adaptor only on the cpfp refund of a leaf swap ([FROST rule](#frost-rule))               | the operators' commitments; that the leaf exists (a false one moves nothing) |
+| `signFrost`                   | `claim`, `receive`, `send`       | every job: `adaptorV2` false; derivation `signingLeaf`; leaf, hash and verifying key are a hash the device computed itself in this job and has not signed yet; an adaptor only on the cpfp refund of a leaf swap ([FROST rule](#frost-rule)). With a context (`claim`, `send`): every job is the hash of a transaction of the renewal the device built from that context, which pays the leaf's own script or the wallet's own key of the leaf; no adaptor; no hash it signed before ([Renewal rule](#renewal-rule)) | the operators' commitments; that the leaf exists (a false one moves nothing) |
 
 For `signFrost` the job `receive` is listed because the job is not refused as such; no request of a receive names a
 leaf, so nothing is signed there. The transfer of a send the user confirmed is not a sign request: the device signs

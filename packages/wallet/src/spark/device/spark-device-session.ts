@@ -121,9 +121,9 @@ export const SPARK_SEND_PREPARE_TIMEOUT_MS = 120_000;
 export const SPARK_MAX_STARTED = 50;
 /**
  * Hashes of renewals the device remembers as signed, so that none is signed twice (the one signed longest ago is
- * dropped first): the 48 leaves wallet-api asks a device to sign for at once, seven transactions each, many times.
+ * dropped first): the 48 leaves wallet-api asks a device to sign for at once, seven transactions each, twelve times.
  */
-export const SPARK_MAX_RENEWED_SIGHASHES = 8192;
+export const SPARK_MAX_RENEWED_SIGHASHES = 4096;
 
 export type SparkDeviceStatus = 'idle' | 'starting' | 'running' | 'paused' | 'retrying' | 'stopped';
 
