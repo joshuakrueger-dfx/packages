@@ -61,6 +61,7 @@ import {
   SparkSendMismatchError,
 } from './spark-send-check';
 import { SparkClaimRule } from './spark-claim-rule';
+import { SparkHeldLeafRule } from './spark-held-leaf-rule';
 import { SparkLeafRule, sparkTransferLeafIds } from './spark-leaf-rule';
 import {
   proveSparkIdentity,
@@ -439,6 +440,12 @@ export class SparkDeviceSession implements SparkWalletSession {
    * announced again, so no claim prepared with one signer, key ring or session is ever signed with another.
    */
   private claims = new SparkClaimRule();
+  /**
+   * The leaves the device knows the wallet to hold, from what its own signer answered since `connect`: no
+   * `prepareClaim` is answered for them (README "Held leaf rule"). They are knowledge about one wallet, so a new
+   * `connect` starts with none; a pause or a failed round keeps them.
+   */
+  private held = new SparkHeldLeafRule();
   /** Sign requests whose answer wallet-api refused as too large (413) and whose refusal has not arrived yet. */
   private readonly tooLarge = new Map<string, true>();
 
@@ -502,6 +509,7 @@ export class SparkDeviceSession implements SparkWalletSession {
   async connect(keys: KeyRing): Promise<void> {
     // Ends what ran before, also its open claims (`release`): another key ring may follow on the same object.
     await this.disconnect();
+    this.held = new SparkHeldLeafRule();
     const generation = ++this.generation;
     if (this.options.enabled !== true) {
       this.setState({ status: 'stopped', attempt: 0, error: 'disabled' });
@@ -810,6 +818,7 @@ export class SparkDeviceSession implements SparkWalletSession {
           signed: encodeSparkJson(await signer.prepareTransfer(transfer)),
         };
         signedTransfer = true;
+        this.held.givenAway(transfer);
         // The device signed this package: its leaves are the ones it gives FROST shares for in the job of this send.
         remember(this.boundSends, row.id, { confirmed: true, leaves: sparkTransferLeafIds(transfer) });
         let runOut = false;
@@ -1159,6 +1168,7 @@ export class SparkDeviceSession implements SparkWalletSession {
         confirmedSend: (sendId) => this.boundSends.get(sendId)?.confirmed === true,
         claims: this.claims,
         leaves: this.leaves,
+        heldLeaves: this.held,
         packageLeaves: (sendId) => this.boundSends.get(sendId)?.leaves,
         network: this.network,
         // A login challenge is signed only for the identity of this signer, at the time of this device.
@@ -1205,6 +1215,10 @@ export class SparkDeviceSession implements SparkWalletSession {
       // A `prepareClaim` or `prepareTransfer` this device answered names the leaves of its job: the only leaves the
       // device signs FROST jobs and refund spends for, in that job.
       this.leaves.answered(request.job, request.jobRef, request.method, (args as unknown[])[0]);
+      // And it tells the device which leaves the wallet holds: those a claim brought, and those of a transfer it
+      // signed, which may or may not have gone through.
+      if (request.method === 'prepareClaim') this.held.claimed((args as unknown[])[0]);
+      if (request.method === 'prepareTransfer') this.held.givenAway((args as unknown[])[0]);
       answer = encodeSparkJson(result);
     } catch (error) {
       // Closed by `disconnect` or a pause meanwhile: the loop ends or pauses, nothing is answered.

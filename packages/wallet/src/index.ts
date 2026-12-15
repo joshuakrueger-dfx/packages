@@ -363,6 +363,7 @@ export {
   sparkClaimLeafIds,
   sparkTransferLeafIds,
 } from './spark/device/spark-leaf-rule';
+export { SPARK_MAX_HELD_LEAVES, SparkHeldLeafRule } from './spark/device/spark-held-leaf-rule';
 export { SPARK_MAX_ANSWER_BYTES, sparkClaimSigningPayload } from './spark/device/spark-claim-payload';
 export { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark/device/spark-operators';
 export type { SparkOperatorMismatch } from './spark/device/spark-operators';

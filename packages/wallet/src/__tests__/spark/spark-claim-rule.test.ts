@@ -56,6 +56,7 @@ import {
   fakeWalletApi,
   katKeys,
   OPERATOR_RECIPIENTS,
+  claimLeaf,
   claimRequest,
   KAT_MNEMONIC,
   OTHER_IDENTITY,
@@ -259,7 +260,8 @@ async function start(claims: Claim[] = [CLAIM], options: Partial<SparkDeviceSess
     const request = signRequest({
       ...job,
       method: 'prepareClaim',
-      request: { args: [claimRequest(claim.transferId)] },
+      // Every transfer brings its own leaf: a leaf the wallet holds from one claim is in no other (held leaf rule).
+      request: { args: [claimRequest(claim.transferId, { leaves: [claimLeaf(`leaf-${claim.transferId}`)] })] },
     });
     await deliver([request]);
     return request;

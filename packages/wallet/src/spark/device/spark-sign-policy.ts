@@ -78,6 +78,11 @@ export interface SparkSignContext {
    */
   leaves?: { allows(job: string, jobRef: string | null, leafId: string, adaptor: boolean): boolean };
   /**
+   * The leaves the device knows the wallet to hold (`SparkHeldLeafRule`): `prepareClaim` is refused for a request
+   * that names one of them. Without it no claim is refused for its leaves.
+   */
+  heldLeaves?: { allows(request: unknown): boolean };
+  /**
    * The leaves of the package this device signed itself for the send `sendId`, a send the user confirmed here
    * (the ids of the keys the leaves are held under); `undefined` for a send it has signed no package of.
    */
@@ -133,6 +138,8 @@ export type SparkRefusalReason =
   | 'operator-threshold'
   /** A FROST share or refund signature for a leaf no request this device accepted in the same job has named. */
   | 'unknown-leaf'
+  /** A `prepareClaim` that names a leaf the device knows the wallet to hold. */
+  | 'held-leaf'
   /** A FROST job with an adaptor for a leaf that is not one of a leaf swap of the same job. */
   | 'adaptor-leaf'
   /** The bytes to sign contain the title of the identity proof. */
@@ -341,13 +348,18 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
       const reason = sparkLoginChallengeRefusal(args[0] as Uint8Array, context.identityPublicKey, context.now);
       return reason ? refuse('policy', reason) : ALLOW;
     }
-    case 'prepareClaim':
+    case 'prepareClaim': {
       // `claim`, and a `send` of this device, whose leaf swap with the SSP ends with the claim of the leaves that
       // come back (wallet-api, sync service, `transferPackage`). A claim only ever brings leaves under the wallet's
       // own keys. The request must have the shape of the SDK's and name exactly the pinned operators and threshold:
       // the signer encrypts the key shares to the keys the request names (`checkSparkClaimRequest`).
       if (!SPARK_CLAIM_JOBS.includes(job)) return refuse('policy', 'wrong-job');
-      return pinnedOperators(context, (pinned) => checkSparkClaimRequest(args[0], pinned));
+      const pinned = pinnedOperators(context, (operators) => checkSparkClaimRequest(args[0], operators));
+      if (!pinned.allow) return pinned;
+      // The held leaf rule (README "Held leaf rule"): no claim for a leaf the device knows the wallet to hold. The
+      // signer would hand out shares of "the key in the request minus the key the leaf is held under".
+      return context.heldLeaves?.allows(args[0]) === false ? refuse('policy', 'held-leaf') : ALLOW;
+    }
     case 'prepareLightningReceive': {
       const decision = receiveOf(request, context, 'bolt11');
       if (!decision.allow) return decision;

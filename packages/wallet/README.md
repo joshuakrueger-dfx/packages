@@ -745,6 +745,40 @@ unknown leaf, in `session`, in another job, in another send; leaves of a refused
 request; the adaptor; the package before and after the device signed it, and after it ran out; reconnect, pause and
 a failed round; the bounds.
 
+### Held leaf rule
+
+**The device prepares no claim (`prepareClaim`) that names a leaf it knows the wallet to hold.** Such a request is
+refused with `policy` (reason `held-leaf`). The code is `SparkHeldLeafRule`
+(`src/spark/device/spark-held-leaf-rule.ts`), the `prepareClaim` branch of `decideSignRequest`, and `handle` and
+`send` of `SparkDeviceSession`; the tests are `src/__tests__/spark/spark-held-leaf-rule.test.ts`.
+
+**Why a rule.** `prepareClaim` takes a leaf id and a key ciphertext from the request. The SDK's signer opens the
+ciphertext and hands the pinned operators the shares of "that key minus the wallet's own key for the leaf id"
+(`prepare_claim`, `crates/spark/src/signer/spark_signer_adapter.rs` of SDK 0.28.3). For a leaf that comes in, the own
+key is new. For a leaf the wallet holds, it is the key the leaf is held under: a forged claim that names such a leaf,
+with a key ciphertext the forger made (anyone can encrypt to the wallet's identity key), makes the device send out
+shares of a value that gives the leaf key to whoever collects a threshold of them.
+
+**What the device can know by itself.** The device stores no wallet data and talks to no operator. The list of leaves
+wallet-api could give is the word of the party the rule is to bind, and a leaf carries nothing the device could check
+its ownership with: the claim request names it by id only, and the same id is a leaf that comes in or a leaf that is
+held. What the device does know is what passed through its own signer since `connect`:
+
+| The signer answered                                                         | The device knows                                                              | A claim that names the leaf                                                                    |
+| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| a `prepareClaim` (by `nodeId` of each leaf)                                 | the wallet holds the leaf since then                                          | is answered only when it is that claim again: the same transfer id, key ciphertext and sender signature for the leaf (the SDK repeats a claim that did not go through); refused otherwise |
+| a `prepareTransfer`: the package of a confirmed send, or a leaf swap (by `nodeId` and by `signingKey.derivedFrom`) | the device gave the leaf away, but not whether that transfer went through: the wallet may hold it still | is refused                                                                                     |
+
+A request that names one leaf twice with different bytes is refused as well. A leaf counts from the moment the signer
+answered, so a request the device refused or its signer failed teaches nothing.
+
+**Its limits.** The memory lasts for one `connect` (a pause and a failed round keep it; `SPARK_MAX_HELD_LEAVES`, 8192,
+leaves, the one known longest is dropped first). A leaf the wallet held before this `connect` is not known, and for it
+the rule does not bind: there is no check of it that does not trust the server. What the forged claim yields then goes
+to the pinned operators only, encrypted to their keys (`checkSparkClaimRequest`), so it needs the operator threshold
+to be used. The rule can also refuse a real claim: a leaf the device gave away in this session and that comes back to
+the wallet in the same session is refused until the next `connect`; the transfer stays pending and is claimed then.
+
 ### What the device signs
 
 **The identity key** signs exactly four things, and nothing else:
@@ -785,7 +819,7 @@ are answered; `send` in the table below means a send the user confirmed.
 | `getPublicKeyForLeaf`         | all                                     | one leaf id                                                                                                                                                                                                     | public data                                                      |
 | `signAuthenticationChallenge` | `session`                               | the bytes are a login challenge in its one encoding, issued to this session's identity key, with a timestamp within 300 s of the device clock; no identity-proof title                                         | who issued the challenge                                         |
 | `signMessage`                 | `claim`, `send`                         | the bytes equal the open claim the device built itself, in the job it was prepared in, once                                                                                                                     | whether the transfer exists                                      |
-| `prepareClaim`                | `claim`, `send`                         | the shape of the request; exactly the pinned operators and threshold                                                                                                                                            | the transfer id and the leaves (the server's word)               |
+| `prepareClaim`                | `claim`, `send`                         | the shape of the request; exactly the pinned operators and threshold; no leaf the device knows the wallet to hold ([Held leaf rule](#held-leaf-rule))                                                          | the transfer id, and leaves held before this `connect`           |
 | `prepareTransfer`             | all                                     | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold                                                                                                             | the value of the leaves                                          |
 | `prepareLightningReceive`     | `receive` (BOLT11, started here)        | exactly the pinned operators and threshold                                                                                                                                                                      | nothing is signed; a preimage is split                           |
 | `signFrost`                   | `claim`, `receive`, `send`              | every job: `adaptorV2` false; derivation `signingLeaf`; the leaf is one of this job ([FROST rule](#frost-rule)); with an adaptor only a leaf of a leaf swap                                                    | the sighash, the verifying key, the commitments                  |
