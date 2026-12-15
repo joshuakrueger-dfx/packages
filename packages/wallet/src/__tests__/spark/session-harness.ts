@@ -5,11 +5,13 @@ import { SparkDeviceSession, SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../index';
 import type { SparkDeviceSessionOptions } from '../../index';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 import type { SdkExternalSigners } from '../../spark/sdk-types';
+import { invoiceFor } from './bolt11-vectors';
 import {
   apiError,
   claimLeaf,
   claimRequest,
   FAKE_ACCOUNT_ID,
+  FAKE_PAYMENT_HASH,
   fakeSigners,
   fakeWalletApi,
   katKeys,
@@ -132,7 +134,8 @@ export function receiveRow(id: string, change: Partial<WalletSparkReceive> = {})
     amountSats: 1000,
     description: null,
     status: 'ready',
-    paymentRequest: 'lnbc1example',
+    // The invoice of the payment hash the device's own signer made for the receive, of 1000 sats.
+    paymentRequest: invoiceFor(FAKE_PAYMENT_HASH),
     feeSats: 0,
     errorCode: null,
     createdAt: new Date(NOW).toISOString(),
@@ -294,10 +297,22 @@ export async function startSession(options: HarnessOptions = {}) {
     await flush();
     return { confirm, ended: state };
   };
-  /** Starts a BOLT11 receive of this device: `POST receive` answers a ready row with `id`. */
+  /**
+   * Runs a BOLT11 receive of this device to its invoice: `POST receive` answers a row `id` that is not ready, the
+   * sync service asks the device for the preimage shares, and the next read answers the ready row (changed by
+   * `change`). Returns the promise of `receive`; its rejection is caught, so read it with `await`.
+   */
   const openReceive = async (id: string, change: Partial<WalletSparkReceive> = {}) => {
-    api.sparkCreateReceive.mockResolvedValueOnce(receiveRow(id, change));
-    return session.receive({ method: (change.method as 'bolt11' | undefined) ?? 'bolt11', amountSats: 1000 });
+    api.sparkCreateReceive.mockResolvedValueOnce(receiveRow(id, { status: 'requested', paymentRequest: null }));
+    const receiving = session.receive({ method: 'bolt11', amountSats: 1000 }).then(
+      (row) => row,
+      (error: unknown) => error as WalletSparkReceive,
+    );
+    await flush();
+    await lightningReceive(receiveJob(id));
+    api.sparkReceive.mockResolvedValueOnce(receiveRow(id, change));
+    await jest.advanceTimersByTimeAsync(1_000);
+    return receiving;
   };
   /** The long poll comes back without a request: the loop goes round once. */
   const idle = () => deliver([]);

@@ -131,6 +131,12 @@ export function katLoginChallengeHex(nowMs: number = Date.now()): string {
 export type FakeHandle = Record<string, jest.Mock> & { free: jest.Mock };
 
 /**
+ * The payment hash the fake signer answers `prepareLightningReceive` with (`ExternalPreparedLightningReceive` of SDK
+ * 0.28.3: `paymentHash` and the preimage packages for the operators).
+ */
+export const FAKE_PAYMENT_HASH = '6d'.repeat(32);
+
+/**
  * Signers whose every method is a jest mock; `getIdentityPublicKey` answers `identity`, and `signMessage` signs like
  * the SDK does for the known-answer wallet.
  */
@@ -143,6 +149,10 @@ export function fakeSigners(identity: string = KAT_IDENTITY): SdkExternalSigners
   for (const method of SPARK_SIGNER_METHODS) spark[method] = jest.fn(async () => ({ bytes: [1, 2, 3] }));
   spark.getIdentityPublicKey = jest.fn(async () => bytesOf(identity));
   spark.signMessage = jest.fn(async (message: Uint8Array) => katSignMessage(message));
+  spark.prepareLightningReceive = jest.fn(async () => ({
+    paymentHash: Array.from(hexToBytes(FAKE_PAYMENT_HASH)),
+    operatorPreimagePackages: [],
+  }));
   const breez: FakeHandle = { free: jest.fn() } as FakeHandle;
   for (const method of BREEZ_SIGNER_METHODS) breez[method] = jest.fn(async () => ({ bytes: [4] }));
   return { sparkSigner: spark, breezSigner: breez, free: jest.fn() };

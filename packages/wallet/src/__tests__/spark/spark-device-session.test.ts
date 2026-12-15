@@ -27,7 +27,9 @@ import {
   OTHER_IDENTITY,
   OPERATOR_RECIPIENTS,
   seenLeafRequest,
+  FAKE_PAYMENT_HASH,
 } from './fake-signers';
+import { invoiceFor } from './bolt11-vectors';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -569,7 +571,8 @@ describe('SparkDeviceSession: helpers', () => {
       amountSats: 1000,
       description: null,
       status,
-      paymentRequest: status === 'ready' ? 'lnbc...' : null,
+      // The invoice of the payment hash the device's own signer made for the receive.
+      paymentRequest: status === 'ready' ? invoiceFor(FAKE_PAYMENT_HASH) : null,
       errorCode: null,
       createdAt: new Date(NOW).toISOString(),
       updatedAt: new Date(NOW).toISOString(),
@@ -633,11 +636,13 @@ describe('SparkDeviceSession: helpers', () => {
     expect(api.sparkRefuseSignRequest).not.toHaveBeenCalled();
     expect(poll.waiting).toBe(0); // waiting before the next poll
     await jest.advanceTimersByTimeAsync(SPARK_DEFER_MS);
-    created.resolve(receiveRow('r-2'));
+    created.resolve(receiveRow('r-2', 'requested'));
+    api.sparkReceive.mockResolvedValue(receiveRow('r-2'));
     await flush();
     await poll.respond([request]);
     expect(signers.sparkSigner.prepareLightningReceive).toHaveBeenCalledTimes(1);
     expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(request.id, expect.anything(), 'tok');
+    await jest.advanceTimersByTimeAsync(SPARK_REQUEST_POLL_MS);
     await expect(receiving).resolves.toMatchObject({ id: 'r-2' });
   });
 
@@ -656,9 +661,12 @@ describe('SparkDeviceSession: helpers', () => {
 
   it(`remembers the newest ${SPARK_MAX_STARTED} receives only`, async () => {
     const { api, poll, session } = await start();
+    // Receives that wait for their invoice: each is known from its creation on.
+    api.sparkReceive.mockImplementation(async (id: string) => receiveRow(id, 'requested'));
     for (let i = 0; i <= SPARK_MAX_STARTED; i++) {
-      api.sparkCreateReceive.mockResolvedValueOnce(receiveRow(`r-${i}`));
-      await session.receive({ method: 'bolt11' });
+      api.sparkCreateReceive.mockResolvedValueOnce(receiveRow(`r-${i}`, 'requested'));
+      void session.receive({ method: 'bolt11' }).catch(() => undefined);
+      await flush();
     }
     const oldest = signRequest({
       job: 'receive',

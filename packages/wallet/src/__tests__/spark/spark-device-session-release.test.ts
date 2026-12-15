@@ -46,12 +46,14 @@ const ENDS: [string, (harness: Harness) => Promise<void>][] = [
 describe('receives and sends end with the signer', () => {
   it.each(ENDS)('forgets the receives the user started after %s', async (_label, end) => {
     const harness = await startSession();
-    await harness.openReceive('r-1');
+    expect(await harness.openReceive('r-1')).toMatchObject({ id: 'r-1', status: 'ready' });
+    // The receive got its preimage shares once, from the signer it was started with.
+    expect(harness.signerCalls(harness.signers).map(([method]) => method)).toEqual(['prepareLightningReceive']);
     await end(harness);
     expect(harness.session.sessionState.status).toBe('running');
 
     expect(await harness.lightningReceive(receiveJob('r-1'))).toBe(REFUSED);
-    expect(harness.signerCalls(harness.signers)).toEqual([]);
+    expect(harness.signerCalls(harness.signers)).toHaveLength(1);
     expect(harness.signerCalls(harness.otherSigners)).toEqual([]);
     await harness.session.disconnect();
   });

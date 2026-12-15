@@ -266,7 +266,26 @@ seed, and only as ciphertext (section "Imported seeds").
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
   waits (up to 60 s) for its payment request. Only a BOLT11 receive started this way gets its preimage shares
   (`prepareLightningReceive`); a Spark-address receive needs no signature of the device, its address is derived from
-  the identity public key. The answer
+  the identity public key.
+  **The payment request is shown only when it is this wallet's own.** wallet-api hands it over, and whoever pays it
+  pays the wallet it names, so `receive()` checks it on the device before it answers and throws
+  `SparkReceiveMismatchError` (code `spark-receive-mismatch`, with `mismatch`) otherwise; the app shows nothing
+  then, and the device signs nothing more for that receive:
+  - `bolt11`: the invoice is one of the session's network (`payment-request` otherwise); its payment hash, read on
+    the device from the tagged field `p` (`decodeBolt11`, `bolt11PaymentHash`: exactly one `p` of 52 words, in fields
+    that fill the invoice), is one the device's own signer made for this very receive in its
+    `prepareLightningReceive` answer (`payment-hash` otherwise: an invoice of another hash, an invoice shown without
+    the device having been asked, the hash of another receive); and its amount is exactly the `amountSats` the user
+    asked for, compared in millisatoshis, or none when the user gave none (`amount`). The preimage of that hash is
+    made on the device and split for the operators, so a payment to it can only be claimed by this wallet. The
+    signature of the invoice, its description and its expiry are not checked;
+  - `sparkAddress`: the payment request is the Spark address of this wallet's identity key on the session's network
+    (`address` otherwise).
+
+  `followReceive` of a receive this session checked hands on no row that shows another payment request than the
+  checked one (`payment-request`). A receive of an earlier page load, or of the session before a `disconnect` or a
+  pause, has no payment hash on the device any more (nothing is stored): its rows are read as wallet-api answers
+  them, so an app shows the payment request from the answer of `receive()` and not from a later read. The answer
   carries `invoiceExpiresAt`, `paid` (`false`, then `true`; `null` for a Spark address), `paidAt` and `paymentId`.
   `followReceive(id, { intervalMs?, stopped?, onUpdate? })` reads `GET receive/:id` every 5 s
   (`SPARK_RECEIVE_FOLLOW_MS`; wallet-api stores a payment with its sync every 30 s) and answers

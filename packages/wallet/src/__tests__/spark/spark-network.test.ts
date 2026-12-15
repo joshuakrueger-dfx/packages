@@ -31,7 +31,7 @@ import {
 } from '../../index';
 import type { SparkNetwork, SparkNetworkGate, SparkNetworkParams, WalletEnv } from '../../index';
 import { bytesToHex, hexToBytes } from '../../util/bytes';
-import { BOLT11_250K, invoiceWithPrefix } from './bolt11-vectors';
+import { BOLT11_250K, BOLT11_EXAMPLE_PAYMENT_HASH, invoiceWithPrefix } from './bolt11-vectors';
 import {
   FAKE_ACCOUNT_ID,
   fakeLoader,
@@ -242,9 +242,16 @@ describe('Spark address per network', () => {
 
 describe('BOLT11 per network', () => {
   it('reads a regtest invoice only as regtest and a mainnet invoice only as mainnet', () => {
-    expect(decodeBolt11(REGTEST_250K, 'regtest')).toEqual({ invoice: REGTEST_250K, amountMsat: BigInt(250_000_000) });
+    expect(decodeBolt11(REGTEST_250K, 'regtest')).toEqual({
+      invoice: REGTEST_250K,
+      amountMsat: BigInt(250_000_000),
+      paymentHash: BOLT11_EXAMPLE_PAYMENT_HASH,
+    });
     expect(decodeBolt11(`LIGHTNING:${REGTEST_250K.toUpperCase()}`, 'regtest').invoice).toBe(REGTEST_250K);
-    expect(decodeBolt11(invoiceWithPrefix('lnbcrt'), 'regtest')).toEqual({ invoice: invoiceWithPrefix('lnbcrt') });
+    expect(decodeBolt11(invoiceWithPrefix('lnbcrt'), 'regtest')).toEqual({
+      invoice: invoiceWithPrefix('lnbcrt'),
+      paymentHash: BOLT11_EXAMPLE_PAYMENT_HASH,
+    });
     expect(decodeBolt11(BOLT11_250K, 'mainnet').amountMsat).toBe(BigInt(250_000_000));
 
     expect(codeOf(() => decodeBolt11(REGTEST_250K))).toBe('invalid-bolt11');

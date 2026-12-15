@@ -50,7 +50,11 @@ import {
   SparkSdkLoaderLike,
   SparkSignerKind,
 } from './spark-device-signer';
+import { encodeSparkAddress } from '../../derivation/spark-keys';
+import { decodeBolt11 } from './bolt11';
+import type { Bolt11Info } from './bolt11';
 import {
+  byteArrayHex,
   checkSparkFiatQuote,
   checkSparkSend,
   confirmedAmountSats,
@@ -315,6 +319,30 @@ interface SendIntent {
   clientRequestId: string;
 }
 
+/** What the session keeps of a receive the user started. */
+interface BoundReceive extends StartedReceive {
+  /** The payment hashes the device's own signer answered for this receive (`prepareLightningReceive`), as hex. */
+  paymentHashes: string[];
+  /** The payment request the device checked and handed to the app. */
+  paymentRequest?: string;
+}
+
+/** What a payment request of a receive must be and is not; see {@link SparkReceiveMismatchError}. */
+export type SparkReceiveMismatch = 'payment-request' | 'payment-hash' | 'amount' | 'address';
+
+/**
+ * wallet-api answered a receive with a payment request that is not this wallet's own, so it is not shown: whoever
+ * pays it would pay someone else. `mismatch` names what is wrong: `payment-request` (none, no invoice of the
+ * session's network, or another one than the one this session checked for the receive), `payment-hash` (a BOLT11
+ * invoice whose payment hash the device's signer did not make for this receive), `amount` (not the amount the user
+ * asked for) or `address` (not the Spark address of this wallet).
+ */
+export class SparkReceiveMismatchError extends WalletError {
+  constructor(readonly mismatch: SparkReceiveMismatch) {
+    super('spark-receive-mismatch', `The payment request of the receive is not this wallet's own (${mismatch})`);
+  }
+}
+
 /** What the session keeps of a send it created or took up. */
 interface BoundSend {
   /**
@@ -421,7 +449,7 @@ export class SparkDeviceSession implements SparkWalletSession {
   private unsubscribe?: () => void;
   private wake?: () => void;
   private creating = 0;
-  private readonly receives = new Map<string, StartedReceive>();
+  private readonly receives = new Map<string, BoundReceive>();
   /**
    * The sends this device created or took up in this session ({@link BoundSend}). A send is bound at the user's
    * confirmation, not at its creation: until `confirm` answered `true` (and the passkey, where it is required), the
@@ -552,12 +580,13 @@ export class SparkDeviceSession implements SparkWalletSession {
     options: { timeoutMs?: number } = {},
   ): Promise<WalletSparkReceive> {
     this.requireRunning();
-    const keys = this.keys;
+    const keys = this.keys as KeyRing;
     const deadline = this.now() + (options.timeoutMs ?? SPARK_RECEIVE_TIMEOUT_MS);
+    const started: BoundReceive = { method: request.method, paymentHashes: [] };
     let row = await this.creatingRequest(async () => {
       const created = await this.options.api.sparkCreateReceive(request, this.options.token);
       this.requireSameKeys(keys);
-      remember(this.receives, created.id, { method: request.method });
+      remember(this.receives, created.id, started);
       return created;
     });
     while (row.status === 'requested') {
@@ -566,7 +595,51 @@ export class SparkDeviceSession implements SparkWalletSession {
       row = await this.options.api.sparkReceive(row.id, this.options.token);
     }
     if (row.status !== 'ready') throw new WalletError('spark-receive-failed', 'The receive could not be created');
+    // The payment request is what the payer pays: it is shown only when it is this wallet's own.
+    try {
+      started.paymentRequest = this.ownPaymentRequest(row, request, started, keys);
+    } catch (error) {
+      // Nothing more is signed for a receive whose payment request is not shown.
+      this.receives.delete(row.id);
+      throw error;
+    }
     return row;
+  }
+
+  /**
+   * Checks the payment request of a receive before the app shows it, and answers it. wallet-api hands it over, and
+   * whoever pays it pays the wallet it names, so a request the device cannot tie to this wallet is refused
+   * ({@link SparkReceiveMismatchError}):
+   *
+   * - `bolt11`: an invoice of the session's network whose payment hash is one the device's own signer answered for
+   *   this receive (`prepareLightningReceive`: the preimage is made on the device, and only the wallet can claim a
+   *   payment to its hash), with exactly the amount the user asked for, or none when the user gave none;
+   * - `sparkAddress`: the Spark address of this wallet's identity key on the session's network.
+   */
+  private ownPaymentRequest(
+    row: WalletSparkReceive,
+    request: WalletSparkCreateReceiveRequest,
+    started: BoundReceive,
+    keys: KeyRing,
+  ): string {
+    const text = row.paymentRequest;
+    if (typeof text !== 'string') throw new SparkReceiveMismatchError('payment-request');
+    if (request.method === 'bolt11') {
+      let invoice: Bolt11Info;
+      try {
+        invoice = decodeBolt11(text, this.network);
+      } catch {
+        throw new SparkReceiveMismatchError('payment-request');
+      }
+      if (invoice.paymentHash === undefined || !started.paymentHashes.includes(invoice.paymentHash)) {
+        throw new SparkReceiveMismatchError('payment-hash');
+      }
+      const asked = request.amountSats === undefined ? undefined : BigInt(request.amountSats) * BigInt(1000);
+      if (invoice.amountMsat !== asked) throw new SparkReceiveMismatchError('amount');
+    } else if (text !== encodeSparkAddress(keys.sparkIdentity().publicKey, this.network)) {
+      throw new SparkReceiveMismatchError('address');
+    }
+    return text;
   }
 
   /**
@@ -580,7 +653,16 @@ export class SparkDeviceSession implements SparkWalletSession {
   async followReceive(id: string, options: SparkWalletFollowReceiveOptions = {}): Promise<SparkWalletReceiveResult> {
     const { api, token } = this.options;
     const interval = options.intervalMs ?? SPARK_RECEIVE_FOLLOW_MS;
-    let receive = await api.sparkReceive(id, token);
+    // A receive this session checked keeps its payment request: a row that shows another one is not handed on.
+    const checked = this.receives.get(id)?.paymentRequest;
+    const read = async (): Promise<WalletSparkReceive> => {
+      const row = await api.sparkReceive(id, token);
+      if (checked !== undefined && row.paymentRequest !== checked) {
+        throw new SparkReceiveMismatchError('payment-request');
+      }
+      return row;
+    };
+    let receive = await read();
     let readAt = this.now();
     options.onUpdate?.(receive);
     for (;;) {
@@ -594,7 +676,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       if (options.stopped?.()) return { receive, outcome: 'stopped' };
       if (!this.environment.visible() || !this.environment.online()) continue;
       try {
-        receive = await api.sparkReceive(id, token);
+        receive = await read();
       } catch (error) {
         if (!isLostAnswer(error)) throw error;
         continue;
@@ -1217,6 +1299,12 @@ export class SparkDeviceSession implements SparkWalletSession {
       this.leaves.answered(request.job, request.jobRef, request.method, (args as unknown[])[0]);
       // And it tells the device which leaves the wallet holds: those a claim brought, and those of a transfer it
       // signed, which may or may not have gone through.
+      // The payment hash of a Lightning receive is made here, by this signer: the invoice of that receive is shown
+      // only with one of these hashes.
+      if (request.method === 'prepareLightningReceive') {
+        const paymentHash = byteArrayHex((result as { paymentHash?: unknown } | null)?.paymentHash);
+        if (paymentHash !== undefined) this.receives.get(request.jobRef as string)?.paymentHashes.push(paymentHash);
+      }
       if (request.method === 'prepareClaim') this.held.claimed((args as unknown[])[0]);
       if (request.method === 'prepareTransfer') this.held.givenAway((args as unknown[])[0]);
       answer = encodeSparkJson(result);
