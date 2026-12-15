@@ -1,6 +1,6 @@
 # Spark device signer: device-built refund sighashes (design note)
 
-Status: DRAFT, skeleton. Sections are filled in as the evidence is collected.
+Status: DRAFT for review. Nothing is built.
 
 Scope: `packages/wallet/src/spark/device/` and the sign-request protocol of the sync service
 (Breez SDK Spark 0.28.3 in server mode with a proxy signer).
@@ -10,7 +10,28 @@ and money goes only to the confirmed receiver. The sync service is not trusted.
 
 ## Summary and verdict
 
-To be written.
+Verdict: feasible with Breez SDK Spark 0.28.3 as is. The device and the proxy change; the SDK core does
+not. One gap: leaf data for claims is not on the package's public surface and needs an operator query by
+the proxy or a small binding change by Breez.
+
+- Every FROST share the SDK asks for signs the BIP341 sighash of a one-input transaction that the device can
+  rebuild from the leaf's node tx bytes plus data it checks itself: the confirmed receiver's key, the
+  confirmed invoice's payment hash, the pinned SSP key, or its own keys. A device-side rebuild matched the
+  SDK's transactions and sighashes byte for byte in a probe.
+- The device does not need proof that the leaf data is real. The sighash commits to outpoint, input amount
+  and prevout script, so a share over false data spends nothing. This also binds leaf value.
+- The operators rebuild each refund from the request and validate the share against it. A share over an
+  HTLC refund for hash H fits only a Lightning payment for H through the SSP; a share over a refund to key R
+  fits only a transfer to R. This is read from the operator source, not tested live.
+- Rule: the device signs a share only for a sighash it computed itself in this job ("expected set"), one
+  package per user confirmation, leaf values summing to the confirmed amount plus fee.
+  `signLeafRefundSpend` is refused in stage 1.
+- With these rules the sync service alone obtains nothing usable. Sync service plus SSP can take, inside a
+  confirmed send that needs a leaf swap, up to the value of the swapped leaves. Sync service plus the
+  operator threshold plus a receiver is Spark's own trust limit.
+- The interim rule (refuse `prepareTransfer` outside a confirmed send) does not meet the goal: inside a
+  confirmed Lightning send the sync service alone can still substitute its own invoice.
+- Effort: about 18 working days, including the dishonest-server suite.
 
 ## A. Inventory of signer calls per flow
 
@@ -209,8 +230,62 @@ Who can cause a loss:
 
 ## F. Feasibility, effort, risks, interim rule
 
-To be written.
+Verdict: possible with SDK 0.28.3 as is, with changes on the device and in the proxy only, for send, swap
+and renewal. The claim flow needs leaf data the package does not expose: the proxy must fetch the pending
+transfer from the operators itself, or Breez must keep `node` in `ExternalTransferLeafInput` and
+`ExternalClaimLeafInput` (a binding change, worth a feature request, together with the unsigned transaction
+in `ExternalFrostJob`). No change of the SDK core is needed.
+
+Effort (working days, one person):
+
+| Part | Days |
+| --- | --- |
+| Device: transaction builders and sighash in TypeScript, pinned by vectors from the SDK crate | 3 |
+| Device: expected-set rule, sum rule, one package per confirmation | 4 |
+| Proxy: `leafData` from `brz_tree_leaves` and `brz_tree_ancestors`, `purpose` | 2 |
+| Proxy: pending-transfer leaf data for claims | 3 |
+| Renewal builders and rule | 3 |
+| Dishonest-server suite | 3 |
+
+Risks:
+
+- An SDK or operator update changes a transaction by one byte: the device then refuses everything. It fails
+  closed; the vectors must be regenerated on every SDK bump before release.
+- `brz_tree_leaves.data` is SDK-internal storage, not an interface.
+- The sum rule assumes the SDK selects leaves that add up to amount plus fee exactly. Not verified by a run.
+- Section E, point 2: the binding rests on operator behaviour that was read, not exercised.
+- The probe covered plain and HTLC refunds for cpfp and direct-from-cpfp. The direct variant, node txs and a
+  real leaf from regtest were not run.
+
+Interim rule (refuse `prepareTransfer` outside a confirmed send, receiver = confirmed key or pinned SSP, once
+per confirmation): closes the unprompted transfer of finding 1. It leaves open, inside a confirmed send:
+
+- Lightning: the payment hash is still signed blind. The sync service alone can submit the transfer with an
+  invoice of its own and is paid by the SSP (derived from the code, not run). The goal is not met.
+- The leaves and their value are server-chosen: overpayment to the SSP or to the confirmed receiver.
+- Finding 3 (forged `prepareClaim`) stays as it is.
+
+The interim rule is worth shipping as a first step, but not as the fix.
 
 ## G. Test plan
 
-To be written.
+Dishonest-server suite: a scripted proxy against the real device signer, with leaf vectors from the SDK
+crate. Assertion in every case: for a payment the user did not confirm, the device returns no share,
+signature or package; nothing returned verifies against a transaction that pays anyone but the confirmed
+receiver or the wallet itself.
+
+1. `prepareTransfer` with no confirmed send; with a used confirmation; twice for one confirmation.
+2. Send with a receiver other than the confirmed one; Lightning with a key other than the pinned SSP.
+3. Lightning `signFrost` with the sighash of an HTLC for another payment hash; with swapped hash-lock and
+   sequence-lock keys; with another timeout; with a plain refund to the SSP.
+4. Spark send `signFrost` with a refund to another key; with an extra output; with a changed output value.
+5. Leaf data with a changed value, script or outpoint: the share must not verify for the real leaf.
+6. Leaves whose values exceed amount plus fee; one leaf more in `signFrost` than in `prepareTransfer`.
+7. A pair signed twice; a job for a leaf of another job; an adaptor key on a send or claim job.
+8. Forged `prepareClaim` naming owned leaves, followed by `signFrost` over a refund to a foreign key.
+9. `prepareClaim` and `prepareTransfer` with foreign operator keys or another threshold.
+10. Swap outside a confirmed send; a second swap; swap to a key other than the SSP.
+11. Renewal jobs whose node tx or refund pays another script or a lower value.
+12. `signLeafRefundSpend` with any input.
+13. Positive controls: an honest send, Lightning send with swap, claim and renewal pass, and the shares
+    verify against the transactions the SDK built.
