@@ -169,7 +169,13 @@ seed, and only as ciphertext (section "Imported seeds").
   `/refusal`). It pauses while the page is hidden or offline and stops for good when the key ring is wiped (lock,
   pending requests are refused with `locked`), when wallet-api answers that Spark is off, the identity does not
   match or the wallet session is invalid; every stop or pause ends the session (`DELETE session`) and frees the
-  signer. Other errors back off from 2 s to 60 s with ±20 % jitter. The newest `connect`/`disconnect` call wins. Call
+  signer. With the signer the session forgets what the user started or confirmed with it: the receives, the sends
+  and their signed packages, the open claims and the leaves of sign requests. Nothing of them is bound to the signer
+  that follows, which may be the one of another key ring (`connect(otherKeys)` on the same object): after a
+  `disconnect`, a new `connect` or a pause, a sign request of an earlier `receive` or `send` job is refused with
+  `policy`. A `send()` or `receive()` call that is still running when the session is started for another key ring
+  ends with `spark-session-not-running` instead of binding its send or receive to the other wallet; after a pause
+  with the same key ring a send that waits for the user goes on, and the user's yes binds it then. Other errors back off from 2 s to 60 s with ±20 % jitter. The newest `connect`/`disconnect` call wins. Call
   `disconnect()` when the wallet locks; otherwise the session notices the wiped key ring at its next round.
 - **Policy (spike 6.2):** every sign request names the job of the sync service that caused it. The device signs
   `signAuthenticationChallenge` only for job `session` and only for a login challenge of this identity

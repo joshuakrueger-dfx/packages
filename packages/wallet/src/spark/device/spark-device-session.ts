@@ -544,9 +544,11 @@ export class SparkDeviceSession implements SparkWalletSession {
     options: { timeoutMs?: number } = {},
   ): Promise<WalletSparkReceive> {
     this.requireRunning();
+    const keys = this.keys;
     const deadline = this.now() + (options.timeoutMs ?? SPARK_RECEIVE_TIMEOUT_MS);
     let row = await this.creatingRequest(async () => {
       const created = await this.options.api.sparkCreateReceive(request, this.options.token);
+      this.requireSameKeys(keys);
       remember(this.receives, created.id, { method: request.method });
       return created;
     });
@@ -657,6 +659,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     options: SparkSendOptions = {},
   ): Promise<SparkSendResult> {
     this.requireRunning();
+    const keys = this.keys;
     const destination = parseSparkDestination(request.destination, this.network);
     const intent = this.sendIntent(request, destination);
     const { api, token } = this.options;
@@ -785,7 +788,9 @@ export class SparkDeviceSession implements SparkWalletSession {
           // (`passkey-declined`), or one that was not started in the click (`passkey-not-started`), ends the send
           // unsigned; it is refused at wallet-api.
           assertion = await approval.confirmation();
-          // Only now is the send bound: from the user's yes on, the sign requests of its job are answered.
+          // Only now is the send bound: from the user's yes on, the sign requests of its job are answered. The yes
+          // binds it for the wallet it was given for: not when the session was started for another one meanwhile.
+          this.requireSameKeys(keys);
           remember(this.boundSends, row.id, { confirmed: true });
         }
 
@@ -1269,13 +1274,28 @@ export class SparkDeviceSession implements SparkWalletSession {
     this.setState({ status: 'stopped', attempt: 0, error });
   }
 
+  /**
+   * Throws `spark-session-not-running` unless the session still belongs to the key ring `keys` a call started with:
+   * `disconnect` ran, or `connect` started it for another wallet. What the user started or confirmed for one wallet
+   * is never bound to another.
+   */
+  private requireSameKeys(keys: KeyRing | undefined): void {
+    if (this.keys !== keys) {
+      throw new WalletError('spark-session-not-running', 'The Spark session was ended or started again meanwhile');
+    }
+  }
+
   /** Frees the signer and ends the session at wallet-api (best effort); also used when pausing. */
   private async release(): Promise<void> {
     const signer = this.signer;
     this.signer = undefined;
     signer?.close();
-    // The claims prepared with this signer end with it.
+    // The claims prepared with this signer end with it, and so does everything the user started or confirmed with
+    // it: the receives and the sends of this session. Nothing of them is bound to the signer that follows, which may
+    // be the one of another key ring.
     this.forgetClaims();
+    this.receives.clear();
+    this.boundSends.clear();
     if (this.sessionOpen) {
       this.sessionOpen = false;
       await this.options.api.sparkEndSession(this.options.token).catch(() => undefined);
