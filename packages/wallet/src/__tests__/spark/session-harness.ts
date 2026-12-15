@@ -390,7 +390,11 @@ export async function startSession(options: HarnessOptions = {}) {
     const state: { error?: unknown; result?: unknown } = {};
     void session
       .send(
-        { destination: first.destination, amountSats: 1000, clientRequestId: first.clientRequestId as string },
+        {
+          destination: first.destination,
+          amountSats: first.amountSats as number,
+          clientRequestId: first.clientRequestId as string,
+        },
         confirm,
       )
       .then(
