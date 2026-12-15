@@ -49,6 +49,7 @@ import {
   signRequest,
   SSP,
   startSession,
+  swapSend,
   TRANSFER,
   useFakeClock,
 } from './session-harness';
@@ -80,6 +81,17 @@ async function confirmedSend(): Promise<Harness> {
   harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
   await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])], () => true);
   expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+  return harness;
+}
+
+/**
+ * A session with a send of 1005 sats that needs a leaf swap of `swapSats`: the user confirmed it with that swap, and
+ * the device waits for the swap and the package.
+ */
+async function confirmedSwap(swapSats = 1000): Promise<Harness> {
+  const harness = await startSession();
+  await harness.openSwap(swapSend(SEND_1, swapSats));
+  expect(harness.api.sparkConfirmSend).toHaveBeenCalledTimes(1);
   return harness;
 }
 
@@ -450,7 +462,8 @@ describe('FROST rule: a leaf swap inside a confirmed send', () => {
   const adaptor = { adaptorPublicKey: [2, 1] };
 
   it('signs the refunds of the swapped leaves that pay the pinned service provider, the cpfp one also with an adaptor', async () => {
-    const harness = await confirmedSend();
+    // The user confirmed a swap of 2000 sats: the two leaves of 1000 the 1005 sats of the send need.
+    const harness = await confirmedSwap(2000);
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w'), transferLeaf('node-v', 'key-v')])).toBe('signed');
     // As the SDK asks (`submit_swap`): the cpfp refunds with the adaptor, the direct ones without.
     expect(
@@ -476,21 +489,40 @@ describe('FROST rule: a leaf swap inside a confirmed send', () => {
   });
 
   it('answers one swap per confirmation', async () => {
-    const harness = await confirmedSend();
+    const harness = await confirmedSwap();
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
     expect(await harness.transfer(JOB, [transferLeaf('leaf-x')])).toBe(REFUSED);
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe(REFUSED);
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     // The swap of another send is its own.
-    harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
-    await harness.openSend([preparedSend(SEND_2, [transferLeaf('leaf-q')])], () => true);
+    await harness.openSwap(swapSend(SEND_2, 1000));
     expect(await harness.transfer(sendJob('s-2'), [transferLeaf('leaf-y')])).toBe('signed');
     await harness.session.disconnect();
   });
 
-  it('uses the swap of a confirmation up when the signer fails it, and not when the device refused it', async () => {
+  it('answers no swap in a send the user confirmed as a package: its confirmation named no swap', async () => {
     const harness = await confirmedSend();
-    // Refused before the signer: more leaves than the total needs. The confirmation still has its swap.
+    expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe(REFUSED);
+    // Only the package of the send was signed.
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    await harness.session.disconnect();
+  });
+
+  it('answers no swap of another value than the one the user confirmed', async () => {
+    for (const value of [999, 1001, 1004]) {
+      const harness = await confirmedSwap(1000);
+      const context = { purpose: 'swap', leaves: [leafData('leaf-w', value)] };
+      expect(await harness.transfer(JOB, [transferLeaf('leaf-w')], {}, context)).toBe(REFUSED);
+      expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+      // The confirmation still has its swap: the one of the confirmed value is answered.
+      expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
+      await harness.session.disconnect();
+    }
+  });
+
+  it('uses the swap of a confirmation up when the signer fails it, and not when the device refused it', async () => {
+    const harness = await confirmedSwap();
+    // Refused before the signer: more leaves than the user confirmed. The confirmation still has its swap.
     const tooMany = ['leaf-1', 'leaf-2', 'leaf-3'].map((id) => transferLeaf(id));
     expect(await harness.transfer(JOB, tooMany)).toBe(REFUSED);
     harness.signers.sparkSigner.prepareTransfer.mockRejectedValueOnce(new Error('the signer failed'));
@@ -505,7 +537,7 @@ describe('FROST rule: a leaf swap inside a confirmed send', () => {
     ['in the job claim', CLAIM],
     ['in the job of a receive of this device', receiveJob('r-1')],
   ])('answers no swap %s: no job but a confirmed send moves leaves away', async (_label, job) => {
-    const harness = await confirmedSend();
+    const harness = await confirmedSwap();
     await harness.openReceive('r-1');
     const before = harness.signers.sparkSigner.prepareTransfer.mock.calls.length;
     expect(await harness.transfer(job, [transferLeaf('leaf-w')])).toBe(REFUSED);
@@ -520,16 +552,16 @@ describe('FROST rule: a leaf swap inside a confirmed send', () => {
     ['a leaf that names no key', [transferLeaf('leaf-w'), { nodeId: { id: 'bare' } }], signContext('swap', ['leaf-w'])],
     ['leaves that are no list', 'leaf-w', signContext('swap', ['leaf-w'])],
   ])('answers no swap with %s', async (_label, leaves, context) => {
-    const harness = await confirmedSend();
+    const harness = await confirmedSwap();
     expect(await harness.transfer(JOB, leaves as unknown[], {}, context)).toBe(REFUSED);
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
     await harness.session.disconnect();
   });
 
   it('answers no swap that gives away a leaf the confirmed total does not need', async () => {
-    // The send is one of 1005 sats (1000 and a fee of 5).
+    // The send is one of 1005 sats (1000 and a fee of 5); the user confirmed the swap of the value of these leaves.
     const swap = async (values: number[]) => {
-      const harness = await confirmedSend();
+      const harness = await confirmedSwap(values.reduce((total, value) => total + value, 0));
       const ids = values.map((_, index) => `leaf-${index}`);
       const context = { purpose: 'swap', leaves: ids.map((id, index) => leafData(id, values[index])) };
       const outcome = await harness.transfer(
@@ -559,7 +591,10 @@ describe('FROST rule: a leaf swap inside a confirmed send', () => {
   it('answers no swap that gives away more than the cap of a swap', async () => {
     expect(SPARK_SWAP_MAX_SATS).toBe(BigInt(1_000_000));
     const swap = async (value: number) => {
-      const harness = await confirmedSend();
+      // A swap above the cap is not even offered to the user: the send ends before, and nothing of it is bound.
+      const harness = await startSession();
+      const { confirm } = await harness.openSwap(swapSend(SEND_1, value));
+      expect(confirm).toHaveBeenCalledTimes(value > 1_000_000 ? 0 : 1);
       const context = { purpose: 'swap', leaves: [leafData('leaf-w', value)] };
       const outcome = await harness.transfer(JOB, [transferLeaf('leaf-w')], {}, context);
       await harness.session.disconnect();
@@ -870,18 +905,24 @@ describe('FROST rule: the functions on their own', () => {
     expect(mismatch(() => checkSparkSendValue([], 1005))).toBe('value');
   });
 
-  it('checks the value of a swap: no leaf the total does not need, and the cap', () => {
+  it('checks the value of a swap: the value the user confirmed, no leaf the total does not need, and the cap', () => {
     const sats = (...values: number[]) => values.map((value) => BigInt(value));
-    expect(mismatch(() => checkSparkSwapValue(sats(1005), 1005))).toBeUndefined();
-    expect(mismatch(() => checkSparkSwapValue(sats(1, 1004), 1005))).toBeUndefined();
-    expect(mismatch(() => checkSparkSwapValue(sats(1004, 1, 1), 1005))).toBe('swap-not-minimal');
-    expect(mismatch(() => checkSparkSwapValue(sats(1, 1005), 1005))).toBe('swap-not-minimal');
-    expect(mismatch(() => checkSparkSwapValue(sats(1005, 1), 1005))).toBe('swap-not-minimal');
-    expect(mismatch(() => checkSparkSwapValue(sats(1_000_000), 1005))).toBeUndefined();
-    expect(mismatch(() => checkSparkSwapValue(sats(1_000_001), 1005))).toBe('swap-cap');
-    // The cap is named first: a set above it is refused as such, minimal or not.
-    expect(mismatch(() => checkSparkSwapValue(sats(600_000, 600_000), 1_100_000))).toBe('swap-cap');
-    expect(mismatch(() => checkSparkSwapValue(sats(600_000, 400_000), 900_000))).toBeUndefined();
+    expect(mismatch(() => checkSparkSwapValue(sats(1005), 1005, 1005))).toBeUndefined();
+    expect(mismatch(() => checkSparkSwapValue(sats(1, 1004), 1005, 1005))).toBeUndefined();
+    expect(mismatch(() => checkSparkSwapValue(sats(1004, 1, 1), 1005, 1006))).toBe('swap-not-minimal');
+    expect(mismatch(() => checkSparkSwapValue(sats(1, 1005), 1005, 1006))).toBe('swap-not-minimal');
+    expect(mismatch(() => checkSparkSwapValue(sats(1005, 1), 1005, 1006))).toBe('swap-not-minimal');
+    expect(mismatch(() => checkSparkSwapValue(sats(1_000_000), 1005, 1_000_000))).toBeUndefined();
+    expect(mismatch(() => checkSparkSwapValue(sats(1_000_001), 1005, 1_000_001))).toBe('swap-cap');
+    // The cap is named before the minimal set: a set above it is refused as such, minimal or not.
+    expect(mismatch(() => checkSparkSwapValue(sats(600_000, 600_000), 1_100_000, 1_200_000))).toBe('swap-cap');
+    expect(mismatch(() => checkSparkSwapValue(sats(600_000, 400_000), 900_000, 1_000_000))).toBeUndefined();
+    // The value the user was shown is named first: one sat more or less is another swap, whatever else holds.
+    expect(mismatch(() => checkSparkSwapValue(sats(1005), 1005, 1004))).toBe('swap-value');
+    expect(mismatch(() => checkSparkSwapValue(sats(1005), 1005, 1006))).toBe('swap-value');
+    expect(mismatch(() => checkSparkSwapValue(sats(1000, 5), 1005, 1000))).toBe('swap-value');
+    expect(mismatch(() => checkSparkSwapValue(sats(1_000_001), 1005, 1_000_000))).toBe('swap-value');
+    expect(mismatch(() => checkSparkSwapValue(sats(1005, 1), 1005, 1005))).toBe('swap-value');
   });
 
   it('is what a request carries: the context of the leaves a transfer or a claim names', () => {

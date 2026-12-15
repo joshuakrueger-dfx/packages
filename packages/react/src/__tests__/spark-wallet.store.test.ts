@@ -1,6 +1,7 @@
 import {
   SPARK_WALLET_PAYMENTS_LIMIT,
   SPARK_WALLET_REFRESH_MS,
+  sparkSendSwapError,
   SparkWalletStore,
   type SparkWalletPreparedSend,
   type SparkWalletSendDecision,
@@ -34,6 +35,7 @@ const PREPARED: SparkWalletPreparedSend = {
   amountSat: 14480,
   feeSat: 3,
   totalSat: 14483,
+  swapSats: null,
   amountFiat: { amount: '10.50', currency: 'chf' },
   rate: { currency: 'chf', price: 72514.31, time: '2026-12-11T11:59:50.000Z' },
   invoiceExpiresAt: '2026-12-11T13:00:00.000Z',
@@ -580,6 +582,103 @@ describe('SparkWalletStore: send', () => {
     expect(session.state).toHaveBeenCalledTimes(2);
     store.dispose();
   });
+
+  it('shows the value of a leaf swap while confirming, then swapping, and signs without a second confirm step', async () => {
+    const fake = setup();
+    const { store } = fake;
+    store.start();
+    await flush();
+    const driven = drivenSend(fake);
+    const sending = store.send(REQUEST);
+    driven.progress('creating');
+    driven.progress('preparing', 's-1');
+
+    // The payment needs a leaf swap: the confirm step carries what goes to the service provider first.
+    const prepared: SparkWalletPreparedSend = { ...PREPARED, swapSats: 16_384 };
+    driven.progress('confirming', 's-1');
+    const decision = driven.ask(prepared);
+    expect(store.getSnapshot().sending).toEqual({
+      stage: 'confirming',
+      request: REQUEST,
+      clientRequestId: REQUEST_ID,
+      sendId: 's-1',
+      prepared,
+      passkeyRequired: false,
+    });
+    expect(store.getSnapshot().sending).toMatchObject({ prepared: { swapSats: 16_384, totalSat: 14483 } });
+    store.confirmSend();
+    await expect(decision).resolves.toBe(true);
+
+    driven.progress('swapping', 's-1');
+    expect(store.getSnapshot().sending).toEqual({
+      stage: 'swapping',
+      request: REQUEST,
+      clientRequestId: REQUEST_ID,
+      sendId: 's-1',
+    });
+    // The package after the swap is signed without another question: no second confirm step.
+    driven.progress('signing', 's-1');
+    expect(store.getSnapshot().sending).toMatchObject({ stage: 'signing', sendId: 's-1' });
+    driven.progress('following', 's-1');
+    driven.finish();
+    await sending;
+    expect(store.getSnapshot().sending).toMatchObject({ stage: 'done', result: PUBLISHED });
+    expect(fake.seen.filter((state) => state.sending.stage === 'confirming')).toHaveLength(1);
+    store.dispose();
+  });
+
+  it('carries no swap value for a payment that needs none', async () => {
+    const fake = setup();
+    fake.store.start();
+    const driven = drivenSend(fake);
+    void fake.store.send(REQUEST);
+    driven.progress('confirming', 's-1');
+    void driven.ask();
+    expect(fake.store.getSnapshot().sending).toMatchObject({ stage: 'confirming', prepared: { swapSats: null } });
+    fake.store.dispose();
+  });
+
+  it.each([
+    ['spark-swap-too-large', { swapSats: 2_000_000, maxSwapSats: 1_000_000 }],
+    ['spark-swap-changed', { confirmedFeeSat: 3, feeSat: 4 }],
+  ])('ends failed with the code %s of a leaf swap the device refuses', async (code, fields) => {
+    const fake = setup();
+    fake.store.start();
+    const driven = drivenSend(fake);
+    const sending = fake.store.send(REQUEST);
+    driven.progress('creating');
+    driven.progress('preparing', 's-1');
+    driven.fail(Object.assign(new Error('refused'), { code, sendId: 's-1', ...fields }));
+    await sending;
+    expect(fake.store.getSnapshot().sending).toEqual({
+      stage: 'failed',
+      request: REQUEST,
+      clientRequestId: REQUEST_ID,
+      sendId: 's-1',
+      code,
+    });
+    fake.store.dispose();
+  });
+
+  it.each(['swap-cap', 'swap-changed', 'swap-incomplete', 'swap-interrupted', 'sign-context', 'package-value'])(
+    'ends done with a failed send whose error code is %s, for the app to read',
+    async (errorCode) => {
+      const fake = setup();
+      fake.store.start();
+      const failed: SparkWalletSendResult = {
+        send: { ...SEND, status: 'failed', errorCode },
+        outcome: 'failed',
+        final: true,
+        mayPayAgain: true,
+      };
+      fake.session.send.mockResolvedValue(failed);
+      await fake.store.send(REQUEST);
+      const { sending } = fake.store.getSnapshot();
+      expect(sending).toMatchObject({ stage: 'done', result: { outcome: 'failed', mayPayAgain: true } });
+      expect(sparkSendSwapError((sending as { result: SparkWalletSendResult }).result.send)).toBe(errorCode);
+      fake.store.dispose();
+    },
+  );
 
   it('keeps an unknown outcome apart from a failed one in the final status', async () => {
     const fake = setup();

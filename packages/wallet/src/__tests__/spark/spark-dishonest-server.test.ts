@@ -39,6 +39,8 @@ import {
   sendJob,
   SESSION,
   startSession,
+  SWAP_CONFIRMED_AT,
+  swapSend,
   TRANSFER,
   useFakeClock,
 } from './session-harness';
@@ -272,8 +274,13 @@ describe('a forged claim', () => {
   it('prepares none for a leaf of a package or of a leaf swap the device signed', async () => {
     const harness = await startSession();
     harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
-    await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])], () => true);
+    // A send the user confirmed with its leaf swap: the device signs the swap, then the package that follows it.
+    await harness.openSwap(swapSend(SEND_1, 1000));
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
+    await harness.packageAfterSwap(
+      preparedSend(SEND_1, [transferLeaf('leaf-p')], { swap: { sats: 1000, confirmedAt: SWAP_CONFIRMED_AT } }),
+    );
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
     // Whether those transfers went through is the server's word: the wallet may hold the leaves still.
     for (const leaf of ['leaf-p', 'leaf-w']) {
       expect(await harness.claim(CLAIM, [leaf], FORGED_TRANSFER)).toBe(REFUSED);

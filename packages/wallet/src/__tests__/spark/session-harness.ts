@@ -152,6 +152,31 @@ export function preparedSend(
 }
 
 /**
+ * A prepared send to {@link RECEIVER} that waits for its leaf swap, as wallet-api answers it: no package, no sign
+ * context, the amount and the fee of the payment, and `swap.sats`, the value of the leaves the swap gives to the
+ * service provider. `confirmedAt` is set once the device told wallet-api that the user confirmed it.
+ */
+export function swapSend(
+  send: SendShape,
+  swapSats: number,
+  change: Partial<WalletSparkSend> = {},
+  confirmedAt: string | null = null,
+): WalletSparkSend {
+  const row = preparedSend(send, []);
+  return {
+    ...row,
+    package: null,
+    signContext: null,
+    target: null,
+    swap: { sats: swapSats, confirmedAt },
+    ...change,
+  };
+}
+
+/** The time wallet-api stores for the confirmation of a leaf swap in these tests. */
+export const SWAP_CONFIRMED_AT = new Date(NOW + 1_000).toISOString();
+
+/**
  * The FROST job the sync service asks for one refund of the made-up leaf `leafId` (`leafData`), with the hash of the
  * refund that pays what the `purpose` says: a `send` the receiver {@link RECEIVER}, a `swap` the pinned service
  * provider of mainnet, a `claim` the wallet's own key of the leaf; `receiver` names another key. `leaf` replaces the
@@ -404,6 +429,29 @@ export async function startSession(options: HarnessOptions = {}) {
     await flush();
     return { confirm, ended: state };
   };
+  /** The sends whose leaf swap the user confirmed, as wallet-api answers them while the swap runs, by id. */
+  const swapping = new Map<string, WalletSparkSend>();
+  /**
+   * Starts a send of this device that needs a leaf swap: `row` is what wallet-api answers to `POST send`
+   * ({@link swapSend}). `decide` answers the user; the default says yes. After the yes the device calls the confirm
+   * route, which answers the row as confirmed, and then waits for the package: a read of the send answers that the
+   * swap still runs, until the test stores a package ({@link packageAfterSwap}).
+   */
+  const openSwap = async (
+    row: WalletSparkSend,
+    decide: (asked: number) => boolean | 'renew' | Promise<boolean | 'renew'> = () => true,
+  ) => {
+    swapping.set(row.id, { ...row, swap: { ...(row.swap as { sats: number }), confirmedAt: SWAP_CONFIRMED_AT } });
+    api.sparkConfirmSend.mockImplementation(async (id: string) => swapping.get(id));
+    api.sparkSend.mockImplementation(async (id: string) => swapping.get(id));
+    return openSend([row], decide);
+  };
+  /** The sync service has stored `row` for a send whose swap ran: the device's next read of the send answers it. */
+  const packageAfterSwap = async (row: WalletSparkSend): Promise<void> => {
+    api.sparkSend.mockResolvedValueOnce(row);
+    await jest.advanceTimersByTimeAsync(1_000);
+    await flush();
+  };
   /**
    * Runs a BOLT11 receive of this device to its invoice: `POST receive` answers a row `id` that is not ready, the
    * sync service asks the device for the preimage shares, and the next read answers the ready row (changed by
@@ -447,6 +495,8 @@ export async function startSession(options: HarnessOptions = {}) {
     lightningReceive,
     signerCalls,
     openSend,
+    openSwap,
+    packageAfterSwap,
     openReceive,
     failRound,
     idle,

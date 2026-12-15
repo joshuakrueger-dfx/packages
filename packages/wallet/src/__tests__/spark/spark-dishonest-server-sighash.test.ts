@@ -31,6 +31,7 @@ import {
   SESSION,
   SSP,
   startSession,
+  swapSend,
   useFakeClock,
 } from './session-harness';
 
@@ -324,25 +325,39 @@ describe('a confirmed Lightning send', () => {
 });
 
 describe('a leaf swap', () => {
+  /** The send of 100 000 sats to the SDK's receiver, waiting for a leaf swap of `swapSats`. */
+  const sdkSwap = (swapSats: number) =>
+    swapSend({ ...SEND_1, address: RECEIVER_ADDRESS, amountSat: 99_995, feeSat: 5 }, swapSats, { amountSats: 99_995 });
+
+  /** A session whose user confirmed that send with its swap, when the swap may be confirmed at all. */
+  async function confirmedSdkSwap(swapSats: number): Promise<Harness> {
+    const harness = await startSession();
+    const { confirm } = await harness.openSwap(sdkSwap(swapSats));
+    expect(confirm).toHaveBeenCalledTimes(swapSats > 1_000_000 ? 0 : 1);
+    return harness;
+  }
+
   it('signs none before the user confirmed the send, none twice, and none to another key', async () => {
     const harness = await startSession();
-    await harness.openSend([sdkSend()]);
+    // The swap is on the screen, and the user has not answered.
+    await harness.openSwap(sdkSwap(1000), () => new Promise(() => undefined));
     const swap = (change: Record<string, unknown> = {}) => harness.transfer(JOB, [transferLeaf('leaf-w')], change);
     expect(await swap()).toBe(REFUSED);
     await harness.session.disconnect();
 
-    const confirmed = await confirmedSdkSend();
+    const confirmed = await confirmedSdkSwap(1000);
     const stranger = Array.from(secp256k1.getPublicKey(randomBytes(32), true));
     expect(await confirmed.transfer(JOB, [transferLeaf('leaf-w')], { receiverPublicKey: stranger })).toBe(REFUSED);
     expect(await confirmed.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
     expect(await confirmed.transfer(JOB, [transferLeaf('leaf-x')])).toBe(REFUSED);
-    expect(confirmed.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
+    expect(confirmed.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await confirmed.session.disconnect();
   });
 
   it('gives away no leaf the confirmed payment does not need, and no more than the cap of a swap', async () => {
     const swap = async (values: number[]) => {
-      const harness = await confirmedSdkSend();
+      // The user confirmed a swap of exactly the value of these leaves (above the cap the user is not even asked).
+      const harness = await confirmedSdkSwap(values.reduce((total, value) => total + value, 0));
       const ids = values.map((_, index) => `leaf-${index}`);
       const context = { purpose: 'swap', leaves: ids.map((id, index) => leafData(id, values[index])) };
       const outcome = await harness.transfer(
@@ -364,7 +379,8 @@ describe('a leaf swap', () => {
   });
 
   it('signs the refunds of the swapped leaf to the service provider only, and an adaptor only on the cpfp one', async () => {
-    const harness = await confirmedSdkSend();
+    // The user confirmed a swap of 54 321 sats: the SDK's second leaf.
+    const harness = await confirmedSdkSwap(54_321);
     const context = { purpose: 'swap', leaves: [sdkLeaf('leaf-w', SECOND)] };
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')], {}, context)).toBe('signed');
     // The SDK's refunds of that leaf pay its own receiver, not the service provider: none of them is signed.

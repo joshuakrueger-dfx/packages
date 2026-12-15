@@ -183,8 +183,8 @@ seed, and only as ciphertext (section "Imported seeds").
   confirmed on this device (whose leaf swap with the SSP ends with the claim of the leaves that come back),
   `prepareLightningReceive`
   only for a BOLT11 `receive` the user started on this device,
-  `prepareTransfer` only as a leaf swap inside a send the user confirmed, to the pinned SSP identity, once per
-  confirmation, and `signFrost` never in the job `session` and only for a hash the device computed itself in the
+  `prepareTransfer` only as a leaf swap inside a send the user confirmed together with that swap, of exactly the
+  value the confirmation showed, to the pinned SSP identity, once per confirmation, and `signFrost` never in the job `session` and only for a hash the device computed itself in the
   same job ([FROST rule](#frost-rule); a `receive` or `send` job must be one of this device). `signLeafRefundSpend`
   is always refused.
   **A send is bound at the user's confirmation, not at its creation:** from `POST send` until `confirm` answered
@@ -192,8 +192,9 @@ seed, and only as ciphertext (section "Imported seeds").
   its job; `prepareTransfer`, `prepareClaim`, `signFrost` and `signMessage` are refused with
   `policy` (reason `unconfirmed-send`), at once and without holding the request back. The same holds while the user
   asked for a current package with `'renew'`, and after a decline the send is unknown again. So a leaf swap with the
-  SSP is signed only inside a confirmed send: a sync service that swaps while it prepares a send, before the user
-  saw it, gets no signature for that swap.
+  SSP is signed only inside a send the user confirmed with it ("A send that needs a leaf swap" below): a sync
+  service that swaps while it prepares a send, before the user saw it, gets no signature for that swap, and neither
+  does one that asks for a swap in a send whose confirmation named none.
   Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. The complete list of what the identity
   key signs, and the table of every method the device answers, are in
   [What the device signs](#what-the-device-signs). `signMessage` signs one message only: the
@@ -324,6 +325,53 @@ seed, and only as ciphertext (section "Imported seeds").
   the data of other leaves, or with leaves worth more or less is not signed and not shown (`SparkSighashError`, code
   `spark-sighash-mismatch`, with `mismatch`; the send is closed with `policy`). A BOLT11 invoice whose payment hash
   the device cannot read beyond doubt is not paid (`SparkSendMismatchError` `payment-hash`).
+- **A send that needs a leaf swap (wallet-api `docs/spark-spike.md`, 6.4):** when the wallet's leaves do not add up
+  to amount plus fee, wallet-api answers the send as `prepared` **without a package**: `package` and `signContext`
+  are `null`, and `amountSat`, `feeSat` and `swap: { sats, confirmedAt: null }` are set (`WalletSparkSendSwap` of
+  `@dfx.swiss/core`). `swap.sats` is the value of the leaves that go to the service provider, which sends leaves of
+  the same total back in the denominations the payment needs. `send()` treats such a row as a swap to confirm:
+  1. **Checked before the user is asked** (`checkSparkSwapSend`): the amount is the one the user entered or the
+     invoice carries, for an amount in fiat the quote fits (`checkSparkFiatQuote`), amount plus fee stay within
+     `maxTotalSats`, and `swap.sats` is whole sats above zero (`SparkSendMismatchError`: `amount`, `total`, `fiat`,
+     `rate`, `amount-invalid`, `swap`). A swap above `SPARK_SWAP_MAX_SATS` (1 000 000 sats) is refused here, before
+     the question, with `SparkSwapTooLargeError` (code `spark-swap-too-large`, with `swapSats` and `maxSwapSats`; its
+     message is the sentence `SPARK_SWAP_TOO_LARGE_MESSAGE` for the user). The send is closed with `policy`.
+  2. **One confirmation.** `confirm` gets `amountSat`, `feeSat`, `totalSat` and `swapSats` (`null` for a send
+     without a swap). The screen must show all of them: with the yes the user trusts the service provider with up
+     to `swapSats` in this payment. "Passkey before every payment" applies to this confirmation exactly once: the
+     challenge is prepared before the step is offered, `approval.approve()` opens the prompt in the click, and the
+     assertion of that click goes with the signature of the package.
+  3. **After the yes** the device binds the send for one swap of exactly `swapSats` and one package of exactly
+     `amountSat + feeSat`, and calls `POST send/:id/confirm` (`sparkConfirmSend`; no body; repeating it changes
+     nothing at wallet-api, so a lost answer is asked again, `SPARK_SEND_CREATE_ATTEMPTS` times). 410
+     `SparkRequestExpired`: the send is renewed, and what is prepared then needs a new confirmation. Stage
+     `swapping`: the sync service runs the swap as sign requests of the send (`prepareTransfer` with the `swap`
+     context, then the claim of the leaves that come back), and `send()` reads the send every second, for up to
+     `timeoutMs` (default `SPARK_SEND_PREPARE_TIMEOUT_MS`), until the package is stored or the send is final.
+  4. **The package** that follows is checked like every package (`checkSparkSend`, its sign context, its value) and
+     signed **without a second question** when its amount and fee are the confirmed ones. Any other package is
+     refused, not offered again: `SparkSwapChangedError` (code `spark-swap-changed`, with the confirmed and the new
+     amount and fee; the send is closed with `policy`).
+  5. **One swap and one package per confirmation.** A renewal of the send (it ran out during the swap, or its
+     package ran out before or after the signature) ends the yes: what is prepared next is shown and confirmed
+     again, also with the same amount and fee. A row that shows a swap to confirm again is a new question, and the
+     yes before it covers nothing of it. A swap wallet-api calls confirmed (`swap.confirmedAt`) that this session did
+     not confirm is only waited for; the device answers none of its sign requests and asks before it signs the
+     package.
+
+  A send that failed on the way carries wallet-api's `errorCode`: `sign-context`, `package-value`, `swap-cap`,
+  `swap-not-minimal`, `swap-changed`, `swap-incomplete` or `swap-interrupted`
+  (`WalletSparkSendSwapErrorCode`, `sparkSendSwapError(send)` of `@dfx.swiss/core`); `send()` answers it as
+  `{ outcome: 'failed', mayPayAgain: true }`. The wallet state carries `claim-sign-context` while a claim had no leaf
+  data to hand over (`sparkStateSignError(state)`).
+- **The cap of a swap and what it costs (owner decision of 2026-12-15: the cap stays at 1 000 000 sats, with the
+  minimal-set rule):** a swap gives away whole leaves, and no leaf the payment does not need. So **a wallet whose
+  only leaf that covers a payment is worth more than 1 000 000 sats cannot make that payment** until the cap
+  changes: wallet-api ends the send `failed` with `swap-cap`, or the device refuses it with `spark-swap-too-large`.
+  Typical case: a wallet funded by one large deposit (one leaf of, say, 5 000 000 sats) that wants to pay 20 000
+  sats. An app maps both codes to one text (`SPARK_SWAP_TOO_LARGE_MESSAGE` is a ready sentence); a smaller wallet
+  balance per leaf, or a change of the cap, are the ways out, and neither is the user's to take on the confirm
+  screen.
 - **The confirmed fee is binding (owner decision Q5 of 2026-12-14):** what is signed carries exactly the amount and
   the fee the user confirmed. The device signs only a package whose `amountSat` and `feeSat` are the ones `confirm`
   showed. When a package has to be prepared again after the user's yes (it ran out while they decided, or on its way:
@@ -709,8 +757,9 @@ and never in the job `session`. `signLeafRefundSpend` is refused.** Everything e
 by default). The code is `spark-refund-tx.ts` (the transactions and their hashes), `sparkExpectedSighashes` and
 `SparkSighashRule` (`src/spark/device/spark-sighash-rule.ts`), the `signFrost` branch of `decideSignRequest`, and
 `handle`, `send`, `packageRefunds` and `requestRefunds` of `SparkDeviceSession`; the tests are
-`src/__tests__/spark/spark-refund-tx.test.ts`, `spark-sighash-rule.test.ts` and
-`spark-dishonest-server-sighash.test.ts`.
+`src/__tests__/spark/spark-refund-tx.test.ts`, `spark-sighash-rule.test.ts`,
+`spark-dishonest-server-sighash.test.ts` and, for the leaf swap, `spark-device-session-swap.test.ts` and
+`spark-dishonest-server-swap.test.ts`.
 
 **Why a rule.** A FROST job carries 32 bytes to sign, the key to sign with and no transaction. A device that signs
 the bytes because a request names them signs whatever the sync service asks for: the refund of a leaf to a key of
@@ -767,7 +816,7 @@ The value the device reads from the bytes it hashed is the value that moves, or 
 | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | signs the package of a send to a Spark address, after the user's yes                         | pay the identity key inside the confirmed address                                                                                                                                       | the leaves of the context are exactly those of the package; their values add up to exactly `amountSat + feeSat`                             |
 | signs the package of a Lightning send, after the user's yes                                  | pay the HTLC of the payment hash the device decodes from the confirmed invoice: the pinned SSP takes it with the preimage, the wallet's own identity key gets it back after 2160 blocks | the same; an invoice without exactly one payment hash is not paid                                                                           |
-| answers a `prepareTransfer` sign request: a leaf swap inside a send the user confirmed       | pay the pinned SSP; only the cpfp refund may be signed with an adaptor                                                                                                                  | once per confirmation; no leaf the confirmed total does not need; at most `SPARK_SWAP_MAX_SATS` (below)                                     |
+| answers a `prepareTransfer` sign request: a leaf swap inside a send the user confirmed with it | pay the pinned SSP; only the cpfp refund may be signed with an adaptor                                                                                                                  | once per confirmation; the leaves are worth exactly the swap value the user confirmed; no leaf the confirmed total does not need; at most `SPARK_SWAP_MAX_SATS` (below) |
 | answers a `prepareClaim` sign request (jobs `claim`, confirmed `send`)                       | pay the wallet's own key of the leaf, which the signer derives from the leaf id (`getPublicKeyForLeaf`)                                                                                 | the leaves of the context are exactly those of the claim; [Held leaf rule](#held-leaf-rule)                                                 |
 
 The hashes of these refunds are the expected set of the job (`claim`, or `send` with the id of that send). `signFrost`
@@ -787,23 +836,36 @@ entries are used up before the signer is called: each hash is signed once.
 
 **The leaf swap.** When the wallet has no leaves of the right values, the SDK swaps leaves with the SSP
 (`swap_leaves`, `crates/spark/src/services/swap.rs`): it transfers leaves to the SSP, which transfers leaves of the
-same total back. The device answers the `prepareTransfer` of a swap only in the job of a send the user confirmed,
-once per yes, to the pinned SSP and the pinned operators, and only when
+same total back. The device answers the `prepareTransfer` of a swap only in the job of a send the user confirmed
+together with its swap ("A send that needs a leaf swap" above), once per yes, to the pinned SSP and the pinned
+operators, and only when
 
+- the yes named a swap: a send the user confirmed as a package gets none (`swap-unconfirmed`),
+- the leaves are worth exactly the value the confirmation showed, by the node transactions whose hashes the device
+  signs: one sat more or less is another swap (`swap-value`),
 - no leaf is given away that the confirmed total (`amountSat + feeSat`) does not need: without its smallest leaf
   the others do not reach that total (`swap-not-minimal`), and
-- the leaves are worth at most `SPARK_SWAP_MAX_SATS` (1 000 000 sats) together (`swap-cap`).
+- the leaves are worth at most `SPARK_SWAP_MAX_SATS` (1 000 000 sats) together (`swap-cap`; a larger value is not
+  even shown to the user).
 
 Nothing lets the device, or the operators, enforce that the SSP returns the full value, so what the swap gives away
-is what a dishonest sync service and a dishonest SSP can take together inside a confirmed send; the two rules bound
-it. No other job moves leaves away: a `prepareTransfer` in the jobs `session`, `claim` and `receive` is refused
+is what a dishonest sync service and a dishonest SSP can take together inside a confirmed send. The rules bound it,
+and the user has seen and confirmed that value. A swap the device refused uses the confirmation not up; one its
+signer was asked for does, whatever became of it. No other job moves leaves away: a `prepareTransfer` in the jobs `session`, `claim` and `receive` is refused
 (`wrong-job`), so the SDK's leaf optimization outside a payment gets no signature.
 
 **What this refuses in real flows of SDK 0.28.3.**
 
-- **A leaf swap before the user's yes.** A sync service that swaps while it prepares a send gets no signature; the
-  swap has to follow the confirmation.
-- **A send that needs a swap of more than 1 000 000 sats, or whose swap gives away a leaf it does not need.**
+- **A leaf swap before the user's yes, or one the yes did not name.** A sync service that swaps while it prepares
+  a send gets no signature; the swap has to follow the confirmation of the send with its value (wallet-api stores
+  such a send without a package and swaps after `POST send/:id/confirm`).
+- **A swap of another value than the one shown.** A sync service whose leaves changed between the prepared send and
+  the swap gets no signature for the new swap; wallet-api ends such a send with `swap-changed` itself.
+- **A send that needs a swap of more than 1 000 000 sats, or whose swap gives away a leaf it does not need.** The
+  first is the wallet whose only fitting leaf is larger than the cap: it cannot pay until the cap changes ("The cap
+  of a swap and what it costs" above).
+- **A second swap in one send.** When the leaves still do not add up after the one swap of a confirmation, the send
+  fails (`swap-incomplete`); a new payment asks again.
 - **Timelock renewals.** The SDK renews a leaf whose refund timelock runs low, or which came back from a failed
   Lightning payment (`timelock_manager.rs`), with `signFrost` jobs over new node transactions and refunds. The device
   computes no hash for a renewal, so it signs none, also not for a leaf it just claimed; such a leaf stays
@@ -858,7 +920,7 @@ the wallet in the same session is refused until the next `connect`; the transfer
 | a   | the claim message the device built itself                            | sign request `signMessage`, jobs `claim` and `send`                                             | [Claim signature rule](#claim-signature-rule)     |
 | b   | a validated login challenge of an operator or the SSP, of this identity | sign request `signAuthenticationChallenge`, job `session`                                    | [Login challenge rule](#login-challenge-rule)     |
 | c   | the device's own identity proof                                      | the device's foreground flow (`signSparkIdentityProof`), never a sign request                   | "Identity proof" above                            |
-| d   | the signatures inside the transfer packages it built                 | inside `prepareTransfer`: the SDK's signer signs the package it builds (`transferUserSignature`) | only inside a confirmed send: its package, or its leaf swap with the pinned SSP |
+| d   | the signatures inside the transfer packages it built                 | inside `prepareTransfer`: the SDK's signer signs the package it builds (`transferUserSignature`) | only inside a confirmed send: its package, or the leaf swap with the pinned SSP the user confirmed with it |
 
 In (d) the signed bytes are built by the SDK's signer itself (`prepare_transfer`,
 `crates/spark/src/signer/spark_signer_adapter.rs` of SDK 0.28.3): per leaf the leaf id, the transfer id and the
@@ -890,7 +952,7 @@ yet, only the two public-key methods are answered; `send` in the table below mea
 | `signAuthenticationChallenge` | `session`                        | the bytes are a login challenge in its one encoding, issued to this session's identity key, with a timestamp within 300 s of the device clock; no identity-proof title                                                                                    | who issued the challenge                                                   |
 | `signMessage`                 | `claim`, `send`                  | the bytes equal the open claim the device built itself, in the job it was prepared in, once                                                                                                                                                                | whether the transfer exists                                                |
 | `prepareClaim`                | `claim`, `send`                  | the shape of the request; exactly the pinned operators and threshold; no leaf the device knows the wallet to hold ([Held leaf rule](#held-leaf-rule)); a sign context for exactly its leaves, from which the device builds refunds to the wallet's own keys | the transfer id, leaves held before this `connect`, that the leaves exist  |
-| `prepareTransfer`             | `send`                           | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold; one swap per confirmation; a sign context for exactly its leaves; a minimal set of leaves of at most `SPARK_SWAP_MAX_SATS` ([FROST rule](#frost-rule)) | that the SSP returns the value                                             |
+| `prepareTransfer`             | `send`                           | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold; a confirmation of the user that named a swap, and one swap per confirmation; a sign context for exactly its leaves; leaves worth exactly the confirmed swap value, a minimal set of at most `SPARK_SWAP_MAX_SATS` ([FROST rule](#frost-rule)) | that the SSP returns the value                                             |
 | `prepareLightningReceive`     | `receive` (BOLT11, started here) | exactly the pinned operators and threshold                                                                                                                                                                                                                 | nothing is signed; a preimage is split                                     |
 | `signFrost`                   | `claim`, `receive`, `send`       | every job: `adaptorV2` false; derivation `signingLeaf`; leaf, hash and verifying key are a hash the device computed itself in this job and has not signed yet; an adaptor only on the cpfp refund of a leaf swap ([FROST rule](#frost-rule))               | the operators' commitments; that the leaf exists (a false one moves nothing) |
 
@@ -909,9 +971,10 @@ check:
   (and a receiver) can move any leaf. This is the trust of Spark itself and holds for an honest client as well. That
   the operators validate each refund against the request (the receiver's key, the payment hash) and release a
   Lightning transfer only for the preimage was read in their source, not tested against a live operator.
-- **The SSP, for the value of a swap.** Inside a confirmed send that needs a leaf swap, the sync service and the SSP
-  together can keep what the swap gives away: at most `SPARK_SWAP_MAX_SATS`, and no leaf the payment does not need.
-  The operators do not compare the two values of a swap.
+- **The SSP, for the value of a swap.** Inside a send the user confirmed with its leaf swap, the sync service and
+  the SSP together can keep what the swap gives away: exactly the value the user was shown and confirmed, at most
+  `SPARK_SWAP_MAX_SATS`, and no leaf the payment does not need. The operators do not compare the two values of a
+  swap.
 - **The server holds an operator session.** The device signs the login challenges of the operators and the SSP for
   the sync service ([Login challenge rule](#login-challenge-rule)). With that session the server reads the wallet's
   leaves and transfers (privacy) and can cancel or withhold transfers; it moves no funds without the signatures

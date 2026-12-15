@@ -361,6 +361,10 @@ export {
   WALLET_SPARK_STATE_SIZE_ERROR_CODES,
   sparkSendSizeError,
   sparkStateSizeError,
+  WALLET_SPARK_SEND_SWAP_ERROR_CODES,
+  WALLET_SPARK_STATE_SIGN_ERROR_CODES,
+  sparkSendSwapError,
+  sparkStateSignError,
 } from './wallet-api';
 export type {
   WalletCoinTrackingQuery,
@@ -535,6 +539,9 @@ export type {
   WalletSparkSendKind,
   WalletSparkSendSizeErrorCode,
   WalletSparkStateSizeErrorCode,
+  WalletSparkSendSwap,
+  WalletSparkSendSwapErrorCode,
+  WalletSparkStateSignErrorCode,
   WalletSparkSendSignatureRequest,
   WalletSparkSendStatus,
   WalletSparkSends,

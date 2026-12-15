@@ -107,6 +107,7 @@ export const WalletApiUrl = {
   sparkSendSignature: (id: string) => `wallet/spark/send/${walletSegment(id)}/signature`,
   sparkSendRefusal: (id: string) => `wallet/spark/send/${walletSegment(id)}/refusal`,
   sparkSendRenew: (id: string) => `wallet/spark/send/${walletSegment(id)}/renew`,
+  sparkSendConfirm: (id: string) => `wallet/spark/send/${walletSegment(id)}/confirm`,
   /** `GET`: the sends that are not final, and those that became final in the last 24 hours. */
   sparkSendList: 'wallet/spark/sends',
   // What a scanned, pasted or typed text is and which family pays it (`destinationCheck`).
@@ -2011,9 +2012,10 @@ export interface WalletSparkState {
     /**
      * A short code of the last error of the wallet's sync, or `null`. Two of them say that an incoming transfer could
      * not be claimed because of its size ({@link WalletSparkStateSizeErrorCode}, `sparkStateSizeError`):
-     * `claim-leaf-limit` and `claim-answer-too-large`.
+     * `claim-leaf-limit` and `claim-answer-too-large`; `claim-sign-context` says that the sync service had no leaf
+     * data to hand the device ({@link WalletSparkStateSignErrorCode}, `sparkStateSignError`).
      */
-    errorCode: WalletSparkStateSizeErrorCode | string | null;
+    errorCode: WalletSparkStateSizeErrorCode | WalletSparkStateSignErrorCode | string | null;
     balanceSats: number | null;
     /**
      * The value of `balanceSats` at wallet-api's current prices; `null` while no balance is synced, absent on a
@@ -2116,6 +2118,62 @@ export const WALLET_SPARK_STATE_SIZE_ERROR_CODES: readonly WalletSparkStateSizeE
   'claim-leaf-limit',
   'claim-answer-too-large',
 ];
+
+/**
+ * `errorCode` of a send ({@link WalletSparkSend}) that ended `failed` because wallet-api's sync service could not hand
+ * the device what it signs, or because the leaf swap of the send did not go as the user confirmed it. Nothing was
+ * paid; a new payment shows what holds then:
+ * - `sign-context`: there was no leaf data to hand over for the package or the swap, so the device was not asked;
+ * - `package-value`: the leaves of the package were not worth exactly amount plus fee;
+ * - `swap-cap`: the payment needs a leaf swap that gives away more than the device allows (1,000,000 sats);
+ * - `swap-not-minimal`: the swap named a leaf the payment does not need;
+ * - `swap-changed`: when the confirmed swap was to run, amount, fee or the value to swap were no longer the confirmed
+ *   ones, or the package after the swap had another amount or fee;
+ * - `swap-incomplete`: after its one swap the leaves still did not add up; a confirmation is good for one swap;
+ * - `swap-interrupted`: the sync service stopped between taking the confirmation and storing the package. What the
+ *   swap moved comes back to the wallet with a later sync.
+ */
+export type WalletSparkSendSwapErrorCode =
+  | 'sign-context'
+  | 'package-value'
+  | 'swap-cap'
+  | 'swap-not-minimal'
+  | 'swap-changed'
+  | 'swap-incomplete'
+  | 'swap-interrupted';
+
+/** Every {@link WalletSparkSendSwapErrorCode}. */
+export const WALLET_SPARK_SEND_SWAP_ERROR_CODES: readonly WalletSparkSendSwapErrorCode[] = [
+  'sign-context',
+  'package-value',
+  'swap-cap',
+  'swap-not-minimal',
+  'swap-changed',
+  'swap-incomplete',
+  'swap-interrupted',
+];
+
+/**
+ * `wallet.errorCode` of {@link WalletSparkState} while an incoming transfer could not be claimed because the sync
+ * service had no leaf data to hand the device (`claim-sign-context`); the wallet stays `ready`, the transfer stays
+ * pending at the operators, and the next sync that claims clears the code.
+ */
+export type WalletSparkStateSignErrorCode = 'claim-sign-context';
+
+/** Every {@link WalletSparkStateSignErrorCode}. */
+export const WALLET_SPARK_STATE_SIGN_ERROR_CODES: readonly WalletSparkStateSignErrorCode[] = ['claim-sign-context'];
+
+/** The swap or sign-context error code of a send, or `undefined` when its `errorCode` is none of them. */
+export function sparkSendSwapError(send: { errorCode?: string | null }): WalletSparkSendSwapErrorCode | undefined {
+  return WALLET_SPARK_SEND_SWAP_ERROR_CODES.find((code) => code === send.errorCode);
+}
+
+/** The sign-context error code of the wallet state, or `undefined` when `wallet.errorCode` is none of them. */
+export function sparkStateSignError(state: {
+  wallet: { errorCode?: string | null };
+}): WalletSparkStateSignErrorCode | undefined {
+  return WALLET_SPARK_STATE_SIGN_ERROR_CODES.find((code) => code === state.wallet.errorCode);
+}
 
 /** The size error code of a send, or `undefined` when its `errorCode` is none (no error, or another one). */
 export function sparkSendSizeError(send: { errorCode?: string | null }): WalletSparkSendSizeErrorCode | undefined {
@@ -2295,9 +2353,21 @@ export type WalletSparkSendStatus =
   | 'expired';
 
 /**
+ * The leaf swap a send needs before its package exists: the wallet's leaves do not add up to amount plus fee, so
+ * leaves worth `sats` go to the service provider, which sends leaves of the same total back in the denominations the
+ * payment needs. The swap runs only after the user confirmed the send with it (`POST /wallet/spark/send/:id/confirm`).
+ */
+export interface WalletSparkSendSwap {
+  /** The value of the leaves the swap gives to the service provider, in sats. */
+  sats: number;
+  /** When the device said the user confirmed the send with this swap, ISO 8601; `null` before. */
+  confirmedAt: string | null;
+}
+
+/**
  * Answer of every send route: `POST /wallet/spark/send`, `GET /wallet/spark/send/:id`, and `POST
- * /wallet/spark/send/:id/signature`, `/refusal` and `/renew` (bearer). Every field is always present; one without a
- * value is `null`.
+ * /wallet/spark/send/:id/signature`, `/refusal`, `/renew` and `/confirm` (bearer). Every field is always present; one
+ * without a value is `null`.
  */
 export interface WalletSparkSend {
   id: string;
@@ -2315,8 +2385,18 @@ export interface WalletSparkSend {
   /** The request id, in lower case. */
   clientRequestId: string | null;
   status: WalletSparkSendStatus | string;
-  /** The SDK's `UnsignedTransferPackage` in the JSON encoding above, while `prepared`. */
+  /**
+   * The SDK's `UnsignedTransferPackage` in the JSON encoding above, while `prepared`; `null` while a prepared send
+   * waits for its leaf swap ({@link swap}).
+   */
   package: unknown;
+  /**
+   * The leaf swap the send needs first, or `null` when it needs none. A send that needs one is `prepared` with
+   * `package` and `signContext` `null` and `amountSat`, `feeSat` and `swap.sats` set: the user confirms amount, fee
+   * and the swap, the device calls `POST /wallet/spark/send/:id/confirm`, the sync service swaps once, and the package
+   * follows with `swap.confirmedAt` set. Absent on a wallet-api before the field.
+   */
+  swap?: WalletSparkSendSwap | null;
   /**
    * With `package`: the `WalletSparkSignContext` (purpose `send`) of the leaves the package gives away
    * (`decodeWalletSparkSignContext`). The device signs no package without it: it rebuilds the refunds of these
@@ -2331,9 +2411,11 @@ export interface WalletSparkSend {
   /**
    * Why the send ended without a payment: a short code, or `null`. For a refused send it is the device's refusal
    * code. Two codes say that the payment cannot be signed because of its size
-   * ({@link WalletSparkSendSizeErrorCode}, `sparkSendSizeError`): `leaf-limit` and `answer-too-large`.
+   * ({@link WalletSparkSendSizeErrorCode}, `sparkSendSizeError`): `leaf-limit` and `answer-too-large`. Others say
+   * that the device was handed nothing it signs, or that the leaf swap of the send did not go as confirmed
+   * ({@link WalletSparkSendSwapErrorCode}, `sparkSendSwapError`).
    */
-  errorCode: WalletSparkSendSizeErrorCode | string | null;
+  errorCode: WalletSparkSendSizeErrorCode | WalletSparkSendSwapErrorCode | string | null;
   createdAt: string;
   preparedAt: string | null;
   signedAt: string | null;
@@ -2370,6 +2452,12 @@ export interface WalletSparkSends {
  * `SparkRequestClosed` for a send that is signed, publishing, published, unknown, failed, refused, or expired after
  * its signature; 410 `SparkInvoiceExpired`; 409 `SparkInvoiceSendOpen` with `sendId`; 429 `SparkTooManyOpenRequests`;
  * 404 `SparkRequestNotFound`.
+ *
+ * `POST /wallet/spark/send/:id/confirm` (bearer, no body, 201 with the send): the user confirmed a prepared send that
+ * waits for its leaf swap (`swap` set, no package). The sync service then swaps once and stores the package. Sent
+ * again for a confirmed send it changes nothing and answers the send as it is. 404 `SparkRequestNotFound`; 409
+ * `SparkRequestClosed` for a send that is not `prepared` or has no swap to confirm; 410 `SparkRequestExpired` when the
+ * prepared send ran out before the confirmation arrived (the client then renews it, and the user confirms again).
  */
 export interface WalletSparkSendSignatureRequest {
   signature: { type: 'transfer'; signed: unknown };

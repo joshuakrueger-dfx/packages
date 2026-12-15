@@ -28,6 +28,7 @@ import {
   sendJob,
   SSP,
   startSession,
+  swapSend,
   TRANSFER,
   useFakeClock,
   refundJob,
@@ -76,13 +77,38 @@ describe('a send is bound at the confirmation, not at its creation', () => {
     // The user says yes: the device signs the package, and from now on the requests of the job are answered.
     api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
     answer(true);
-    expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
     expect(await harness.claim(JOB, ['leaf-c'])).toBe('signed');
     expect(await harness.frost(JOB, PACKAGE_REFUND)).toBe('signed');
     expect(await harness.frost(JOB, refundJob('claim', 'leaf-c'))).toBe('signed');
-    expect(await harness.frost(JOB, refundJob('swap', 'leaf-w', { change: { adaptorPublicKey: [2] } }))).toBe('signed');
-    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
+    // The yes was for a package: it allows no leaf swap.
+    expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe(REFUSED);
+    expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await session.disconnect();
+  });
+
+  it('answers no request of a send that waits for the confirmation of its leaf swap, and answers the swap after the yes', async () => {
+    const harness = await startSession();
+    let answer!: (decision: boolean) => void;
+    const { confirm } = await harness.openSwap(
+      swapSend(SEND_1, 1000),
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toMatchObject({ amountSat: 1000, feeSat: 5, totalSat: 1005, swapSats: 1000 });
+    // The swap is on the screen; the server asks for it already.
+    expect(await askAll(harness)).toEqual([REFUSED, REFUSED, REFUSED, REFUSED, REFUSED, REFUSED]);
+    expect(harness.signerCalls()).toEqual([]);
+    expect(harness.api.sparkConfirmSend).not.toHaveBeenCalled();
+
+    answer(true);
+    expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
+    expect(harness.api.sparkConfirmSend).toHaveBeenCalledTimes(1);
+    expect(harness.api.sparkConfirmSend).toHaveBeenCalledWith('s-1', 'tok');
+    expect(await harness.frost(JOB, refundJob('swap', 'leaf-w', { change: { adaptorPublicKey: [2] } }))).toBe('signed');
+    // The leaves that come back are claimed in the job of the send.
+    expect(await harness.claim(JOB, ['leaf-c'])).toBe('signed');
+    expect(await harness.frost(JOB, refundJob('claim', 'leaf-c'))).toBe('signed');
+    await harness.session.disconnect();
   });
 
   it('answers none while the user asked for a current package instead of confirming', async () => {
@@ -104,7 +130,7 @@ describe('a send is bound at the confirmation, not at its creation', () => {
     await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])], () => true);
     expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
     expect(await harness.claim(JOB, ['leaf-c'])).toBe('signed');
-    expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
+    expect(await harness.frost(JOB, refundJob('claim', 'leaf-c'))).toBe('signed');
     await harness.session.disconnect();
   });
 

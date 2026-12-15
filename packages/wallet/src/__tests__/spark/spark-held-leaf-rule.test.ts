@@ -19,6 +19,7 @@ import {
   SEND_1,
   sendJob,
   startSession,
+  swapSend,
   TRANSFER,
   useFakeClock,
   SEND_2,
@@ -108,10 +109,9 @@ describe('held leaf rule: a leaf of a transfer the device signed', () => {
 
   it('prepares no claim for a leaf of a leaf swap it signed, and learns none from a transfer it did not sign', async () => {
     const harness = await startSession();
-    // Two sends the user confirmed: a leaf swap is signed inside one, once.
-    harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
-    await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])], () => true);
-    await harness.openSend([preparedSend(SEND_2, [transferLeaf('leaf-q')])], () => true);
+    // Two sends the user confirmed with their leaf swaps: a leaf swap is signed inside one, once.
+    await harness.openSwap(swapSend(SEND_1, 1000));
+    await harness.openSwap(swapSend(SEND_2, 2000));
     harness.signers.sparkSigner.prepareTransfer.mockRejectedValueOnce(new Error('the signer failed'));
     expect(await harness.transfer(sendJob('s-1'), [transferLeaf('leaf-x')])).toBe('refused: invalid-request');
     const swapped = [transferLeaf('leaf-w'), transferLeaf('node-v', 'key-v')];

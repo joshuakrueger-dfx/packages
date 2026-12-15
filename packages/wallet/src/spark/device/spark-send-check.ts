@@ -95,7 +95,9 @@ export type SparkSendMismatch =
   | 'fiat'
   | 'rate'
   /** The confirmed invoice carries no payment hash the device can read beyond doubt, so it builds no refund for it. */
-  | 'payment-hash';
+  | 'payment-hash'
+  /** A prepared send without a package names no leaf swap the user could confirm: no value in whole sats above zero. */
+  | 'swap';
 
 /** The prepared send does not match what the user confirmed; nothing was signed. */
 export class SparkSendMismatchError extends WalletError {
@@ -266,6 +268,38 @@ export function checkSparkSend(
     throw new SparkSendMismatchError('operators');
   }
   return transfer.prepareTransfer;
+}
+
+/**
+ * Checks a prepared send that waits for its leaf swap (no package yet, `swap` set) against what the user asked for,
+ * before the user is asked to confirm it, and returns what to show: the amount, the fee and the value the swap gives
+ * to the service provider. The amount checks are those of {@link checkSparkSend}: the amount is the one the user
+ * entered or the invoice carries (`amount`), amount plus fee stay within the confirmed maximum (`total`), and the
+ * prepared send has not run out (`expired`). There is no package yet, so no receiver and no leaf is checked here: the
+ * package that follows the swap goes through {@link checkSparkSend} like any other. Throws
+ * {@link SparkSendMismatchError}; nothing is confirmed or signed then.
+ */
+export function checkSparkSwapSend(
+  send: Pick<WalletSparkSend, 'status' | 'expiresAt' | 'amountSat' | 'feeSat' | 'swap'>,
+  confirmation: SparkSendConfirmation,
+  options: { now?: number } = {},
+): { amountSat: number; feeSat: number; swapSats: number } {
+  const now = options.now ?? Date.now();
+  if (send.status !== 'prepared') throw new SparkSendMismatchError('not-prepared');
+  const expiresAt = send.expiresAt ? Date.parse(send.expiresAt) : NaN;
+  if (!(expiresAt > now)) throw new SparkSendMismatchError('expired');
+
+  const { amountSat, feeSat } = send;
+  if (!isSats(amountSat) || amountSat === 0 || !isSats(feeSat)) throw new SparkSendMismatchError('amount-invalid');
+  const swapSats = isRecord(send.swap) ? send.swap.sats : undefined;
+  if (!isSats(swapSats) || swapSats === 0) throw new SparkSendMismatchError('swap');
+
+  const confirmed = tryDecode(() => confirmedAmountSats(confirmation));
+  if (confirmed === undefined || amountSat !== confirmed) throw new SparkSendMismatchError('amount');
+  if (!isSats(confirmation.maxTotalSats) || amountSat + feeSat > confirmation.maxTotalSats) {
+    throw new SparkSendMismatchError('total');
+  }
+  return { amountSat, feeSat, swapSats };
 }
 
 /** Hex of an SDK `number[]` byte field; `undefined` when an entry is not a byte. */

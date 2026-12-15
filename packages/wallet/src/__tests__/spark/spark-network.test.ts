@@ -44,7 +44,7 @@ import {
   withSignContext,
   transferLeaf,
 } from './fake-signers';
-import { preparedSend, refundJob, REFUSED, SEND_1, sendJob, startSession } from './session-harness';
+import { refundJob, REFUSED, SEND_1, sendJob, startSession, swapSend } from './session-harness';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -690,18 +690,17 @@ describe('SparkDeviceSession on a network', () => {
   });
 
   it.each(SPARK_NETWORK_NAMES)('on %s signs a leaf swap only with the SSP of its network', async (network) => {
-    // A leaf swap is signed inside a send the user confirmed: a send to an address of the session's network.
+    // A leaf swap is signed inside a send the user confirmed with it: a send to an address of the session's network.
     const harness = await startSession({ session: { network, env: 'stg' } });
-    harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
     const address = network === 'mainnet' ? RECEIVER.address : RECEIVER.regtest.address;
-    await harness.openSend([preparedSend({ ...SEND_1, address }, [transferLeaf('leaf-p')])], () => true);
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    await harness.openSwap(swapSend({ ...SEND_1, address }, 1000));
+    expect(harness.api.sparkConfirmSend).toHaveBeenCalledTimes(1);
 
     const swap = (receiverPublicKey: number[]) =>
       harness.transfer(sendJob('s-1'), [transferLeaf('leaf-w')], { transferId: 'a', receiverPublicKey });
     expect(await swap(SSP_OF[OTHER[network]])).toBe(REFUSED);
     expect(await swap(SSP_OF[network])).toBe('signed');
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenLastCalledWith(
       expect.objectContaining({ transferId: 'a' }),
     );

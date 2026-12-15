@@ -82,6 +82,14 @@ export interface SparkWalletPreparedSend {
   feeSat: number;
   /** `amountSat + feeSat`: what leaves the wallet, and the most the device signs after this confirmation. */
   totalSat: number;
+  /**
+   * Set when the payment needs a leaf swap first: the value of the wallet's leaves, in sats, that go to the service
+   * provider, which sends leaves of the same total back in the denominations the payment needs. Nothing enforces that
+   * return, so with a yes the user trusts the service provider with up to this value in this payment; the screen must
+   * say so. After the yes the swap runs (stage `swapping`), and the package that follows is signed without a second
+   * question when it has exactly this amount and fee. `null` for a payment without a swap.
+   */
+  swapSats: number | null;
   /** The fiat amount the user entered, when the amount was entered in fiat. */
   amountFiat: WalletSparkAmountFiat | null;
   /** The price wallet-api converted it with; the device checked that `amountSat` is that conversion. */
@@ -103,8 +111,18 @@ export type SparkWalletSendDecision = boolean | 'renew';
 /**
  * `verifying`: the user confirmed, and the account's setting "passkey before every payment" is on: the passkey prompt
  * is open. The device signs only after the authenticator answered.
+ *
+ * `swapping`: the user confirmed a payment that needs a leaf swap (`swapSats` of the prepared send), and the swap with
+ * the service provider runs; the package follows and is signed without a second question.
  */
-export type SparkWalletSendStage = 'creating' | 'preparing' | 'confirming' | 'verifying' | 'signing' | 'following';
+export type SparkWalletSendStage =
+  | 'creating'
+  | 'preparing'
+  | 'confirming'
+  | 'verifying'
+  | 'swapping'
+  | 'signing'
+  | 'following';
 
 /**
  * The user's yes to one payment, as the confirm callback of a payment gets it next to what it shows. Safari opens a

@@ -361,6 +361,7 @@ export {
   SPARK_MAX_JOB_SIGHASHES,
   SPARK_MAX_SIGHASH_JOBS,
   SPARK_SWAP_MAX_SATS,
+  SPARK_SWAP_TOO_LARGE_MESSAGE,
   SparkSighashError,
   SparkSighashRule,
   checkSparkSendValue,
@@ -418,6 +419,7 @@ export {
   fiatAmountCents,
   checkSparkFiatQuote,
   checkSparkSend,
+  checkSparkSwapSend,
   byteArrayHex,
 } from './spark/device/spark-send-check';
 export type { SparkDestination, SparkSendConfirmation, SparkSendMismatch } from './spark/device/spark-send-check';
@@ -438,6 +440,8 @@ export {
   SparkSendOpenError,
   SparkSendTooLargeError,
   SparkFeeIncreasedError,
+  SparkSwapTooLargeError,
+  SparkSwapChangedError,
   SparkSendRateLimitedError,
   SparkSendGoneError,
   SparkReceiveMismatchError,

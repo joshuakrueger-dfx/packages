@@ -16,7 +16,7 @@ import {
 import type { SparkNetwork, WalletEnv } from '../../index';
 import { hexToBytes } from '../../util/bytes';
 import { FAKE_ACCOUNT_ID, fakeLoader, fakeWalletApi, OTHER_IDENTITY, transferLeaf } from './fake-signers';
-import { preparedSend, refundJob, REFUSED, SEND_1, sendJob, startSession } from './session-harness';
+import { refundJob, REFUSED, SEND_1, sendJob, startSession, swapSend } from './session-harness';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
@@ -119,13 +119,15 @@ describe('SparkDeviceSession on a local Spark network', () => {
     jest.useRealTimers();
   });
 
-  /** A session on the local network whose user confirmed a send to a regtest address: a leaf swap needs one. */
+  /**
+   * A session on the local network whose user confirmed a send to a regtest address together with its leaf swap: a
+   * leaf swap needs that confirmation.
+   */
   async function confirmedSend(localSspIdentityPublicKey: string | undefined) {
     const harness = await startSession({ session: { network: 'regtest', env: 'loc', localSspIdentityPublicKey } });
-    harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
     const send = { ...SEND_1, address: fixture.vectors[1].spark.regtest.address };
-    await harness.openSend([preparedSend(send, [transferLeaf('leaf-p')])], () => true);
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    await harness.openSwap(swapSend(send, 1000));
+    expect(harness.api.sparkConfirmSend).toHaveBeenCalledTimes(1);
     const swap = (receiver: string) =>
       harness.transfer(sendJob('s-1'), [transferLeaf('leaf-w')], {
         receiverPublicKey: Array.from(hexToBytes(receiver)),

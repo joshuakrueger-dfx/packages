@@ -664,6 +664,16 @@ export class WalletApi {
     return this.sessionCall({ url: WalletApiUrl.sparkSendRenew(id), method: 'POST' }, token);
   }
 
+  /**
+   * The user confirmed a prepared send that waits for its leaf swap (`swap` of the send, no package yet): amount, fee
+   * and the swap. The sync service then swaps once and stores the package the device signs. Repeating it for a
+   * confirmed send changes nothing. 409 `SparkRequestClosed` for a send with nothing to confirm, 410
+   * `SparkRequestExpired` for one that ran out before.
+   */
+  async sparkConfirmSend(id: string, token?: string): Promise<WalletSparkSend> {
+    return this.sessionCall({ url: WalletApiUrl.sparkSendConfirm(id), method: 'POST' }, token);
+  }
+
   // --- Payment confirmation, "passkey before every payment" (bearer; switch `paymentConfirmation`) ----------
 
   /** Whether the account asks for a fresh passkey assertion before every payment. Off by default. */

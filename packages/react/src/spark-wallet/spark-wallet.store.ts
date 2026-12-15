@@ -173,13 +173,17 @@ export const SPARK_WALLET_CHANGE_REFRESH_MARGIN_MS = 60_000;
  * amount and the price) and `passkeyRequired`: whether `confirmSend()` opens the passkey prompt of "passkey before
  * every payment". The device signs exactly these sats after `confirmSend()`, which must be called in the handler of
  * the confirming click itself. `verifying` is that prompt, between the confirmation and the signature; it does not
- * occur while the setting is off. `done` carries the final status: `result.outcome` `unknown` or `pending` must not be
+ * occur while the setting is off. When `prepared.swapSats` is a number, the payment needs a leaf swap first: the
+ * screen must also show that value and that the user trusts the service provider with up to it in this payment;
+ * after `confirmSend()` the stage is `swapping` while the swap runs, and the package that follows is signed without a
+ * second question. A swap the device does not allow fails with the code `spark-swap-too-large` before the user is
+ * asked, a package after the swap that is not the confirmed payment with `spark-swap-changed`. `done` carries the final status: `result.outcome` `unknown` or `pending` must not be
  * paid again (`result.mayPayAgain`).
  */
 export type SparkWalletSending =
   | { stage: 'idle' }
   | {
-      stage: 'checking' | 'preparing' | 'verifying' | 'signing' | 'following';
+      stage: 'checking' | 'preparing' | 'verifying' | 'swapping' | 'signing' | 'following';
       request?: SparkWalletSendRequest;
       clientRequestId?: string;
       sendId?: string;
@@ -235,11 +239,15 @@ export interface SparkWalletState {
 const NO_SESSION = 'spark-session-missing';
 
 const STAGES: Readonly<
-  Record<Exclude<SparkWalletSendStage, 'confirming'>, 'checking' | 'preparing' | 'verifying' | 'signing' | 'following'>
+  Record<
+    Exclude<SparkWalletSendStage, 'confirming'>,
+    'checking' | 'preparing' | 'verifying' | 'swapping' | 'signing' | 'following'
+  >
 > = {
   creating: 'checking',
   preparing: 'preparing',
   verifying: 'verifying',
+  swapping: 'swapping',
   signing: 'signing',
   following: 'following',
 };

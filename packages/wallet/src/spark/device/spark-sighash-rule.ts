@@ -62,7 +62,11 @@ export type SparkSighashMismatch =
   /** A leaf swap gives away more than {@link SPARK_SWAP_MAX_SATS}. */
   | 'swap-cap'
   /** A second leaf swap for one confirmation of the user. */
-  | 'swap-used';
+  | 'swap-used'
+  /** A leaf swap in a send whose confirmation named none: the user confirmed a package, not a swap. */
+  | 'swap-unconfirmed'
+  /** A leaf swap gives away another value than the one the user was shown and confirmed. */
+  | 'swap-value';
 
 /** The device cannot rebuild what it is asked to sign for; nothing was signed. */
 export class SparkSighashError extends WalletError {
@@ -76,9 +80,19 @@ export class SparkSighashError extends WalletError {
  * the service provider, which returns leaves of the same total; nothing lets the device or the operators enforce
  * that return. So what a dishonest sync service and a dishonest service provider can take together inside a
  * confirmed send is what the swap gives away, and this number bounds it. A send that would need a larger swap is
- * refused.
+ * refused: a wallet whose only leaf that covers a payment is worth more cannot make that payment while this cap
+ * holds (owner decision: the cap stays, with the minimal-set rule).
  */
 export const SPARK_SWAP_MAX_SATS = BigInt(1_000_000);
+
+/**
+ * The sentence for the user when a payment is refused because its leaf swap would exceed {@link SPARK_SWAP_MAX_SATS}
+ * (`SparkSwapTooLargeError`, code `spark-swap-too-large`; the same end as a send that failed with wallet-api's error
+ * code `swap-cap`). An app shows it, or maps the code to a text of its own.
+ */
+export const SPARK_SWAP_TOO_LARGE_MESSAGE =
+  'This payment cannot be made right now: the wallet would have to exchange more than 1,000,000 sats with the ' +
+  'service provider in one step. Try a smaller amount.';
 
 function sum(values: readonly bigint[]): bigint {
   return values.reduce((total, value) => total + value, BigInt(0));
@@ -94,13 +108,15 @@ export function checkSparkSendValue(values: readonly bigint[], totalSats: number
 }
 
 /**
- * The value rule of a leaf swap inside a confirmed send of `totalSats` (amount and fee): the swap gives away at most
- * {@link SPARK_SWAP_MAX_SATS}, and no leaf it does not need: without its smallest leaf the others do not reach the
- * total. (A set from which a leaf can be left out and which still covers the total is larger than the payment
- * needs.)
+ * The value rule of a leaf swap inside a confirmed send of `totalSats` (amount and fee): the swap gives away exactly
+ * the `shownSats` the user was shown and confirmed, at most {@link SPARK_SWAP_MAX_SATS}, and no leaf it does not
+ * need: without its smallest leaf the others do not reach the total. (A set from which a leaf can be left out and
+ * which still covers the total is larger than the payment needs.) The values are those of the node transactions
+ * whose hashes the device signs.
  */
-export function checkSparkSwapValue(values: readonly bigint[], totalSats: number): void {
+export function checkSparkSwapValue(values: readonly bigint[], totalSats: number, shownSats: number): void {
   const total = sum(values);
+  if (total !== BigInt(shownSats)) throw new SparkSighashError('swap-value');
   if (total > SPARK_SWAP_MAX_SATS) throw new SparkSighashError('swap-cap');
   const smallest = values.reduce((least, value) => (value < least ? value : least));
   if (total - smallest >= BigInt(totalSats)) throw new SparkSighashError('swap-not-minimal');

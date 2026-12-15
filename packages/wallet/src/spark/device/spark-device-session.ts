@@ -64,6 +64,7 @@ import {
   byteArrayHex,
   checkSparkFiatQuote,
   checkSparkSend,
+  checkSparkSwapSend,
   confirmedAmountSats,
   fiatAmountCents,
   parseSparkDestination,
@@ -81,6 +82,8 @@ import {
   sparkExpectedSighashes,
   SparkSighashError,
   SparkSighashRule,
+  SPARK_SWAP_MAX_SATS,
+  SPARK_SWAP_TOO_LARGE_MESSAGE,
 } from './spark-sighash-rule';
 import type { SparkExpectedSighash } from './spark-sighash-rule';
 import {
@@ -263,6 +266,42 @@ export class SparkFeeIncreasedError extends WalletError {
 }
 
 /**
+ * The payment needs a leaf swap that gives away more than the device allows (`SPARK_SWAP_MAX_SATS`): `swapSats`
+ * instead of at most `maxSwapSats`. The user was not asked, nothing was signed, and the send is closed as refused.
+ * This is the case of a wallet whose only leaves that cover the payment are worth more than the cap: it cannot make
+ * this payment while the cap holds; a smaller amount may work. The message is a sentence for the user
+ * (`SPARK_SWAP_TOO_LARGE_MESSAGE`); an app may map the code to a text of its own.
+ */
+export class SparkSwapTooLargeError extends WalletError {
+  readonly maxSwapSats = Number(SPARK_SWAP_MAX_SATS);
+
+  constructor(
+    readonly sendId: string,
+    readonly swapSats: number,
+  ) {
+    super('spark-swap-too-large', SPARK_SWAP_TOO_LARGE_MESSAGE);
+  }
+}
+
+/**
+ * The user confirmed a send with its leaf swap, and the package wallet-api stored after the swap is not that payment:
+ * `amountSat` and `feeSat` instead of the confirmed `confirmedAmountSat` and `confirmedFeeSat`. One confirmation is
+ * good for one swap and one package with exactly the confirmed amount and fee, so this package is not signed and the
+ * user is not asked a second time; the send is closed as refused. A new payment shows what holds now.
+ */
+export class SparkSwapChangedError extends WalletError {
+  constructor(
+    readonly sendId: string,
+    readonly confirmedAmountSat: number,
+    readonly confirmedFeeSat: number,
+    readonly amountSat: number,
+    readonly feeSat: number,
+  ) {
+    super('spark-swap-changed', 'The package after the leaf swap is not the confirmed payment; it was not signed');
+  }
+}
+
+/**
  * `POST send` answered 429 `DestinationRateLimited`: the account used its requests of the last minute (60, shared
  * between creating a send and the destination check). wallet-api stored nothing and nothing was signed. The same
  * payment intent can be sent again a little later, with the same `clientRequestId`; `send` does not repeat it by
@@ -373,7 +412,44 @@ type BoundSend =
       totalSats: number;
       /** The device answered a leaf swap for this yes. One yes, one swap. */
       swapped: boolean;
+      /**
+       * The value of the leaf swap the user was shown and said yes to, in sats. Absent when the yes was for a package
+       * (a send that needed no swap): then no leaf swap is answered for it.
+       */
+      swapSats?: number;
     };
+
+/** What the user said yes to in one `send` call: the amount and the fee, and whether the yes named a leaf swap. */
+interface ConfirmedSend {
+  amountSat: number;
+  feeSat: number;
+  /**
+   * Set when the yes was given to a send that waited for its leaf swap: the passkey assertion of that confirmation
+   * (where the account asks for one), which goes with the signature of the package that follows the swap.
+   */
+  swap?: { assertion: WalletPaymentConfirmation | undefined };
+}
+
+/** The leaf swap a send names (`swap` of the row), as far as it is an object. */
+function swapOf(send: WalletSparkSend): { sats?: unknown; confirmedAt?: unknown } | undefined {
+  return isRecord(send.swap) ? send.swap : undefined;
+}
+
+/** A prepared send without a package. */
+function hasNoPackage(send: WalletSparkSend): boolean {
+  return send.status === 'prepared' && (send.package === null || send.package === undefined);
+}
+
+/** A prepared send that waits for the user's confirmation of its leaf swap: no package, and a swap not confirmed. */
+function awaitsSwapConfirmation(send: WalletSparkSend): boolean {
+  const swap = swapOf(send);
+  return hasNoPackage(send) && swap !== undefined && typeof swap.confirmedAt !== 'string';
+}
+
+/** A prepared send whose leaf swap is confirmed at wallet-api and whose package is not stored yet. */
+function isSwapRunning(send: WalletSparkSend): boolean {
+  return hasNoPackage(send) && typeof swapOf(send)?.confirmedAt === 'string';
+}
 
 const STOP_CODES: Readonly<Record<string, SparkDeviceStopReason>> = {
   'keyring-wiped': 'locked',
@@ -802,7 +878,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     let signedTransfer = false;
     let renewals = 0;
     /** The amount and fee the user said yes to; only a package with exactly these is signed. */
-    let confirmed: { amountSat: number; feeSat: number } | undefined;
+    let confirmed: ConfirmedSend | undefined;
     const passkey = this.options.paymentConfirmation;
     /** Whether the account asks for the passkey before this payment; read from wallet-api during this call. */
     let passkeyRequired: boolean | undefined;
@@ -811,17 +887,71 @@ export class SparkDeviceSession implements SparkWalletSession {
         throw new WalletError('spark-send-expired', 'The send ran out before it was confirmed and signed');
       }
       renewals++;
+      // A yes that named a leaf swap holds for the send as it was prepared then. A renewal prepares it anew (wallet-api
+      // clears swap and confirmation), so the yes ends here: what is prepared next is shown and confirmed again.
+      if (confirmed?.swap) {
+        confirmed = undefined;
+        this.unconfirm(row.id);
+      }
       return api.sparkRenewSend(row.id, token);
+    };
+    /**
+     * Asks the user. Everything asynchronous of the passkey runs before the confirm step is offered: the challenge
+     * for this send is fetched now, so the confirming click opens the prompt with nothing in between.
+     */
+    const ask = async (shown: { amountSat: number; feeSat: number; swapSats: number | null }) => {
+      const sendId = row.id;
+      const approval = await PaymentApproval.open(passkey, 'spark', sendId, {
+        required: passkeyRequired,
+        onPrompt: (state) => {
+          if (state === 'open') progress('verifying', sendId);
+        },
+      });
+      progress('confirming', sendId);
+      try {
+        const decision = await confirm(
+          {
+            id: sendId,
+            clientRequestId: intent.clientRequestId,
+            destination,
+            amountSat: shown.amountSat,
+            feeSat: shown.feeSat,
+            totalSat: shown.amountSat + shown.feeSat,
+            swapSats: shown.swapSats,
+            amountFiat: intent.amountFiat ? row.amountFiat : null,
+            rate: intent.amountFiat ? row.rate : null,
+            invoiceExpiresAt: row.invoiceExpiresAt ?? null,
+            expiresAt: row.expiresAt as string,
+            renewals,
+          },
+          approval,
+        );
+        return { decision, approval };
+      } finally {
+        approval.close();
+      }
     };
 
     try {
       for (;;) {
-        progress('preparing', row.id);
+        if (!isSwapRunning(row)) progress('preparing', row.id);
         const deadline = this.now() + (options.timeoutMs ?? SPARK_SEND_PREPARE_TIMEOUT_MS);
-        while (row.status === 'requested') {
+        let swapping = false;
+        // Waits while the sync service prepares the send, and while it carries out the leaf swap the user confirmed
+        // and stores the package that follows it.
+        while (row.status === 'requested' || isSwapRunning(row)) {
+          if (!swapping && isSwapRunning(row)) {
+            swapping = true;
+            progress('swapping', row.id);
+          }
           if (this.now() >= deadline) throw new WalletError('spark-timeout', 'The send was not prepared in time');
           await wait(SPARK_REQUEST_POLL_MS);
-          row = await api.sparkSend(row.id, token);
+          try {
+            row = await api.sparkSend(row.id, token);
+          } catch (error) {
+            // While the swap runs, a read that did not arrive is asked again: the swap goes on either way.
+            if (!swapping || !isLostAnswer(error)) throw error;
+          }
         }
         if (row.status !== 'prepared') {
           // Signed before (this request id was taken up again): never signed twice, only followed.
@@ -835,6 +965,56 @@ export class SparkDeviceSession implements SparkWalletSession {
           // Failed or refused before any signature: closed; a new payment needs a new request id.
           this.unbind(row.id);
           return sparkSendResult(row);
+        }
+
+        if (awaitsSwapConfirmation(row)) {
+          // The send needs a leaf swap first and has no package yet: the user confirms amount, fee and the swap, and
+          // only then the sync service swaps, once. A swap to confirm is never covered by an earlier yes: one
+          // confirmation is good for one swap, so whatever was confirmed for this send before ends here.
+          confirmed = undefined;
+          this.unconfirm(row.id);
+          let offered: { amountSat: number; feeSat: number; swapSats: number };
+          try {
+            offered = checkSparkSwapSend(row, this.confirmationOf(intent, destination, row)(), { now: this.now() });
+          } catch (error) {
+            // Only the time of the prepared send has run out: it is prepared again.
+            if ((error as { mismatch?: unknown }).mismatch !== 'expired') throw error;
+            row = await renew();
+            continue;
+          }
+          // Refused before the user is asked: a swap beyond the cap is never confirmed and never signed.
+          if (BigInt(offered.swapSats) > SPARK_SWAP_MAX_SATS) {
+            throw new SparkSwapTooLargeError(row.id, offered.swapSats);
+          }
+          if (passkeyRequired === undefined) passkeyRequired = await passkey.required();
+          const { decision, approval } = await ask(offered);
+          if (decision === 'renew') {
+            row = await renew();
+            continue;
+          }
+          if (decision !== true) throw new WalletError('spark-send-declined', 'The user declined the send');
+          // "Passkey before every payment" applies to this confirmation, once: the assertion of this click goes with
+          // the signature of the package that follows the swap.
+          const assertion = await approval.confirmation();
+          this.requireSameKeys(keys);
+          const { amountSat, feeSat, swapSats } = offered;
+          confirmed = { amountSat, feeSat, swap: { assertion } };
+          // Bound from the yes on, for one swap of exactly the value shown and one package of exactly this total.
+          remember(this.boundSends, row.id, {
+            confirmed: true,
+            totalSats: amountSat + feeSat,
+            swapped: false,
+            swapSats,
+          });
+          try {
+            row = await this.confirmSwap(row.id);
+          } catch (error) {
+            // The prepared send ran out before the confirmation arrived: it is prepared again, and what is prepared
+            // then needs a new confirmation.
+            if (codeOf(error) !== 'SparkRequestExpired') throw error;
+            row = await renew();
+          }
+          continue;
         }
 
         const prepared = { ...row, package: decodeSparkJson(row.package) };
@@ -859,6 +1039,12 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
 
+        // A yes that named a leaf swap is good for one package with exactly the confirmed amount and fee. Any other
+        // package after the swap is not signed and not offered for a second yes: the send ends here, refused.
+        if (confirmed?.swap && (confirmed.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat)) {
+          throw new SparkSwapChangedError(row.id, confirmed.amountSat, confirmed.feeSat, pkg.amountSat, pkg.feeSat);
+        }
+
         // The fee the user confirmed is binding (owner decision Q5): a package that costs more after the confirmation
         // is never signed and never offered for a second yes. The send ends here; it is refused at wallet-api.
         if (confirmed && pkg.feeSat > confirmed.feeSat) {
@@ -877,38 +1063,18 @@ export class SparkDeviceSession implements SparkWalletSession {
         // One signed package per confirmation: a yes the device has signed a package with is used up, so a package
         // renewed after the signature (410 on its way) is confirmed again, whatever it costs.
         const stands = this.boundSends.get(row.id)?.confirmed === true;
-        if (passkeyRequired || !stands || confirmed?.amountSat !== pkg.amountSat || confirmed.feeSat !== pkg.feeSat) {
-          const sendId = row.id;
-          // Everything asynchronous of the passkey runs here, before the confirm step is offered: the challenge for
-          // this send is fetched now, so the confirming click opens the prompt with nothing in between.
-          const approval = await PaymentApproval.open(passkey, 'spark', sendId, {
-            required: passkeyRequired,
-            onPrompt: (state) => {
-              if (state === 'open') progress('verifying', sendId);
-            },
-          });
-          progress('confirming', sendId);
-          let decision: SparkSendDecision;
-          try {
-            decision = await confirm(
-              {
-                id: sendId,
-                clientRequestId: intent.clientRequestId,
-                destination,
-                amountSat: pkg.amountSat,
-                feeSat: pkg.feeSat,
-                totalSat: pkg.amountSat + pkg.feeSat,
-                amountFiat: intent.amountFiat ? row.amountFiat : null,
-                rate: intent.amountFiat ? row.rate : null,
-                invoiceExpiresAt: row.invoiceExpiresAt ?? null,
-                expiresAt: row.expiresAt as string,
-                renewals,
-              },
-              approval,
-            );
-          } finally {
-            approval.close();
-          }
+        if (stands && confirmed?.swap) {
+          // The package that follows the leaf swap the user confirmed, with exactly the confirmed amount and fee
+          // (checked above): it is signed without a second question. The passkey assertion of that one confirmation
+          // goes with its signature.
+          assertion = confirmed.swap.assertion;
+        } else if (
+          passkeyRequired ||
+          !stands ||
+          confirmed?.amountSat !== pkg.amountSat ||
+          confirmed.feeSat !== pkg.feeSat
+        ) {
+          const { decision, approval } = await ask({ amountSat: pkg.amountSat, feeSat: pkg.feeSat, swapSats: null });
           if (decision === 'renew') {
             // The user asked for a current package instead of confirming: nothing is confirmed any more, and the
             // new package is shown with whatever it costs.
@@ -1098,6 +1264,21 @@ export class SparkDeviceSession implements SparkWalletSession {
   }
 
   /**
+   * Tells wallet-api that the user confirmed the send `id` with its leaf swap (`POST send/:id/confirm`); the sync
+   * service then swaps once. Repeating it changes nothing there, so a lost answer is asked again.
+   */
+  private async confirmSwap(id: string): Promise<WalletSparkSend> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.options.api.sparkConfirmSend(id, this.options.token);
+      } catch (error) {
+        if (!isLostAnswer(error) || attempt >= SPARK_SEND_CREATE_ATTEMPTS) throw error;
+        await wait(SPARK_REQUEST_POLL_MS);
+      }
+    }
+  }
+
+  /**
    * The hashes of the refunds of the package `transfer`, built on the device from the sign context of the send
    * (`signContext`, untrusted). The refunds pay what the user confirmed: the identity key inside the confirmed Spark
    * address, or, for a Lightning payment, the HTLC of the payment hash the device decodes from the confirmed invoice,
@@ -1151,6 +1332,9 @@ export class SparkDeviceSession implements SparkWalletSession {
   ): Promise<SparkExpectedSighash[]> {
     if (request.method === 'prepareTransfer') {
       const bound = this.boundSends.get(request.jobRef as string) as Extract<BoundSend, { confirmed: true }>;
+      // Only a yes that named a leaf swap allows one: a send the user confirmed as a package needs none any more.
+      if (bound.swapSats === undefined) throw new SparkSighashError('swap-unconfirmed');
+      const shownSats = bound.swapSats;
       if (bound.swapped) throw new SparkSighashError('swap-used');
       const transfer = args[0] as SdkPrepareTransferRequest;
       const leafIds = sparkTransferLeafIds(transfer);
@@ -1159,7 +1343,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       }
       const script = sparkKeyScript(hexToBytes(this.sspKey()));
       const refunds = sparkExpectedSighashes({ context, purpose: 'swap', leafIds, script: () => script });
-      checkSparkSwapValue(refunds.values, bound.totalSats);
+      checkSparkSwapValue(refunds.values, bound.totalSats, shownSats);
       bound.swapped = true;
       return refunds.expected;
     }
@@ -1249,6 +1433,8 @@ export class SparkDeviceSession implements SparkWalletSession {
         ? 'answer-too-large'
         : error instanceof SparkSendMismatchError ||
             error instanceof SparkFeeIncreasedError ||
+            error instanceof SparkSwapTooLargeError ||
+            error instanceof SparkSwapChangedError ||
             error instanceof SparkSighashError
           ? 'policy'
           : codeOf(error) === 'spark-send-declined' || codeOf(error) === 'passkey-declined'

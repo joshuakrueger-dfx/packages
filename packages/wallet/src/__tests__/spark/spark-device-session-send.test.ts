@@ -484,6 +484,7 @@ describe('SparkDeviceSession.send: confirmation and signature', () => {
         amountSat: 1000,
         feeSat: 5,
         totalSat: 1005,
+        swapSats: null,
         amountFiat: null,
         rate: null,
         invoiceExpiresAt: null,
@@ -510,10 +511,16 @@ describe('SparkDeviceSession.send: confirmation and signature', () => {
       { stage: 'following', clientRequestId: REQUEST_ID, sendId: 's-1' },
     ]);
 
-    // The send stays bound: a leaf swap with the SSP for it is signed.
+    // The send stays bound: the shares for the refunds of its package are given. A leaf swap is not: the user
+    // confirmed a package, and a swap needs a confirmation that names it.
+    const share = signRequest({
+      method: 'signFrost',
+      request: { args: [[refundJob('send', 'leaf', { value: 1005 })]] },
+    });
     const swap = signRequest({});
-    await context.signRequests([swap]);
-    expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(swap.id, expect.anything(), 'tok');
+    await context.signRequests([share, swap]);
+    expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(share.id, expect.anything(), 'tok');
+    expect(api.sparkRefuseSignRequest).toHaveBeenCalledWith(swap.id, { code: 'policy' }, 'tok');
   });
 
   it('works without a progress listener', async () => {
@@ -1108,10 +1115,13 @@ describe('SparkDeviceSession.send: following the payment', () => {
 
     expect((await outcome).result).toMatchObject({ outcome: 'pending', final: false, mayPayAgain: false });
     expect(api.sparkRenewSend).not.toHaveBeenCalled();
-    // Still bound: wallet-api may hold the signature.
-    const swap = signRequest({});
-    await context.signRequests([swap]);
-    expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(swap.id, expect.anything(), 'tok');
+    // Still bound: wallet-api may hold the signature, and the shares for the refunds of its package are given.
+    const share = signRequest({
+      method: 'signFrost',
+      request: { args: [[refundJob('send', 'leaf', { value: 1005 })]] },
+    });
+    await context.signRequests([share]);
+    expect(api.sparkAnswerSignRequest).toHaveBeenCalledWith(share.id, expect.anything(), 'tok');
   });
 
   it('reports a read that wallet-api refuses while following', async () => {

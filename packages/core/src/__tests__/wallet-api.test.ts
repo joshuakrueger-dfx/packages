@@ -895,6 +895,28 @@ describe('WalletApi destination check and Spark sends (through the package root)
     await expect(api.sparkRenewSend('..')).rejects.toThrow('Path segment leaves wallet-api');
   });
 
+  it('confirms a send with its leaf swap without a body, at the route of its id', async () => {
+    const swapped = { ...SEND, package: null, swap: { sats: 16384, confirmedAt: '2026-12-11T12:00:01.000Z' } };
+    const mock = createMockHttpClient(swapped);
+    const api = new PublicWalletApi(mock);
+    api.setSessionToken('wallet-token');
+
+    await expect(api.sparkConfirmSend(SEND.id)).resolves.toEqual(swapped);
+    expect(lastCall(mock)).toEqual({
+      url: `wallet/spark/send/${SEND.id}/confirm`,
+      method: 'POST',
+      token: 'wallet-token',
+    });
+    await api.sparkConfirmSend(SEND.id, 'other-token');
+    expect(lastCall(mock)).toEqual({
+      url: `wallet/spark/send/${SEND.id}/confirm`,
+      method: 'POST',
+      token: 'other-token',
+    });
+    expect(PublicWalletApiUrl.sparkSendConfirm('a b')).toBe('wallet/spark/send/a%20b/confirm');
+    await expect(api.sparkConfirmSend('..')).rejects.toThrow('Path segment leaves wallet-api');
+  });
+
   it('reads the send that holds an invoice from a SparkInvoiceSendOpen refusal', () => {
     const open = new PublicApiException(
       409,
