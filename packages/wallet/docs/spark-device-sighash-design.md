@@ -94,7 +94,7 @@ Yes, for every refund and node transaction above. Fields and their sources:
 | --- | --- | --- |
 | node tx, direct tx (raw bytes) | server | not needed, see below |
 | input outpoint, prevout value and script | computed from those bytes (`txid:0`, output 0) | computed, not trusted |
-| sequence | old refund's sequence minus the SDK's step (`sdk:core` `next_sequence`, `next_lightning_htlc_sequence`) | shape only; operators enforce the exact value (`so:lightning_handler.go:475`, `base_transfer_handler.go:278`) |
+| sequence | old refund's sequence minus the SDK's step (`sdk:core/constants.rs:93, 125`) | shape only; operators enforce the exact value (`so:lightning_handler.go:475`, `base_transfer_handler.go:278`) |
 | output script, send | confirmed Spark address's identity key | yes |
 | output script, Lightning | payment hash of the confirmed invoice, pinned SSP key, own identity key, constant 2160 and constant internal key | yes |
 | output script, claim and renewal | own leaf key derived from the leaf id; node tx: the prevout's own script | yes |
