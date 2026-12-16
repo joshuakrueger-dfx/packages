@@ -31,8 +31,8 @@
     "id": "B05",
     "rule": "direct tx of the leaf is checked",
     "file": "packages/wallet/src/spark/device/spark-renewal.ts",
-    "find": "if (directTx) leafTx(directTx, leafScript);",
-    "replace": ""
+    "find": "    leafTx(directTx, leafScript);\n    checkSparkDirectTx(nodeTx, directTx);",
+    "replace": "    checkSparkDirectTx(nodeTx, directTx);"
   },
   {
     "id": "B06",
@@ -290,7 +290,7 @@
     "id": "B42",
     "rule": "direct node pays value less fee",
     "file": "packages/wallet/src/spark/device/spark-refund-tx.ts",
-    "find": "direct: buildSparkTx(parent, sequences.direct, { value: lessFee(value), script }, false),",
+    "find": "direct: buildSparkTx(parent, sequences.direct, { value: sparkDirectValue(value), script }, false),",
     "replace": "direct: buildSparkTx(parent, sequences.direct, { value, script }, false),"
   },
   {
@@ -304,8 +304,8 @@
     "id": "B44",
     "rule": "direct node has no anchor",
     "file": "packages/wallet/src/spark/device/spark-refund-tx.ts",
-    "find": "direct: buildSparkTx(parent, sequences.direct, { value: lessFee(value), script }, false),",
-    "replace": "direct: buildSparkTx(parent, sequences.direct, { value: lessFee(value), script }, true),"
+    "find": "direct: buildSparkTx(parent, sequences.direct, { value: sparkDirectValue(value), script }, false),",
+    "replace": "direct: buildSparkTx(parent, sequences.direct, { value: sparkDirectValue(value), script }, true),"
   },
   {
     "id": "B45",
