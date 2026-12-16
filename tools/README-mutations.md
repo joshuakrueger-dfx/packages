@@ -14,17 +14,23 @@ runs the Spark tests, and reports whether a test fails.
 - `spark-device-session.ts`: which requests are renewals, the own key, the hash match, the memory of signed hashes and
   its bound (B57 to B68).
 
+`tools/mutations-r.json` lists the variants of the bounded repeat of a renewal (R01 to R08): an unbounded repeat, the
+bound off by one, a count taken after the signer answers, a count that never grows or is kept for a short memory
+only, a bound read from the first hash of a request only, and a repeat of jobs signed before without rebuilding them.
+B63, B64 and B66 name the same rules as before in the code of the repeat.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
 
 ```bash
 node tools/mutate.mjs tools/mutations-b.json
+node tools/mutate.mjs tools/mutations-r.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
+Expected: `killed 68 / 68` and `killed 8 / 8`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.

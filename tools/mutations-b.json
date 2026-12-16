@@ -437,15 +437,15 @@
     "id": "B63",
     "rule": "session: no replay",
     "file": "packages/wallet/src/spark/device/spark-device-session.ts",
-    "find": "if (signed.some((entry) => this.renewed.has(entry))) throw new SparkSighashError('renew-replay');",
-    "replace": "if (signed.every((entry) => this.renewed.has(entry))) throw new SparkSighashError('renew-replay');"
+    "find": "if (signed.some((entry) => (this.renewed.get(entry) ?? 0) >= SPARK_RENEWAL_MAX_SIGNATURES)) {",
+    "replace": "if (signed.every((entry) => (this.renewed.get(entry) ?? 0) >= SPARK_RENEWAL_MAX_SIGNATURES)) {"
   },
   {
     "id": "B64",
     "rule": "session: remembered before the signer is called",
     "file": "packages/wallet/src/spark/device/spark-device-session.ts",
-    "find": "      for (const hash of renewed) rememberUpTo(this.renewed, hash, true, SPARK_MAX_RENEWED_SIGHASHES);\n      result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);",
-    "replace": "      result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);\n      for (const hash of renewed) rememberUpTo(this.renewed, hash, true, SPARK_MAX_RENEWED_SIGHASHES);"
+    "find": "      for (const hash of renewed) {\n        rememberUpTo(this.renewed, hash, (this.renewed.get(hash) ?? 0) + 1, SPARK_MAX_RENEWED_SIGHASHES);\n      }\n      result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);\n",
+    "replace": "      result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);\n      for (const hash of renewed) {\n        rememberUpTo(this.renewed, hash, (this.renewed.get(hash) ?? 0) + 1, SPARK_MAX_RENEWED_SIGHASHES);\n      }\n"
   },
   {
     "id": "B65",
@@ -458,8 +458,8 @@
     "id": "B66",
     "rule": "session: memory of 4096",
     "file": "packages/wallet/src/spark/device/spark-device-session.ts",
-    "find": "rememberUpTo(this.renewed, hash, true, SPARK_MAX_RENEWED_SIGHASHES)",
-    "replace": "remember(this.renewed, hash, true)"
+    "find": "rememberUpTo(this.renewed, hash, (this.renewed.get(hash) ?? 0) + 1, SPARK_MAX_RENEWED_SIGHASHES);",
+    "replace": "remember(this.renewed, hash, (this.renewed.get(hash) ?? 0) + 1);"
   },
   {
     "id": "B67",
