@@ -272,12 +272,17 @@ describe('a confirmed send to a Spark address', () => {
     const value = node.length - (4 + 13 + 35 + 8);
     expect(node.readBigUInt64LE(value)).toBe(BigInt(100_000));
     node.writeBigUInt64LE(BigInt(99_000), value);
-    const lied = { ...sdkLeaf('leaf-sdk'), nodeTx: node.toString('hex') };
+    // It lies about the direct transaction alike (98 045 sats), else the device refuses the package (`direct-tx`,
+    // spark-dishonest-server-direct-tx.test.ts).
+    const direct = Buffer.from(PLAIN.directTx, 'hex');
+    expect(direct.readBigUInt64LE(47)).toBe(BigInt(99_045));
+    direct.writeBigUInt64LE(BigInt(98_045), 47);
+    const lied = { ...sdkLeaf('leaf-sdk'), nodeTx: node.toString('hex'), directTx: direct.toString('hex') };
     const row = sdkSend({ amountSats: 98_995, amountSat: 98_995, signContext: { purpose: 'send', leaves: [lied] } });
     await harness.openSend([{ ...row, package: { ...(row.package as object), amountSat: 98_995 } }], () => true);
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     // The refunds of the real leaf, as the SDK built them, are no hashes the device computed: it signs none of them.
-    for (const variant of ['cpfp', 'directFromCpfp'] as const) {
+    for (const variant of VARIANTS) {
       expect(await harness.frost(JOB, sdkJob('leaf-sdk', variant))).toBe(REFUSED);
     }
     expect(signedHashes(harness)).toEqual([]);

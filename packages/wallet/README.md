@@ -813,6 +813,17 @@ Nothing proves that the bytes are those of a real leaf, and nothing has to: the 
 value and to the script of the spent output, so a share over a hash built from false data fits no existing output.
 The value the device reads from the bytes it hashed is the value that moves, or nothing moves.
 
+The value rules read the value of the node transaction, and the direct refund spends the direct transaction. So the
+direct transaction must be the twin of the node transaction, as the SDK builds both (`create_node_txs`): it spends
+the same outpoint (txid and vout) as the node transaction, and its output 0 pays the node transaction's value less
+the fee of a direct transaction (`maybe_apply_fee`, "The fee" under [Renewal rule](#renewal-rule)); otherwise the
+request is refused with `direct-tx` (`checkSparkDirectTx`). Without this a sync service could name a made-up node
+transaction worth exactly what the user confirmed next to the real direct transaction of a much larger leaf, and
+the device would sign the direct refund of that leaf, past the value rule, the cap and the minimal set of a swap.
+Every pair of node and direct transaction in the SDK's vectors is such a twin, and both spend one output, so only one
+of them can confirm and the direct one is worth no more. The renewal applies the same check to the leaf it renews.
+`spark-dishonest-server-direct-tx.test.ts` runs it against a dishonest sync service, with the real SDK's signer.
+
 **What the refunds pay, and when the device expects them.** The output script is never taken from a request:
 
 | The device                                                                                   | Refunds it builds, per leaf                                                                                                                                                             | Further checks                                                                                                                              |
@@ -945,7 +956,8 @@ request is refused with `policy`):
 
 - the context is readable: one shape, nothing corrected, nothing ignored (`context`);
 - the leaf's node transaction, and its direct transaction when one is named, has exactly one input and pays the
-  taproot script of the verifying key (`transaction`, `leaf-script`);
+  taproot script of the verifying key (`transaction`, `leaf-script`), and the direct transaction is the twin of the
+  node transaction: the same outpoint, the node's value less the fee (`direct-tx`);
 - for `refund` and `node`: the parent's node transaction has one input, its output 0 pays that same script
   (`leaf-script`), the leaf's node transaction spends exactly that output (`renew-parent`), and both are worth the
   same, so the renewed leaf keeps its value (`renew-value`);

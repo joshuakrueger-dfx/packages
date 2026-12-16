@@ -360,7 +360,11 @@ describe('buildSparkRenewal: what it refuses', () => {
       // The node transaction spends another output than 0 of the parent.
       const raw = Buffer.from(vector.nodeTx, 'hex');
       raw.writeUInt32LE(1, 37);
-      expect(refused(vector, { nodeTx: raw.toString('hex') })).toBe('renew-parent');
+      // Its direct transaction spends the same output, as the twin must: only the parent tells them apart.
+      const direct = Buffer.from(vector.directTx as string, 'hex');
+      direct.writeUInt32LE(1, 37);
+      expect(refused(vector, { nodeTx: raw.toString('hex'), directTx: direct.toString('hex') })).toBe('renew-parent');
+      expect(refused(vector, { nodeTx: raw.toString('hex') })).toBe('direct-tx');
       expect(refused(vector, { parentNodeTx: '00' })).toBe('transaction');
     }
   });
@@ -374,9 +378,19 @@ describe('buildSparkRenewal: what it refuses', () => {
         const txid = parseSparkTx(bytes(parent)).txid;
         const node = Buffer.from(vector.nodeTx, 'hex');
         Buffer.from(txid).copy(node, 5);
-        expect(refused(vector, { parentNodeTx: parent, nodeTx: node.toString('hex') })).toBe('renew-value');
+        // The direct transaction as its twin: the same outpoint, and the node's value less the fee.
+        const direct = Buffer.from(vector.directTx as string, 'hex');
+        Buffer.from(txid).copy(direct, 5);
+        const twin = (sats: number) => withValue(direct.toString('hex'), sats > 955 ? sats - 955 : sats);
+        expect(refused(vector, { parentNodeTx: parent, nodeTx: node.toString('hex'), directTx: twin(value) })).toBe(
+          'renew-value',
+        );
         expect(
-          refused(vector, { parentNodeTx: parent, nodeTx: withValue(node.toString('hex'), other) }),
+          refused(vector, {
+            parentNodeTx: parent,
+            nodeTx: withValue(node.toString('hex'), other),
+            directTx: twin(other),
+          }),
         ).toBeUndefined();
       }
     }

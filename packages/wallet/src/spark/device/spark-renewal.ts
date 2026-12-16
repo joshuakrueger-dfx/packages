@@ -13,7 +13,7 @@ import {
   sparkTransferSequences,
 } from './spark-refund-tx';
 import type { SparkBuiltTx, SparkParsedTx, SparkRefundSequences, SparkRefundTx } from './spark-refund-tx';
-import { SparkSighashError } from './spark-sighash-rule';
+import { checkSparkDirectTx, SparkSighashError } from './spark-sighash-rule';
 import type { SparkExpectedSighash } from './spark-sighash-rule';
 
 /**
@@ -99,7 +99,8 @@ function timelockOf(sequence: number): number {
  * is never taken from a request. Checked before anything is built, from the bytes alone:
  *
  * - the leaf's node transaction (and its direct transaction, when the context names one) has one input and pays the
- *   taproot script of the leaf's verifying key (`transaction`, `leaf-script`);
+ *   taproot script of the leaf's verifying key (`transaction`, `leaf-script`), and the direct transaction is the twin
+ *   of the node transaction: the same outpoint, the node's value less the fee (`direct-tx`, `checkSparkDirectTx`);
  * - for the kinds that build on the parent: the parent's node transaction has one input, its output 0 pays that same
  *   script (`leaf-script`), the leaf's node transaction spends exactly that output (`renew-parent`), and both are
  *   worth the same (`renew-value`): the renewed leaf keeps its value;
@@ -128,7 +129,10 @@ export function buildSparkRenewal(leaf: WalletSparkRenewLeaf, ownKey: Uint8Array
   const nodeTx = hexToBytes(leaf.nodeTx);
   const node = leafTx(nodeTx, leafScript);
   const directTx = leaf.directTx === undefined ? undefined : hexToBytes(leaf.directTx);
-  if (directTx) leafTx(directTx, leafScript);
+  if (directTx) {
+    leafTx(directTx, leafScript);
+    checkSparkDirectTx(nodeTx, directTx);
+  }
   const nodeTimelock = timelockOf(node.inputs[0].sequence);
   const refundTimelock = timelockOf(leaf.refundSequence);
 

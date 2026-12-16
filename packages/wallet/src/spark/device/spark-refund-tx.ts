@@ -369,7 +369,7 @@ export function sparkTimelock(sequence: number): number | undefined {
  * What a direct transaction pays: the value it spends less the fee of 955 sats (`DEFAULT_FEE_SATS`), or all of it
  * when it is not above the fee (`maybe_apply_fee`).
  */
-function lessFee(value: bigint): bigint {
+export function sparkDirectValue(value: bigint): bigint {
   return value > SPARK_DIRECT_FEE_SATS ? value - SPARK_DIRECT_FEE_SATS : value;
 }
 
@@ -391,7 +391,7 @@ export function buildSparkNodeTxs(parentTx: Uint8Array, sequences: SparkRefundSe
   const { value, script } = parent;
   return {
     cpfp: buildSparkTx(parent, sequences.cpfp, { value, script }, true),
-    direct: buildSparkTx(parent, sequences.direct, { value: lessFee(value), script }, false),
+    direct: buildSparkTx(parent, sequences.direct, { value: sparkDirectValue(value), script }, false),
   };
 }
 
@@ -419,12 +419,12 @@ export function buildSparkRefunds(leaf: {
     const direct = sparkPrevout(leaf.directTx);
     refunds.push({
       variant: 'direct',
-      ...buildSparkTx(direct, sequences.direct, { value: lessFee(direct.value), script }, false),
+      ...buildSparkTx(direct, sequences.direct, { value: sparkDirectValue(direct.value), script }, false),
     });
   }
   refunds.push({
     variant: 'directFromCpfp',
-    ...buildSparkTx(node, sequences.direct, { value: lessFee(node.value), script }, false),
+    ...buildSparkTx(node, sequences.direct, { value: sparkDirectValue(node.value), script }, false),
   });
   return refunds;
 }

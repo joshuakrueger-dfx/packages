@@ -4,7 +4,9 @@ import { bytesToHex, hexToBytes, isBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
 import {
   buildSparkRefunds,
+  parseSparkTx,
   sparkClaimSequences,
+  sparkDirectValue,
   sparkKeyScript,
   sparkPrevout,
   sparkTransferSequences,
@@ -53,6 +55,11 @@ export type SparkSighashMismatch =
   | 'transaction'
   /** A node or direct transaction does not pay the script of the leaf's verifying key. */
   | 'leaf-script'
+  /**
+   * The direct transaction is not the twin of the node transaction: it spends another outpoint, or pays another value
+   * than the node transaction's less the fee ({@link checkSparkDirectTx}).
+   */
+  | 'direct-tx'
   /** The timelock of a leaf's refund leaves no room for the next refund. */
   | 'sequence'
   /** The values of the leaves are not the amount and fee the user confirmed. */
@@ -115,7 +122,7 @@ function sum(values: readonly bigint[]): bigint {
 /**
  * The value rule of a send: the leaves the package gives away are worth exactly the amount and the fee the user
  * confirmed. The values are those of the node transactions whose hashes the device signs, so a value that is not the
- * leaf's moves nothing.
+ * leaf's moves nothing; a direct transaction is bound to them ({@link checkSparkDirectTx}).
  */
 export function checkSparkSendValue(values: readonly bigint[], totalSats: number): void {
   if (sum(values) !== BigInt(totalSats)) throw new SparkSighashError('value');
@@ -137,12 +144,36 @@ export function checkSparkSwapValue(values: readonly bigint[], totalSats: number
 }
 
 /**
+ * The direct transaction of a leaf is the twin of its node transaction, as the SDK builds both (`create_node_txs`):
+ * it spends the same outpoint, and its output 0 pays the value of the node transaction's output 0 less the fee
+ * ({@link sparkDirectValue}). Only then is the value the rules read, that of the node transaction, also the value a
+ * direct refund moves: both spend one output, so only one of them can ever confirm, and the direct one is worth no
+ * more. Without this a sync service could name a made-up node transaction worth what the user confirmed next to the
+ * real direct transaction of a larger leaf, and the device would sign the direct refund of that leaf.
+ *
+ * `nodeTx` and `directTx` are the bytes of transactions with exactly one input and at least one output (the caller
+ * read them before). Throws {@link SparkSighashError} `direct-tx`.
+ */
+export function checkSparkDirectTx(nodeTx: Uint8Array, directTx: Uint8Array): void {
+  const node = parseSparkTx(nodeTx);
+  const direct = parseSparkTx(directTx);
+  const spent = node.inputs[0];
+  const twin = direct.inputs[0];
+  if (bytesToHex(twin.txid) !== bytesToHex(spent.txid) || twin.vout !== spent.vout) {
+    throw new SparkSighashError('direct-tx');
+  }
+  if (direct.outputs[0].value !== sparkDirectValue(node.outputs[0].value)) throw new SparkSighashError('direct-tx');
+}
+
+/**
  * Builds the refunds of the leaves a request names and answers their hashes and the values of the leaves.
  *
  * - `context` is what the request carries (`request.context`, or `signContext` of a send), untrusted and read
  *   strictly; it must be one for `purpose` and name exactly the leaves `leafIds` of the request, each once.
  * - Every node transaction (and direct transaction) must have one input and pay the script of the leaf's verifying
  *   key: only then is the verifying key of a FROST job the key of the output its hash spends.
+ * - A direct transaction is the twin of the node transaction ({@link checkSparkDirectTx}): so the value of the node
+ *   transaction, which the value rules read, binds every refund the device builds, the direct one too.
  * - `script` is what the refunds of a leaf pay. The caller builds it from data it checked: the confirmed receiver,
  *   the HTLC of the confirmed invoice, the pinned service provider, or the wallet's own key of the leaf.
  * - The sequences are those of a claim for the purpose `claim`, else those of a transfer (`htlc`: of a Lightning
@@ -184,6 +215,7 @@ export function sparkExpectedSighashes(request: {
     if (!spent.every((output) => bytesToHex(output.script) === bytesToHex(leafScript))) {
       throw new SparkSighashError('leaf-script');
     }
+    if (directTx) checkSparkDirectTx(nodeTx, directTx);
     const sequences =
       request.purpose === 'claim'
         ? sparkClaimSequences(leaf.refundSequence)
