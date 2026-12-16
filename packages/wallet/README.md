@@ -269,7 +269,12 @@ seed, and only as ciphertext (section "Imported seeds").
 - **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
   waits (up to 60 s) for its payment request. Only a BOLT11 receive started this way gets its preimage shares
   (`prepareLightningReceive`); a Spark-address receive needs no signature of the device, its address is derived from
-  the identity public key.
+  the identity public key. Each `prepareLightningReceive` makes a fresh preimage on the device, so one receive gets
+  at most `SPARK_MAX_RECEIVE_PREPARATIONS` (3) of them: the SDK asks once, and two more cover a repeat of the sync
+  service after an answer that did not reach it or a signer that did not answer in time. A call counts before the
+  signer is asked, whatever it then answers; a request the policy refuses counts nothing. Beyond the bound the
+  request is refused (`receive-prepared`), and so the payment hashes kept for a receive stay bounded as well
+  (`spark-dishonest-server-receive-bound.test.ts`).
   **The payment request is shown only when it is this wallet's own.** wallet-api hands it over, and whoever pays it
   pays the wallet it names, so `receive()` checks it on the device before it answers and throws
   `SparkReceiveMismatchError` (code `spark-receive-mismatch`, with `mismatch`) otherwise; the app shows nothing
@@ -1107,7 +1112,7 @@ yet, only the two public-key methods are answered; `send` in the table below mea
 | `signMessage`                 | `claim`, `send`                  | the bytes equal the open claim the device built itself, in the job it was prepared in, once                                                                                                                                                                | whether the transfer exists                                                |
 | `prepareClaim`                | `claim`, `send`                  | the shape of the request; exactly the pinned operators and threshold; no leaf the device knows the wallet to hold ([Held leaf rule](#held-leaf-rule)); a sign context for exactly its leaves, from which the device builds refunds to the wallet's own keys | the transfer id, leaves held before this `connect`, that the leaves exist  |
 | `prepareTransfer`             | `send`                           | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold; a confirmation of the user that named a swap, and one swap per confirmation; a sign context for exactly its leaves; leaves worth exactly the confirmed swap value, a minimal set of at most `SPARK_SWAP_MAX_SATS` ([FROST rule](#frost-rule)) | that the SSP returns the value                                             |
-| `prepareLightningReceive`     | `receive` (BOLT11, started here) | exactly the pinned operators and threshold                                                                                                                                                                                                                 | nothing is signed; a preimage is split                                     |
+| `prepareLightningReceive`     | `receive` (BOLT11, started here) | exactly the pinned operators and threshold; at most `SPARK_MAX_RECEIVE_PREPARATIONS` (3) calls of the signer per receive                                                                                                                                  | nothing is signed; a preimage is split                                     |
 | `signFrost`                   | `claim`, `receive`, `send`       | every job: `adaptorV2` false; derivation `signingLeaf`; leaf, hash and verifying key are a hash the device computed itself in this job and has not signed yet; an adaptor only on the cpfp refund of a leaf swap ([FROST rule](#frost-rule)). With a context (`claim`, `send`): every job is the hash of a transaction of the renewal the device built from that context, which pays the leaf's own script or the wallet's own key of the leaf; no adaptor; no hash it signed before ([Renewal rule](#renewal-rule)) | the operators' commitments; that the leaf exists (a false one moves nothing) |
 
 For `signFrost` the job `receive` is listed because the job is not refused as such; no request of a receive names a

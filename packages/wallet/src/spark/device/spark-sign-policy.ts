@@ -36,7 +36,20 @@ export const BREEZ_PATH_ALLOW_LIST: readonly string[] = [];
  */
 export interface StartedReceive {
   method: 'bolt11' | 'sparkAddress';
+  /**
+   * How often the device's signer was asked for the preimage shares of this receive (`prepareLightningReceive`),
+   * counted before each call; absent counts as none. See {@link SPARK_MAX_RECEIVE_PREPARATIONS}.
+   */
+  preparations?: number;
 }
+
+/**
+ * Most `prepareLightningReceive` calls the device makes for one receive the user started. The SDK asks once per
+ * receive; the two more cover a repeat of the sync service after an answer of the device did not reach it, or after
+ * the signer did not answer in time. Each call makes a new preimage on the device, so without a bound one receive the
+ * user started would get any number of them. A call is counted before the signer is asked, whatever it then answers.
+ */
+export const SPARK_MAX_RECEIVE_PREPARATIONS = 3;
 
 export interface SparkSignContext {
   /** Receives the user started on this device, by id. */
@@ -119,6 +132,8 @@ export type SparkRefusalReason =
   | 'method-not-allowed'
   | 'wrong-job'
   | 'wrong-receive'
+  /** A `prepareLightningReceive` for a receive whose preimage shares were asked for as often as they may be. */
+  | 'receive-prepared'
   | 'receiver-not-ssp'
   | 'breez-path'
   /** A FROST job asks for a version 2 adaptor signature; no flow of this stage makes one. */
@@ -357,6 +372,9 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
     case 'prepareLightningReceive': {
       const decision = receiveOf(request, context, 'bolt11');
       if (!decision.allow) return decision;
+      // A bounded number of preimages per receive the user started.
+      const receive = context.receives.get(request.jobRef as string) as StartedReceive;
+      if ((receive.preparations ?? 0) >= SPARK_MAX_RECEIVE_PREPARATIONS) return refuse('policy', 'receive-prepared');
       // The shares of the preimage go to the pinned operators only.
       return pinnedOperators(context, (pinned) => checkSparkOperatorRecipients(args[0], pinned));
     }

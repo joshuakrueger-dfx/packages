@@ -348,7 +348,12 @@ export {
   withSparkIdentityProof,
 } from './spark/device/spark-identity-proof';
 export type { SparkIdentityProofRequest } from './spark/device/spark-identity-proof';
-export { SPARK_SIGN_JOBS, BREEZ_PATH_ALLOW_LIST, decideSignRequest } from './spark/device/spark-sign-policy';
+export {
+  SPARK_SIGN_JOBS,
+  BREEZ_PATH_ALLOW_LIST,
+  SPARK_MAX_RECEIVE_PREPARATIONS,
+  decideSignRequest,
+} from './spark/device/spark-sign-policy';
 export {
   SPARK_LOGIN_CHALLENGE_MAX_SKEW_SECONDS,
   parseSparkLoginChallenge,

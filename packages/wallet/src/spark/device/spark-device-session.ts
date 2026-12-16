@@ -390,7 +390,12 @@ interface SendIntent {
 
 /** What the session keeps of a receive the user started. */
 interface BoundReceive extends StartedReceive {
-  /** The payment hashes the device's own signer answered for this receive (`prepareLightningReceive`), as hex. */
+  /** How often the signer was asked for the preimage shares of this receive (`SPARK_MAX_RECEIVE_PREPARATIONS`). */
+  preparations: number;
+  /**
+   * The payment hashes the device's own signer answered for this receive (`prepareLightningReceive`), as hex: at most
+   * `SPARK_MAX_RECEIVE_PREPARATIONS`.
+   */
   paymentHashes: string[];
   /** The payment request the device checked and handed to the app. */
   paymentRequest?: string;
@@ -723,7 +728,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     this.requireRunning();
     const keys = this.keys as KeyRing;
     const deadline = this.now() + (options.timeoutMs ?? SPARK_RECEIVE_TIMEOUT_MS);
-    const started: BoundReceive = { method: request.method, paymentHashes: [] };
+    const started: BoundReceive = { method: request.method, preparations: 0, paymentHashes: [] };
     let row = await this.creatingRequest(async () => {
       const created = await this.options.api.sparkCreateReceive(request, this.options.token);
       this.requireSameKeys(keys);
@@ -1666,6 +1671,11 @@ export class SparkDeviceSession implements SparkWalletSession {
     if (!(budget > 0)) {
       await this.answer(request, { refuse: 'invalid-request' });
       return false;
+    }
+    // A preparation of a receive counts from here, before the signer is asked, whatever it then answers: the policy
+    // allowed it, so the receive is one the user started and this session still knows.
+    if (request.method === 'prepareLightningReceive') {
+      (this.receives.get(request.jobRef as string) as BoundReceive).preparations++;
     }
     // The hashes `signFrost` may sign for the leaves of this request: the device builds them now, from the sign
     // context of the request, and refuses a request it cannot build them for.
