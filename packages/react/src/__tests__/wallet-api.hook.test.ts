@@ -20,6 +20,8 @@ import type {
   WalletDescriptorWalletRequest,
   WalletDestination,
   WalletDestinationRequest,
+  WalletLnurlCreateLookupRequest,
+  WalletLnurlLookup,
   WalletListQuery,
   WalletPaymentConfirmation,
   WalletPaymentConfirmationBeginRequest,
@@ -83,6 +85,34 @@ describe('useWalletApi', () => {
     expect(url).toMatch(/\/v1\/wallet\/destination$/);
     expect(init.method).toBe('POST');
     expect(JSON.parse(init.body as string)).toEqual(request);
+    expect(authorization(init)).toBe('Bearer wallet-session');
+  });
+
+  it('writes, reads and renews an LNURL lookup with the wallet session', async () => {
+    const lookup = { id: 'l 1', status: 'pending' } as WalletLnurlLookup;
+    mockFetch.mockResolvedValue({ ok: true, status: 201, json: async () => lookup });
+    const api = useWalletApi('wallet-session');
+    const request: WalletLnurlCreateLookupRequest = { input: 'LNURL1XYZ', amountSats: 5742 };
+
+    await expect(api.createLnurlLookup(request)).resolves.toEqual(lookup);
+    let [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/lnurl\/lookups$/);
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual(request);
+    expect(authorization(init)).toBe('Bearer wallet-session');
+
+    await expect(api.getLnurlLookup('l 1')).resolves.toEqual(lookup);
+    [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/lnurl\/lookups\/l%201$/);
+    expect(init.method).toBe('GET');
+    await api.getLnurlLookup('l 1', 20);
+    expect(lastCall()[0]).toMatch(/\/v1\/wallet\/lnurl\/lookups\/l%201\?waitSeconds=20$/);
+
+    await expect(api.renewLnurlLookup('l 1')).resolves.toEqual(lookup);
+    [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/lnurl\/lookups\/l%201\/renew$/);
+    expect(init.method).toBe('POST');
+    expect(init.body).toBeUndefined();
     expect(authorization(init)).toBe('Bearer wallet-session');
   });
 

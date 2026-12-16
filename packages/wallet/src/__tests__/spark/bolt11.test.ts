@@ -1,8 +1,14 @@
 import { bech32 } from '@scure/base';
 import {
+  BOLT11_DEFAULT_EXPIRY_SECONDS,
+  BOLT11_MAX_EXPIRY_SECONDS,
   BOLT11_MAX_LENGTH,
   BOLT11_MIN_DATA_WORDS,
+  bolt11DescriptionHash,
+  bolt11ExpiresAt,
+  bolt11ExpirySeconds,
   bolt11PaymentHash,
+  bolt11Timestamp,
   decodeBolt11,
   msatToSats,
 } from '../../spark/device/bolt11';
@@ -33,6 +39,8 @@ describe('BOLT11 amount on the device', () => {
     expect(decodeBolt11(BOLT11_DONATION)).toEqual({
       invoice: BOLT11_DONATION,
       paymentHash: BOLT11_EXAMPLE_PAYMENT_HASH,
+      timestamp: 1496314658,
+      expirySeconds: 3600,
     });
   });
 
@@ -124,7 +132,11 @@ describe('BOLT11 amount on the device', () => {
     const hash = 'ab'.repeat(32);
     const other = 'cd'.repeat(32);
     const p = paymentHashField(hash);
-    const none = (invoice: string) => expect(decodeBolt11(invoice)).toEqual({ invoice, amountMsat: BigInt(1_000_000) });
+    const none = (invoice: string) => {
+      const info = decodeBolt11(invoice);
+      expect(info.amountMsat).toBe(BigInt(1_000_000));
+      expect(info).not.toHaveProperty('paymentHash');
+    };
     // None at all; a payment secret (`s`, type 16) and a description hash (`h`, type 23) are no payment hash.
     none(invoiceOf('lnbc10u'));
     none(invoiceOf('lnbc10u', taggedField(16, p.slice(3)), taggedField(23, p.slice(3))));
@@ -170,5 +182,64 @@ describe('BOLT11 amount on the device', () => {
     expect(msatToSats(BigInt(1000))).toBe(1);
     expect(msatToSats(BigInt(1001))).toBe(2);
     expect(() => msatToSats(BigInt(Number.MAX_SAFE_INTEGER) * BigInt(1000) + BigInt(1000))).toThrow(WalletError);
+  });
+});
+
+describe('BOLT11 timestamp, expiry and description hash on the device', () => {
+  const p = paymentHashField('ab'.repeat(32));
+  const h = (hash: string) => taggedField(23, bech32.toWords(Buffer.from(hash, 'hex')));
+  const x = (seconds: number, length = 4) =>
+    taggedField(
+      6,
+      Array.from({ length }, (_, index) => Math.floor(seconds / 32 ** (length - 1 - index)) % 32),
+    );
+  const words = (invoice: string) => bech32.decode(invoice as `${string}1${string}`, BOLT11_MAX_LENGTH).words;
+
+  it('reads the timestamp, the expiry field and the default of an hour', () => {
+    expect(bolt11Timestamp(words(BOLT11_DONATION))).toBe(1496314658);
+    expect(decodeBolt11(BOLT11_250K)).toMatchObject({ timestamp: 1496314658, expirySeconds: 60 });
+    expect(decodeBolt11(invoiceOf('lnbc10u', p))).toMatchObject({ expirySeconds: BOLT11_DEFAULT_EXPIRY_SECONDS });
+    expect(BOLT11_DEFAULT_EXPIRY_SECONDS).toBe(3600);
+    expect(decodeBolt11(invoiceOf('lnbc10u', x(604_800), p)).expirySeconds).toBe(604_800);
+    expect(decodeBolt11(invoiceOf('lnbc10u', x(0, 0))).expirySeconds).toBe(0);
+    // A longer expiry is held at 100 years.
+    expect(
+      decodeBolt11(
+        invoiceOf(
+          'lnbc10u',
+          x(0, 20).map((word, i) => (i < 3 ? word : 31)),
+        ),
+      ).expirySeconds,
+    ).toBe(BOLT11_MAX_EXPIRY_SECONDS);
+    expect(BOLT11_MAX_EXPIRY_SECONDS).toBe(3_153_600_000);
+  });
+
+  it('reads no expiry from an invoice with two expiry fields or fields that run into the signature', () => {
+    expect(decodeBolt11(invoiceOf('lnbc10u', x(60), x(60)))).not.toHaveProperty('expirySeconds');
+    expect(bolt11ExpirySeconds([...words(BOLT11_250K).slice(0, 7), 6, 31, 31, ...Array(104).fill(0)])).toBeUndefined();
+  });
+
+  it('answers when the invoice expires, and nothing without a readable expiry', () => {
+    expect(bolt11ExpiresAt({ timestamp: 1000, expirySeconds: 60 })).toBe(1_060_000);
+    expect(bolt11ExpiresAt({ timestamp: 1000 })).toBeUndefined();
+    expect(bolt11ExpiresAt(decodeBolt11(BOLT11_250K))).toBe((1496314658 + 60) * 1000);
+  });
+
+  it('reads exactly one description hash of 52 words, the hash of the BOLT #11 example', () => {
+    // The `hashed` example of BOLT #11: the description hash of its long description.
+    const hashed =
+      'lnbc20m1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqhp58yjmdan79s6qqdhdzgynm4zwqd5d7xmw5fk98klysy043l2ahrqs9qrsgq7ea976txfraylvgzuxs8kgcw23ezlrszfnh8r6qtfpr6cxga50aj6txm9rxrydzd06dfeawfk6swupvz4erwnyutnjq7x39ymw6j38gp7ynn44';
+    expect(decodeBolt11(hashed).descriptionHash).toBe(
+      '3925b6f67e2c340036ed12093dd44e0368df1b6ea26c53dbe4811f58fd5db8c1',
+    );
+    expect(decodeBolt11(BOLT11_250K)).not.toHaveProperty('descriptionHash');
+    const one = 'cd'.repeat(32);
+    expect(decodeBolt11(invoiceOf('lnbc10u', p, h(one))).descriptionHash).toBe(one);
+    // Two, the same or not, and a field of another length.
+    expect(decodeBolt11(invoiceOf('lnbc10u', h(one), h(one)))).not.toHaveProperty('descriptionHash');
+    expect(decodeBolt11(invoiceOf('lnbc10u', taggedField(23, [1, 2, 3])))).not.toHaveProperty('descriptionHash');
+    expect(bolt11DescriptionHash(words(invoiceOf('lnbc10u', taggedField(23, [1, 2, 3]), h(one))))).toBe(one);
+    // A payment hash is no description hash, nor the reverse.
+    expect(decodeBolt11(invoiceOf('lnbc10u', h(one)))).not.toHaveProperty('paymentHash');
   });
 });

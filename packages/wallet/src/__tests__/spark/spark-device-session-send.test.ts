@@ -494,6 +494,7 @@ describe('SparkDeviceSession.send: confirmation and signature', () => {
         invoiceExpiresAt: null,
         expiresAt: new Date(NOW + 60_000).toISOString(),
         renewals: 0,
+        lnurl: null,
       },
     ]);
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);

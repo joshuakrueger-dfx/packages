@@ -11,6 +11,7 @@ export type {
   SparkWalletSendResume,
   SparkWalletDestination,
   SparkWalletPreparedSend,
+  SparkWalletLnurlShown,
   SparkWalletSendDecision,
   SparkWalletSendOptions,
   SparkWalletSendOutcome,

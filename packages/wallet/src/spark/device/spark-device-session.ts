@@ -59,6 +59,13 @@ import {
 } from './spark-device-signer';
 import { encodeSparkAddress } from '../../derivation/spark-keys';
 import { decodeBolt11 } from './bolt11';
+import {
+  checkSparkLnurlDirect,
+  checkSparkLnurlOffer,
+  checkSparkLnurlSend,
+  checkSparkLnurlStillValid,
+} from './spark-lnurl-check';
+import type { SparkLnurlCheck, SparkLnurlDirectCheck } from './spark-lnurl-check';
 import type { Bolt11Info } from './bolt11';
 import {
   byteArrayHex,
@@ -222,6 +229,13 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
   now?: () => number;
   /** Makes the request id of a send that is given none; default `crypto.randomUUID()`. */
   uuid?: () => string;
+  /**
+   * The direct check of a scanned link (README "Scan to pay", open decision D1): off by default. When given, a send of
+   * an LNURL lookup asks the DFX API itself, after the user's yes and before the signature, for the invoice of the
+   * scanned link (`scanned` of the send request) and signs only exactly that invoice. This package never makes the
+   * request: `get` is the app's, given only once the owner allowed the device this one call.
+   */
+  lnurlDirectCheck?: SparkLnurlDirectCheck;
 }
 
 /** How long `send` and `followSend` follow a signed payment to its end. */
@@ -897,7 +911,9 @@ export class SparkDeviceSession implements SparkWalletSession {
   ): Promise<SparkSendResult> {
     this.requireRunning();
     const keys = this.keys;
-    const destination = parseSparkDestination(request.destination, this.network);
+    // A send of a scanned link: the device reads the lookup and checks its invoice itself before anything is created.
+    const lnurl = request.lookupId === undefined ? undefined : await this.lnurlCheck(request);
+    const destination = lnurl ? lnurl.destination : parseSparkDestination(request.destination as string, this.network);
     const intent = this.sendIntent(request, destination);
     const { api, token } = this.options;
     const progress = (stage: SparkSendStage, sendId?: string) =>
@@ -905,7 +921,16 @@ export class SparkDeviceSession implements SparkWalletSession {
     const check = { network: this.network, ...this.ssp() };
 
     progress('creating');
-    let row = await this.creatingRequest(() => this.createSend(destination, intent));
+    let row = await this.creatingRequest(() => this.createSend(destination, intent, lnurl && request.lookupId));
+    /**
+     * For a send of a scanned link: the send wallet-api prepared pays exactly the checked invoice, and neither the
+     * invoice nor the offer's quote has run out. Checked before the user is asked and again before the signature.
+     */
+    const lnurlStillHolds = () => {
+      if (!lnurl) return;
+      checkSparkLnurlSend(lnurl, row);
+      checkSparkLnurlStillValid(lnurl, this.now());
+    };
     let signedTransfer = false;
     let renewals = 0;
     /** The amount and fee the user said yes to; only a package with exactly these is signed. */
@@ -954,6 +979,7 @@ export class SparkDeviceSession implements SparkWalletSession {
             invoiceExpiresAt: row.invoiceExpiresAt ?? null,
             expiresAt: row.expiresAt as string,
             renewals,
+            lnurl: lnurl ? lnurl.shown : null,
           },
           approval,
         );
@@ -1004,6 +1030,7 @@ export class SparkDeviceSession implements SparkWalletSession {
           // confirmation is good for one swap, so whatever was confirmed for this send before ends here.
           confirmed = undefined;
           this.unconfirm(row.id);
+          lnurlStillHolds();
           let offered: { amountSat: number; feeSat: number; swapSats: number };
           try {
             offered = checkSparkSwapSend(row, this.confirmationOf(intent, destination, row)(), { now: this.now() });
@@ -1056,6 +1083,7 @@ export class SparkDeviceSession implements SparkWalletSession {
          * of the send; or `undefined` when only the time of the package has run out.
          */
         const checked = (): { transfer: SdkPrepareTransferRequest; expected: SparkExpectedSighash[] } | undefined => {
+          lnurlStillHolds();
           try {
             const transfer = checkSparkSend(prepared, confirmation(), { now: this.now(), ...check });
             const totalSats = pkg.amountSat + pkg.feeSat;
@@ -1134,6 +1162,11 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
         const { transfer, expected } = signable;
+        // The direct check (D1), off unless the app gave it: the DFX API itself must answer exactly this invoice.
+        if (lnurl && this.options.lnurlDirectCheck) {
+          await checkSparkLnurlDirect(lnurl, request.scanned, this.options.lnurlDirectCheck);
+          checkSparkLnurlStillValid(lnurl, this.now());
+        }
         progress('signing', row.id);
         const signer = this.requireRunning();
         // No package is signed without a yes of the user that stands: not for a send declined meanwhile, and not for
@@ -1224,6 +1257,22 @@ export class SparkDeviceSession implements SparkWalletSession {
     return this.stored(id, () => this.options.api.sparkRenewSend(id, this.options.token));
   }
 
+  /**
+   * The check of a send of an LNURL lookup before anything is created (README "Scan to pay"): the request names the
+   * lookup and nothing else of the payment (the invoice fixes the amount), and the offer of the lookup, read from
+   * wallet-api, passes `checkSparkLnurlOffer` for the session's network.
+   */
+  private async lnurlCheck(request: SparkSendRequest): Promise<SparkLnurlCheck> {
+    if (request.destination !== undefined) {
+      throw new WalletError('spark-destination-unsupported', 'A send of a payment request names no destination');
+    }
+    if (request.amountSats !== undefined || request.amountFiat !== undefined) {
+      throw new WalletError('spark-amount-invalid', 'The invoice of a payment request fixes its amount');
+    }
+    const lookup = await this.options.api.lnurlLookup(request.lookupId as string, {}, this.options.token);
+    return checkSparkLnurlOffer(lookup, { network: this.network, now: this.now() });
+  }
+
   /** Reads what the user asked for and fixes the request id of this payment intent. Throws before anything is sent. */
   private sendIntent(request: SparkSendRequest, destination: SparkDestination): SendIntent {
     const invalid = (message: string) => new WalletError('spark-amount-invalid', message);
@@ -1262,15 +1311,26 @@ export class SparkDeviceSession implements SparkWalletSession {
    * (`SparkInvoiceSendOpen` with `sendId`), that send is taken up instead: renewed when it is not signed yet, so it
    * is prepared, checked and confirmed like a new one; refused with {@link SparkSendOpenError} when it is signed.
    */
-  private async createSend(destination: SparkDestination, intent: SendIntent): Promise<WalletSparkSend> {
+  private async createSend(
+    destination: SparkDestination,
+    intent: SendIntent,
+    lookupId?: string,
+  ): Promise<WalletSparkSend> {
     const { api, token } = this.options;
     const text = destinationText(destination);
     const ownAmount = destination.kind === 'bolt11' && destination.amountSats !== undefined;
-    const body: WalletSparkCreateSendRequest = {
-      destination: text,
-      ...(intent.amountFiat ? { amountFiat: intent.amountFiat } : ownAmount ? {} : { amountSats: intent.amountSats }),
-      clientRequestId: intent.clientRequestId,
-    };
+    // A send of a lookup names only the lookup: wallet-api takes its invoice, whose amount the device checked.
+    const body: WalletSparkCreateSendRequest = lookupId
+      ? { lookupId, clientRequestId: intent.clientRequestId }
+      : {
+          destination: text,
+          ...(intent.amountFiat
+            ? { amountFiat: intent.amountFiat }
+            : ownAmount
+              ? {}
+              : { amountSats: intent.amountSats }),
+          clientRequestId: intent.clientRequestId,
+        };
     for (let attempt = 1; ; attempt++) {
       try {
         const created = await api.sparkCreateSend(body, token);

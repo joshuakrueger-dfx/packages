@@ -173,6 +173,7 @@ describe('a send that needs a leaf swap: the confirmation', () => {
         invoiceExpiresAt: null,
         expiresAt: new Date(NOW + 600_000).toISOString(),
         renewals: 0,
+        lnurl: null,
       },
     ]);
     // The yes went to wallet-api, once, without a body.

@@ -71,6 +71,13 @@ export const WalletApiUrl = {
   ensAddress: 'wallet/ens/address',
   ensName: 'wallet/ens/name',
   lnurl: 'wallet/lnurl',
+  // The LNURL lookups of scan to pay (switch `walletLookups.lnurl` of wallet-api).
+  lnurlLookups: 'wallet/lnurl/lookups',
+  lnurlLookup: (id: string, waitSeconds?: number) =>
+    `wallet/lnurl/lookups/${walletSegment(id)}${
+      waitSeconds === undefined ? '' : `?waitSeconds=${encodeURIComponent(String(waitSeconds))}`
+    }`,
+  lnurlLookupRenew: (id: string) => `wallet/lnurl/lookups/${walletSegment(id)}/renew`,
   lightningAddress: (address: string) => `wallet/lightning-address/${walletSegment(address)}`,
   diagnostics: 'wallet/diagnostics',
   esplora: (blockchain: WalletBitcoinBlockchain, path: string) =>
@@ -2322,9 +2329,15 @@ export interface WalletSparkCreateSendRequest {
   /**
    * What the user pasted or scanned: a Spark address or a BOLT11 invoice (an optional `lightning:` prefix is
    * dropped), as `normalized` of `POST /wallet/destination` answers it. Anything else is refused with 400
-   * `SparkDestinationUnsupported`.
+   * `SparkDestinationUnsupported`. Required unless `lookupId` is given.
    */
-  destination: string;
+  destination?: string;
+  /**
+   * Instead of `destination`: the id of a resolved LNURL lookup of the account ({@link WalletLnurlLookup}); the send
+   * pays the invoice of its offer. 404 `LnurlLookupNotFound`, 409 `LnurlLookupNotReady` or `LnurlLookupFailed`, 400
+   * `SparkLookupConflict` with a destination as well, 410 `SparkInvoiceExpired` when its quote or invoice ran out.
+   */
+  lookupId?: string;
   /** 1 to 2,100,000,000,000,000. */
   amountSats?: number;
   /** Instead of `amountSats`: wallet-api converts it once with its current price and rounds up to the next sat. */
@@ -2409,6 +2422,11 @@ export interface WalletSparkSend {
   feeSat: number | null;
   /** The SDK's `TransferTarget`. */
   target: unknown;
+  /**
+   * For a send of an LNURL lookup (`lookupId`): the lookup and its offer as they were when the send was made; its
+   * invoice is `destination`. `null` for every other send; absent on a wallet-api before it.
+   */
+  lnurl?: WalletSparkSendLnurl | null;
   paymentId: string | null;
   /**
    * Why the send ended without a payment: a short code, or `null`. For a refused send it is the device's refusal
@@ -2424,6 +2442,86 @@ export interface WalletSparkSend {
   publishedAt: string | null;
   expiresAt: string | null;
   updatedAt: string;
+}
+
+// --- LNURL lookups of scan to pay (bearer; switch `walletLookups.lnurl` of wallet-api) --------------------------
+
+export type WalletLnurlLookupStatus = 'pending' | 'invoice' | 'amountRequired' | 'failed';
+
+/** The invoice of an offer, as the sync service of wallet-api checked it. The device decodes and checks it again. */
+export interface WalletLnurlOfferInvoice {
+  bolt11: string;
+  amountMsat: number;
+  amountSats: number;
+  expiresAt: string;
+  paymentHash: string;
+  descriptionHash: string;
+}
+
+/**
+ * What a resolved LNURL-pay target offers (wallet-api `src/lnurl/lnurl-offer.ts`): the values the app shows and the
+ * device checks before it signs, and the link, host, link id, callback and quote with which a device can ask the DFX
+ * API for the same invoice itself.
+ */
+export interface WalletLnurlOffer {
+  kind: 'openCryptoPay' | 'lnurlPay' | 'lightningAddress' | string;
+  address?: string;
+  /** The URL of the pay request as the scanned text names it. */
+  link: string;
+  host: string;
+  /** The DFX link or payment id of the callback (`…/lnurlp/cb/<id>`). */
+  linkId?: string;
+  callback: string;
+  /** The metadata exactly as the pay request answered it: the input of the invoice's description hash. */
+  metadata: string;
+  /** Its `text/plain` entry. */
+  description: string;
+  merchant?: { displayName?: string; recipientName?: string };
+  minSendableMsat: number;
+  maxSendableMsat: number;
+  quote?: { id: string; expiresAt: string; paymentId?: string };
+  fiat?: { asset: string; amount: number };
+  invoice?: WalletLnurlOfferInvoice;
+  /** The earliest of the quote's and the invoice's expiry, ISO 8601. */
+  expiresAt?: string;
+}
+
+/**
+ * Answer of `POST /wallet/lnurl/lookups`, `GET /wallet/lnurl/lookups/:id` and `POST /wallet/lnurl/lookups/:id/renew`
+ * (bearer). `errorCode` is one of wallet-api's failure codes (`noLightning`, `notPayRequest`, `hostNotAllowed`,
+ * `expired`, `amountChanged`, `amountOutOfRange`, `nothingToPay`, ...).
+ */
+export interface WalletLnurlLookup {
+  id: string;
+  kind: 'lnurlPay' | 'lightningAddress' | string;
+  target: string;
+  address: string | null;
+  amountSats: number | null;
+  seenAmountSats: number | null;
+  status: WalletLnurlLookupStatus | string;
+  errorCode: string | null;
+  offer: WalletLnurlOffer | null;
+  requestedAt: string;
+  resolvedAt: string | null;
+}
+
+/**
+ * `POST /wallet/lnurl/lookups` (bearer, 201): what was scanned or pasted (an LNURL, an `lnurlp://` URI, a DFX payment
+ * link or a Lightning address of a listed host), and for a pay request without a fixed amount the amount the user
+ * chose. 400 `DestinationUnrecognized` or `DestinationUnsupported`, 403 `LookupDisabled` while the lookup is off, 429
+ * `LnurlLookupTooMany` or `LnurlLookupRateLimited`.
+ */
+export interface WalletLnurlCreateLookupRequest {
+  input: string;
+  amountSats?: number;
+  /** For a renewal by hand: the amount the user saw before; a fixed amount that differs ends `amountChanged`. */
+  seenAmountSats?: number;
+}
+
+/** The lookup of a send and its offer as they were when the send was made ({@link WalletSparkSend}). */
+export interface WalletSparkSendLnurl {
+  lookupId: string;
+  offer: WalletLnurlOffer;
 }
 
 /** `GET /wallet/spark/sends?open=` (bearer). */

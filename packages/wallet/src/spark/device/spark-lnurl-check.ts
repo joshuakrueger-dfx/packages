@@ -1,0 +1,295 @@
+import type { SparkWalletLnurlShown, WalletLnurlLookup, WalletLnurlOffer, WalletSparkSend } from '@dfx.swiss/core';
+import { sha256 } from '@noble/hashes/sha2';
+import { bech32 } from '@scure/base';
+import type { SparkNetwork } from '../../config/environment';
+import { knownSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
+import { bytesToHex, utf8ToBytes } from '../../util/bytes';
+import { WalletError } from '../../util/errors';
+import { Bolt11Info, bolt11ExpiresAt, decodeBolt11, msatToSats } from './bolt11';
+import type { SparkDestination } from './spark-send-check';
+
+/**
+ * The device's check of a scanned LNURL-pay or OpenCryptoPay link (README "Scan to pay"; wallet-api
+ * docs/spark-scan-to-pay.md, section 2). wallet-api resolves the link in its sync service and hands the device an
+ * offer with an invoice; the device trusts none of it. Before the user is asked it decodes the invoice itself and
+ * checks it against the offer; before it signs it checks the expiry again and that the prepared send pays exactly this
+ * invoice. What these checks cannot see, an invoice of the sync service's own with the genuine amount and metadata,
+ * only the direct check (D1) at the end of this file catches, which is off unless the app switches it on.
+ */
+
+export type SparkLnurlMismatch =
+  /** The lookup is not resolved to an offer with an invoice, or the offer is malformed (metadata, expiry). */
+  | 'lnurl-offer'
+  /** The invoice is no BOLT11 invoice the device can read, or its expiry cannot be read beyond doubt. */
+  | 'lnurl-invoice'
+  /** The invoice belongs to another Spark network than the session's. */
+  | 'lnurl-network'
+  /** The invoice's amount is missing, not whole sats, or not the amount of the offer. */
+  | 'lnurl-amount'
+  /** The invoice's description hash is not the SHA-256 of the offer's metadata. */
+  | 'lnurl-description'
+  /** The invoice carries no payment hash beyond doubt, or another one than the offer names. */
+  | 'lnurl-payment-hash'
+  /** The invoice or the offer's quote has run out (at the confirmation or before the signature). */
+  | 'lnurl-expired'
+  /** The send wallet-api prepared is not the send of this lookup and this invoice. */
+  | 'lnurl-send'
+  /** The direct check (D1) did not get exactly this invoice from the DFX API. */
+  | 'lnurl-direct';
+
+/** The scanned link's invoice does not pass the device's check; nothing was signed. */
+export class SparkLnurlMismatchError extends WalletError {
+  constructor(readonly mismatch: SparkLnurlMismatch) {
+    super('spark-lnurl-mismatch', `The payment request does not pass the check of the device (${mismatch})`);
+  }
+}
+
+function fail(mismatch: SparkLnurlMismatch): never {
+  throw new SparkLnurlMismatchError(mismatch);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+
+/** What the device checked of a lookup: the invoice it pays, what the user is shown, and until when it may sign. */
+export interface SparkLnurlCheck {
+  /** The invoice in lower case: the destination of the send, and the only invoice the device pays for this lookup. */
+  invoice: string;
+  destination: Extract<SparkDestination, { kind: 'bolt11' }>;
+  /** Unix milliseconds: the earliest of the invoice's expiry and the offer's. */
+  expiresAt: number;
+  shown: SparkWalletLnurlShown;
+  /** The offer as checked; the direct check reads the quote from it. */
+  offer: WalletLnurlOffer;
+}
+
+/** The one `text/plain` entry of LNURL metadata (LUD-06), or `undefined`. */
+function plainDescription(metadata: string): string | undefined {
+  let entries: unknown;
+  try {
+    entries = JSON.parse(metadata);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(entries)) return undefined;
+  const plain = entries.filter(
+    (entry) => Array.isArray(entry) && entry.length === 2 && entry[0] === 'text/plain' && typeof entry[1] === 'string',
+  );
+  return plain.length === 1 ? (plain[0][1] as string) : undefined;
+}
+
+/** The invoice decoded for `network`; another known network's invoice is `lnurl-network`, anything else `lnurl-invoice`. */
+function decodeFor(bolt11: string, network: SparkNetwork): Bolt11Info {
+  try {
+    return decodeBolt11(bolt11, network);
+  } catch {
+    const elsewhere = (Object.keys(SPARK_NETWORKS) as SparkNetwork[]).some((other) => {
+      try {
+        decodeBolt11(bolt11, other);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    return fail(elsewhere ? 'lnurl-network' : 'lnurl-invoice');
+  }
+}
+
+/**
+ * Checks the offer of a resolved lookup before the user is asked (README "Scan to pay"): the device decodes the
+ * invoice itself and requires an invoice of the session's network, with an amount in whole sats equal to the offer's,
+ * a description hash equal to the SHA-256 of the offer's metadata (so the metadata text shown is the one the invoice
+ * commits to), exactly one payment hash, the one the offer names, and an expiry that has not passed, nor has the
+ * offer's. Throws {@link SparkLnurlMismatchError}.
+ */
+export function checkSparkLnurlOffer(
+  lookup: Pick<WalletLnurlLookup, 'id' | 'status' | 'offer'>,
+  options: { network?: SparkNetwork; now?: number } = {},
+): SparkLnurlCheck {
+  const network = knownSparkNetwork(options.network);
+  const now = options.now ?? Date.now();
+  const offer: unknown = lookup.offer;
+  if (lookup.status !== 'invoice' || !isRecord(offer) || !isRecord(offer.invoice)) fail('lnurl-offer');
+  const invoice = offer.invoice as Record<string, unknown>;
+  const metadata = offer.metadata;
+  if (typeof invoice.bolt11 !== 'string' || typeof metadata !== 'string') fail('lnurl-offer');
+  const description = plainDescription(metadata);
+  if (description === undefined) fail('lnurl-offer');
+
+  const decoded = decodeFor(invoice.bolt11, network);
+  const msat = decoded.amountMsat;
+  if (
+    msat === undefined ||
+    !Number.isSafeInteger(invoice.amountMsat) ||
+    msat % BigInt(1000) !== BigInt(0) ||
+    msat !== BigInt(invoice.amountMsat as number) ||
+    msatToSats(msat) !== invoice.amountSats
+  ) {
+    fail('lnurl-amount');
+  }
+  if (decoded.descriptionHash !== bytesToHex(sha256(utf8ToBytes(metadata)))) fail('lnurl-description');
+  if (decoded.paymentHash === undefined || decoded.paymentHash !== invoice.paymentHash) fail('lnurl-payment-hash');
+
+  const invoiceExpiry = bolt11ExpiresAt(decoded);
+  if (invoiceExpiry === undefined) fail('lnurl-invoice');
+  const offerExpiresAt = offer.expiresAt;
+  if (offerExpiresAt !== undefined && typeof offerExpiresAt !== 'string') fail('lnurl-offer');
+  const offerExpiry = offerExpiresAt === undefined ? undefined : Date.parse(offerExpiresAt);
+  if (offerExpiry !== undefined && Number.isNaN(offerExpiry)) fail('lnurl-offer');
+  const expiresAt = offerExpiry !== undefined && offerExpiry < invoiceExpiry ? offerExpiry : invoiceExpiry;
+  if (!(expiresAt > now)) fail('lnurl-expired');
+
+  const amountSats = msatToSats(msat as bigint);
+  const merchant = isRecord(offer.merchant) ? offer.merchant : undefined;
+  const displayName = text(merchant?.displayName);
+  const recipientName = text(merchant?.recipientName);
+  const fiatAsset = isRecord(offer.fiat) ? text(offer.fiat.asset) : undefined;
+  const fiatAmount = isRecord(offer.fiat) ? offer.fiat.amount : undefined;
+  const fiat =
+    fiatAsset && typeof fiatAmount === 'number' && Number.isFinite(fiatAmount)
+      ? { asset: fiatAsset, amount: fiatAmount }
+      : null;
+  return {
+    invoice: decoded.invoice,
+    destination: { kind: 'bolt11', invoice: decoded.invoice, amountSats },
+    expiresAt,
+    offer: offer as unknown as WalletLnurlOffer,
+    shown: {
+      lookupId: lookup.id,
+      kind: String(offer.kind),
+      description,
+      merchant:
+        displayName || recipientName
+          ? { ...(displayName ? { displayName } : {}), ...(recipientName ? { recipientName } : {}) }
+          : null,
+      fiat,
+      host: String(offer.host),
+      amountSats,
+      paymentHash: decoded.paymentHash as string,
+      expiresAt: new Date(expiresAt).toISOString(),
+    },
+  };
+}
+
+/** Throws `lnurl-expired` once the invoice or the offer's quote has run out: no signature after that. */
+export function checkSparkLnurlStillValid(check: Pick<SparkLnurlCheck, 'expiresAt'>, now: number): void {
+  if (!(check.expiresAt > now)) fail('lnurl-expired');
+}
+
+/**
+ * Throws `lnurl-send` unless the send wallet-api prepared is the send of this lookup and pays exactly the checked
+ * invoice: its destination, and the invoice of the offer it stored with the send.
+ */
+export function checkSparkLnurlSend(
+  check: Pick<SparkLnurlCheck, 'invoice' | 'shown'>,
+  send: Pick<WalletSparkSend, 'destination' | 'lnurl'>,
+): void {
+  const stored = send.lnurl?.offer?.invoice?.bolt11;
+  if (
+    send.lnurl?.lookupId !== check.shown.lookupId ||
+    send.destination !== check.invoice ||
+    typeof stored !== 'string' ||
+    stored.toLowerCase() !== check.invoice
+  ) {
+    fail('lnurl-send');
+  }
+}
+
+// --- The direct check (open decision D1): off unless the app gives `lnurlDirectCheck` ----------------------------
+
+/**
+ * The direct check of wallet-api docs/spark-scan-to-pay.md, section 3: after the user confirmed and before it signs,
+ * the device asks the DFX API itself for the invoice of the scanned link and requires exactly the invoice it is about
+ * to pay. It is the only check that catches an invoice the sync service made itself with the genuine amount and
+ * metadata. Allowing the device this one request is an owner decision (D1, an exception to the wallet client rule), so
+ * this package makes no request: the app passes `get` only once the decision is made, and without it the step is off.
+ */
+export interface SparkLnurlDirectCheck {
+  /** The hosts of the DFX API the device accepts for its own request: its own list, never one of a server's answer. */
+  hosts: readonly string[];
+  /** Sends one GET to `url` and answers its JSON. */
+  get: (url: string) => Promise<unknown>;
+}
+
+const LNURL_BECH32 = /^lnurl1[02-9ac-hj-np-z]+$/;
+const LNURLP_PATH = /^(.*\/lnurlp)\/([A-Za-z0-9_-]+)$/;
+
+/** The URL inside a scanned text: an LNURL, a link with an LNURL in `lightning`, or the URL itself. */
+function scannedUrl(scanned: string): URL | undefined {
+  const textOf = (raw: string) => raw.trim().replace(/^lightning:/i, '');
+  const fromLnurl = (lnurl: string): URL | undefined => {
+    const lower = lnurl.toLowerCase();
+    if ((lnurl !== lower && lnurl !== lnurl.toUpperCase()) || !LNURL_BECH32.test(lower)) return undefined;
+    try {
+      const { words } = bech32.decode(lower as `${string}1${string}`, 4096);
+      return new URL(new TextDecoder().decode(bech32.fromWords(words)));
+    } catch {
+      return undefined;
+    }
+  };
+  const raw = textOf(scanned);
+  if (/^lnurl1/i.test(raw)) return fromLnurl(raw);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return undefined;
+  }
+  const embedded = url.searchParams.get('lightning');
+  return embedded === null ? url : fromLnurl(embedded);
+}
+
+/**
+ * The URL of the device's own request (D1), built from what the user scanned, never from the server: the host must be
+ * on `hosts` (https, default port, no user info), the link a DFX pay request `…/lnurlp/<id>`; the request is its
+ * callback `…/lnurlp/cb/<id>` with the amount of the checked invoice and the offer's quote. Throws `lnurl-direct` for a
+ * scanned text it cannot read that way (also the compact `plp` form, which names no id).
+ */
+export function sparkLnurlDirectRequest(
+  check: Pick<SparkLnurlCheck, 'destination' | 'offer'>,
+  scanned: string | undefined,
+  hosts: readonly string[],
+): string {
+  const url = scanned === undefined ? undefined : scannedUrl(scanned);
+  const path = url ? LNURLP_PATH.exec(url.pathname) : null;
+  if (
+    !url ||
+    !path ||
+    url.protocol !== 'https:' ||
+    url.port !== '' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    !hosts.includes(url.hostname)
+  ) {
+    fail('lnurl-direct');
+  }
+  const request = new URL(`https://${url.hostname}${path[1]}/cb/${path[2]}`);
+  request.searchParams.set('amount', String((check.destination.amountSats as number) * 1000));
+  if (check.offer.quote?.id) request.searchParams.set('quote', check.offer.quote.id);
+  return request.toString();
+}
+
+/**
+ * The direct check (D1): asks the DFX API for the invoice of the scanned link and throws `lnurl-direct` unless its
+ * answer's `pr` is exactly the checked invoice. A failed request counts as a failed check: nothing is signed.
+ */
+export async function checkSparkLnurlDirect(
+  check: Pick<SparkLnurlCheck, 'invoice' | 'destination' | 'offer'>,
+  scanned: string | undefined,
+  direct: SparkLnurlDirectCheck,
+): Promise<void> {
+  const url = sparkLnurlDirectRequest(check, scanned, direct.hosts);
+  let answer: unknown;
+  try {
+    answer = await direct.get(url);
+  } catch {
+    fail('lnurl-direct');
+  }
+  const pr = isRecord(answer) && typeof answer.pr === 'string' ? answer.pr.trim().toLowerCase() : undefined;
+  if (pr?.replace(/^lightning:/, '') !== check.invoice) fail('lnurl-direct');
+}

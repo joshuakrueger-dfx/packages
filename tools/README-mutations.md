@@ -49,6 +49,18 @@ node id that is never compared with the id its key is derived from, compared wit
 id with itself, one bound leaf taken as enough, two missing ids taken as the same id, the check only in a leaf swap or
 only in the package of a send, and a swap refused for it only after it used up the confirmation.
 
+`tools/mutations-l.json` lists the variants of scan to pay (L01 to L37; README of the wallet, "Scan to pay"): the
+first of two hashes or expiry fields taken, the description field read as its hash, another default expiry, an
+expiry in the wrong unit; an invoice read for mainnet instead of the session's network, its amount, whole sats and sats
+not compared with the offer, any description hash or the hash of the description text taken, the payment hash not
+compared, the quote's expiry ignored or the later expiry taken, an expiry that ends now taken, the offer of any lookup
+taken, the offer's description shown instead of the metadata's, two `text/plain` entries taken; the send of another
+lookup, destination or stored invoice taken; for the direct check a host that is not listed, http, the link of the
+offer instead of the scanned one, any invoice of the answer, a failed request taken as passed, no quote; and in the
+session the send not checked before the user is asked and before the signature, not checked while it waits for its
+swap, no expiry check after the direct check or before the signature, a destination sent with the lookup, a
+destination or an amount next to the lookup taken, nothing shown, and the direct check on by default.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
@@ -61,12 +73,13 @@ node tools/mutate.mjs tools/mutations-p.json
 node tools/mutate.mjs tools/mutations-z.json
 node tools/mutate.mjs tools/mutations-h.json
 node tools/mutate.mjs tools/mutations-t.json
+node tools/mutate.mjs tools/mutations-l.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10`, `killed 12 / 12` and `killed 14 / 14`,
+Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10`, `killed 12 / 12`, `killed 14 / 14` and `killed 37 / 37`,
 exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.

@@ -249,11 +249,15 @@ describe('BOLT11 per network', () => {
       invoice: REGTEST_250K,
       amountMsat: BigInt(250_000_000),
       paymentHash: BOLT11_EXAMPLE_PAYMENT_HASH,
+      timestamp: 1496314658,
+      expirySeconds: 3600,
     });
     expect(decodeBolt11(`LIGHTNING:${REGTEST_250K.toUpperCase()}`, 'regtest').invoice).toBe(REGTEST_250K);
     expect(decodeBolt11(invoiceWithPrefix('lnbcrt'), 'regtest')).toEqual({
       invoice: invoiceWithPrefix('lnbcrt'),
       paymentHash: BOLT11_EXAMPLE_PAYMENT_HASH,
+      timestamp: 1496314658,
+      expirySeconds: 3600,
     });
     expect(decodeBolt11(BOLT11_250K, 'mainnet').amountMsat).toBe(BigInt(250_000_000));
 

@@ -300,8 +300,10 @@ export function fakeLoader(module: BreezSdkModule = fakeModule()): { load: jest.
   return { load: jest.fn(async () => module) };
 }
 
-/** Every Spark route of WalletApi as a jest mock with harmless defaults. */
-export type FakeWalletApi = { [K in keyof WalletApi as K extends `spark${string}` ? K : never]: jest.Mock };
+/** Every Spark route of WalletApi, and the LNURL lookup the device reads for a send of a scanned link, as jest mocks. */
+export type FakeWalletApi = { [K in keyof WalletApi as K extends `spark${string}` ? K : never]: jest.Mock } & {
+  lnurlLookup: jest.Mock;
+};
 
 export function fakeWalletApi(): FakeWalletApi & WalletApi {
   const api: FakeWalletApi = {
@@ -322,6 +324,7 @@ export function fakeWalletApi(): FakeWalletApi & WalletApi {
     sparkRenewSend: jest.fn(),
     sparkConfirmSend: jest.fn(),
     sparkSends: jest.fn(async () => ({ sends: [] })),
+    lnurlLookup: jest.fn(),
   };
   return api as unknown as FakeWalletApi & WalletApi;
 }

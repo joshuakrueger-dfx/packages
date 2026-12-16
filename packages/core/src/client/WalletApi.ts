@@ -85,6 +85,8 @@ import {
   WalletSparkAnswerRequest,
   WalletSparkCreateReceiveRequest,
   WalletSparkCreateSendRequest,
+  WalletLnurlCreateLookupRequest,
+  WalletLnurlLookup,
   WalletSparkIdentityChallenge,
   WalletSparkIdentityChallengeRequest,
   WalletSparkPayments,
@@ -625,6 +627,23 @@ export class WalletApi {
 
   async sparkReceive(id: string, token?: string): Promise<WalletSparkReceive> {
     return this.sessionCall({ url: WalletApiUrl.sparkReceive(id), method: 'GET' }, token);
+  }
+
+  // --- LNURL lookups of scan to pay (bearer; 403 `LookupDisabled` while the lookup is off) ---------------------
+
+  /** Writes a lookup of what was scanned; the sync service of wallet-api resolves it at a listed host. */
+  async lnurlCreateLookup(request: WalletLnurlCreateLookupRequest, token?: string): Promise<WalletLnurlLookup> {
+    return this.sessionCall({ url: WalletApiUrl.lnurlLookups, method: 'POST', data: request }, token);
+  }
+
+  /** The lookup `id`; with `waitSeconds` (0 to 20) wallet-api waits while it is pending. */
+  async lnurlLookup(id: string, query: { waitSeconds?: number } = {}, token?: string): Promise<WalletLnurlLookup> {
+    return this.sessionCall({ url: WalletApiUrl.lnurlLookup(id, query.waitSeconds), method: 'GET' }, token);
+  }
+
+  /** Looks the target of the lookup `id` up again with the amount the user saw (its quote or invoice ran out). */
+  async lnurlRenewLookup(id: string, token?: string): Promise<WalletLnurlLookup> {
+    return this.sessionCall({ url: WalletApiUrl.lnurlLookupRenew(id), method: 'POST' }, token);
   }
 
   async sparkCreateSend(request: WalletSparkCreateSendRequest, token?: string): Promise<WalletSparkSend> {

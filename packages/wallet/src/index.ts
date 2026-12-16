@@ -423,12 +423,27 @@ export type {
 } from './spark/device/spark-sign-policy';
 export { SPARK_SSP_IDENTITY_PUBLIC_KEY } from './spark/device/spark-ssp';
 export {
+  BOLT11_DEFAULT_EXPIRY_SECONDS,
+  BOLT11_MAX_EXPIRY_SECONDS,
   BOLT11_MAX_LENGTH,
   BOLT11_MIN_DATA_WORDS,
+  bolt11DescriptionHash,
+  bolt11ExpiresAt,
+  bolt11ExpirySeconds,
   bolt11PaymentHash,
+  bolt11Timestamp,
   decodeBolt11,
   msatToSats,
 } from './spark/device/bolt11';
+export {
+  SparkLnurlMismatchError,
+  checkSparkLnurlDirect,
+  checkSparkLnurlOffer,
+  checkSparkLnurlSend,
+  checkSparkLnurlStillValid,
+  sparkLnurlDirectRequest,
+} from './spark/device/spark-lnurl-check';
+export type { SparkLnurlCheck, SparkLnurlDirectCheck, SparkLnurlMismatch } from './spark/device/spark-lnurl-check';
 export type { Bolt11Info } from './spark/device/bolt11';
 export {
   SparkSendMismatchError,

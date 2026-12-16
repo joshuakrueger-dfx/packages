@@ -1177,6 +1177,42 @@ check:
 - **An update of the SDK.** The rebuild is byte-exact. When an SDK or operator update changes a refund transaction,
   the device computes other hashes and refuses every share until its builders follow: it fails closed.
 
+### Scan to pay
+
+A scanned LNURL-pay, Lightning address or OpenCryptoPay link (a DFX payment link) is resolved by the sync service of
+wallet-api at a listed host (`WalletApi.lnurlCreateLookup`, `lnurlLookup`, `lnurlRenewLookup`; wallet-api
+`docs/spark-scan-to-pay.md`). The app pays a lookup resolved to an invoice with `send({ lookupId, scanned }, confirm)`;
+the request names no destination and no amount, the invoice fixes both. Before anything is created the device reads
+the lookup and checks its offer itself (`checkSparkLnurlOffer`, `spark-lnurl-check.ts`), and refuses with
+`SparkLnurlMismatchError` unless:
+
+- the invoice is a BOLT11 invoice of the session's network (`lnurl-network`, `lnurl-invoice`), decoded on the device;
+- its amount is whole sats and the amount of the offer (`lnurl-amount`): the sats the user confirms are the invoice's;
+- its description hash is the SHA-256 of the offer's metadata (`lnurl-description`); the confirmation shows the
+  `text/plain` entry of that metadata as `lnurl.description` of the prepared send, so the merchant and amount text the
+  user reads is the one the invoice commits to. `merchant`, `fiat` and `host` come from the offer and are shown next to
+  it, not bound;
+- it carries exactly one payment hash, the one the offer names (`lnurl-payment-hash`);
+- neither the invoice nor the offer's quote has run out (`lnurl-expired`); `lnurl.expiresAt` is the earlier of the
+  two.
+
+The send is bound to this invoice: wallet-api must prepare the send of this lookup with exactly this invoice as its
+destination and in its stored offer (`lnurl-send`), the package must pay it (`target`, as every send) and its refunds
+are the HTLC of its payment hash, so the package can pay nothing else. Before the user is asked and again before the
+signature the device checks the send and the expiry once more: a quote that ran out while the user decided signs
+nothing, and the prepared send is refused.
+
+**What only the direct check catches (open decision D1).** All of the above is checked against data that came through
+the sync service. A dishonest sync service can make an invoice of its own with the genuine amount and the description
+hash of the genuine metadata and put its payment hash into the offer: every check above passes and the device pays that
+invoice (the residual trust the owner accepted with decision E3). Only the direct check closes this: after the user's
+yes the device asks the DFX API itself for the invoice of the scanned link (`GET https://<host>/v1/lnurlp/cb/<id>`,
+host and id read from `scanned`, never from a server answer, the host on the app's own list) and signs only exactly
+the invoice it gets (`lnurl-direct`). It is a separate step, `lnurlDirectCheck` of `SparkDeviceSession` with the hosts
+and the app's `get`, off by default: this package makes no network call, and allowing the device this one request
+is an exception to the wallet client rule that only the owner can grant. The compact `plp` form names no id and is
+refused by the direct check.
+
 ### Spark network
 
 The Spark network is not compiled into the app: the device follows wallet-api, whose sync service runs the SDK.

@@ -74,6 +74,8 @@ import {
   WalletPaymentConfirmationSetting,
   WalletPaymentConfirmationSettingRequest,
   WalletSparkSend,
+  WalletLnurlCreateLookupRequest,
+  WalletLnurlLookup,
   WalletUpsertAddressRequest,
 } from '../definitions/wallet-api';
 import { CallConfig, ResponseType, useApi } from './api.hook';
@@ -230,6 +232,14 @@ export interface WalletApiInterface {
    * screen normally renews through `useSparkWallet`, which also checks and confirms the new package.
    */
   renewSparkSend: (id: string) => Promise<WalletSparkSend>;
+  /**
+   * The LNURL lookups of scan to pay (`POST wallet/lnurl/lookups`, `GET …/:id`, `POST …/:id/renew`; switch
+   * `walletLookups.lnurl` of wallet-api, 403 `LookupDisabled` while it is off). A screen pays a resolved lookup through
+   * `useSparkWallet` with `lookupId`; the device checks its invoice itself before it signs.
+   */
+  createLnurlLookup: (request: WalletLnurlCreateLookupRequest) => Promise<WalletLnurlLookup>;
+  getLnurlLookup: (id: string, waitSeconds?: number) => Promise<WalletLnurlLookup>;
+  renewLnurlLookup: (id: string) => Promise<WalletLnurlLookup>;
   /**
    * The account's setting "passkey before every payment" (`GET wallet/payment-confirmation`, switch
    * `paymentConfirmation`), off by default. A screen normally reads and changes it through `useSparkWallet`
@@ -632,6 +642,23 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
     [sessionCall],
   );
 
+  const createLnurlLookup = useCallback(
+    (request: WalletLnurlCreateLookupRequest) =>
+      sessionCall<WalletLnurlLookup>({ url: WalletApiUrl.lnurlLookups, method: 'POST', data: request }),
+    [sessionCall],
+  );
+
+  const getLnurlLookup = useCallback(
+    (id: string, waitSeconds?: number) =>
+      sessionCall<WalletLnurlLookup>({ url: WalletApiUrl.lnurlLookup(id, waitSeconds), method: 'GET' }),
+    [sessionCall],
+  );
+
+  const renewLnurlLookup = useCallback(
+    (id: string) => sessionCall<WalletLnurlLookup>({ url: WalletApiUrl.lnurlLookupRenew(id), method: 'POST' }),
+    [sessionCall],
+  );
+
   const getPaymentConfirmation = useCallback(
     () => sessionCall<WalletPaymentConfirmationSetting>({ url: WalletApiUrl.paymentConfirmation, method: 'GET' }),
     [sessionCall],
@@ -675,6 +702,9 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
       beginPaymentConfirmation,
       checkDestination,
       renewSparkSend,
+      createLnurlLookup,
+      getLnurlLookup,
+      renewLnurlLookup,
       getDfxLink,
       saveDfxLink,
       deleteDfxLink,
@@ -735,6 +765,9 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
       beginPaymentConfirmation,
       checkDestination,
       renewSparkSend,
+      createLnurlLookup,
+      getLnurlLookup,
+      renewLnurlLookup,
       getDfxLink,
       saveDfxLink,
       deleteDfxLink,

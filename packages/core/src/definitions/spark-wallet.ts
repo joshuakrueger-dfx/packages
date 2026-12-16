@@ -51,8 +51,20 @@ export type SparkWalletDestination =
 
 /** One payment the user wants to make. */
 export interface SparkWalletSendRequest {
-  /** What the user pasted or scanned; the device reads it itself. */
-  destination: string;
+  /** What the user pasted or scanned; the device reads it itself. Required unless `lookupId` is given. */
+  destination?: string;
+  /**
+   * Instead of `destination`: the id of a resolved LNURL lookup (`WalletLnurlLookup`, scan to pay). The device
+   * reads the lookup from wallet-api, decodes and checks its invoice itself, and pays exactly that invoice; no amount
+   * is given with it (the invoice fixes it).
+   */
+  lookupId?: string;
+  /**
+   * With `lookupId`: the raw text the user scanned or pasted. Read only by the device's direct check of the link
+   * (`lnurlDirectCheck` of `SparkDeviceSession`, off by default), which takes host and id from it, never from a
+   * server answer.
+   */
+  scanned?: string;
   /** The amount in sats. Not together with `amountFiat`; neither for an invoice that carries its own amount. */
   amountSats?: number;
   /** The amount in fiat instead: wallet-api converts it once, and the user confirms the sats it answers. */
@@ -100,6 +112,29 @@ export interface SparkWalletPreparedSend {
   expiresAt: string;
   /** How often the send was renewed in this call; above 0 the user sees a newer package than before. */
   renewals: number;
+  /** For a send of an LNURL lookup: what the device checked and the screen shows; `null` for every other send. */
+  lnurl?: SparkWalletLnurlShown | null;
+}
+
+/**
+ * What the device checked of the offer of an LNURL lookup and what the confirmation shows (README of
+ * `@dfx.swiss/wallet`, "Scan to pay"). `description` is the `text/plain` entry of the metadata whose SHA-256 the
+ * device found as the invoice's description hash: bound to the invoice. `merchant`, `fiat` and `host` come from the
+ * offer next to it and are only shown, never bound.
+ */
+export interface SparkWalletLnurlShown {
+  lookupId: string;
+  kind: string;
+  description: string;
+  merchant: { displayName?: string; recipientName?: string } | null;
+  fiat: { asset: string; amount: number } | null;
+  host: string;
+  /** The invoice's amount, decoded on the device. */
+  amountSats: number;
+  /** The payment hash of the invoice: the confirmation pays exactly this invoice. */
+  paymentHash: string;
+  /** The earliest of the invoice's expiry (decoded on the device) and the offer's, ISO 8601. */
+  expiresAt: string;
 }
 
 /**
