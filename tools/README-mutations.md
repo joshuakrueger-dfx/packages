@@ -19,6 +19,12 @@ bound off by one, a count taken after the signer answers, a count that never gro
 only, a bound read from the first hash of a request only, and a repeat of jobs signed before without rebuilding them.
 B63, B64 and B66 name the same rules as before in the code of the repeat.
 
+`tools/mutations-d.json` lists the variants of the twin rule of a leaf's direct transaction (D01 to D16; README of the
+wallet, "The sign context"): an outpoint checked without the value or the value without the outpoint, the txid
+without the vout and the reverse, a direct transaction that spends the node transaction itself, the fee off by one
+either way, taken also at or below 955 sats or not at all, a value of at most instead of exactly the twin's, the check
+only in some of send, swap and claim or in none, and a renewal that skips it, or skips it for a decrement.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
@@ -26,11 +32,12 @@ From the root of the repository, after `npm ci`:
 ```bash
 node tools/mutate.mjs tools/mutations-b.json
 node tools/mutate.mjs tools/mutations-r.json
+node tools/mutate.mjs tools/mutations-d.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68` and `killed 8 / 8`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
+Expected: `killed 68 / 68`, `killed 8 / 8` and `killed 16 / 16`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.
