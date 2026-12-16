@@ -2130,8 +2130,10 @@ export const WALLET_SPARK_STATE_SIZE_ERROR_CODES: readonly WalletSparkStateSizeE
  * - `swap-changed`: when the confirmed swap was to run, amount, fee or the value to swap were no longer the confirmed
  *   ones, or the package after the swap had another amount or fee;
  * - `swap-incomplete`: after its one swap the leaves still did not add up; a confirmation is good for one swap;
- * - `swap-interrupted`: the sync service stopped between taking the confirmation and storing the package. What the
- *   swap moved comes back to the wallet with a later sync.
+ * - `swap-interrupted`: the outcome of the swap is unknown, and the payment was not sent: the publish of the signed
+ *   swap failed (its error does not tell whether the leaves reached the service provider), or the sync service stopped
+ *   during the swap. What the swap moved comes back to the wallet with a later sync, so the balance may show less
+ *   until then.
  */
 export type WalletSparkSendSwapErrorCode =
   | 'sign-context'
