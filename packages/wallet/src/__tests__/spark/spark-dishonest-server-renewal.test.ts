@@ -533,7 +533,9 @@ describe('a replayed hash', () => {
     await honest(harness, REFUND);
     const other = madeUpKey('the key of another leaf');
     // The same hashes again, now with a context that does not hold: nothing is signed for having been signed before.
-    expect(await harness.renew(CLAIM, [leafOf(REFUND, LEAF, { verifyingKey: other })], ...sdkJobs(REFUND))).toBe(REFUSED);
+    expect(await harness.renew(CLAIM, [leafOf(REFUND, LEAF, { verifyingKey: other })], ...sdkJobs(REFUND))).toBe(
+      REFUSED,
+    );
     expect(await harness.renew(CLAIM, [leafOf(REFUND, LEAF, { kind: 'node' })], ...sdkJobs(REFUND))).toBe(REFUSED);
     expect(await harness.renew(CLAIM, [leafOf(ZERO)], ...sdkJobs(REFUND))).toBe(REFUSED);
     expect(await harness.frost(CLAIM, ...sdkJobs(REFUND))).toBe(REFUSED);
@@ -554,6 +556,8 @@ describe('a replayed hash', () => {
       expect(await harness.renew(CLAIM, [leafOf(REFUND)], first)).toBe('signed');
     }
     expect(await harness.renew(CLAIM, [leafOf(REFUND)], first, second, ...rest)).toBe(REFUSED);
+    // Also where it is not the first hash of the request: the bound holds for every hash, not for the request.
+    expect(await harness.renew(CLAIM, [leafOf(REFUND)], second, ...rest, first)).toBe(REFUSED);
     expect(await harness.renew(CLAIM, [leafOf(REFUND)], second, ...rest)).toBe('signed');
     expect(signedHashes(harness).slice(5)).toEqual(REFUND.jobs.slice(1).map((item) => item.sighash));
     await harness.session.disconnect();
