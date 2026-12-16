@@ -956,7 +956,7 @@ request is refused with `policy`):
 - its own signer answers a public key for the leaf (`renew-own-key`);
 - every FROST job of the request is the hash of one of the transactions the device built, for the leaf id the key
   is derived from and for the leaf's verifying key, without an adaptor, no hash twice (`renew-hash`), and none the
-  device has signed before (`renew-replay`);
+  device's signer has signed five times already (`renew-replay`; "A bounded repeat" below);
 - the request comes in a sync (job `claim`) or in a send the user confirmed (`renew-job`; an unconfirmed send gets
   public keys only, as always).
 
@@ -982,12 +982,20 @@ verifying key of a leaf that is not the wallet's. The device then gives shares, 
 transactions that pay that leaf's own script and for refunds that pay the wallet itself. They complete no signature
 and move nothing.
 
-**Once.** The hashes of a renewal are remembered before the signer is called, by leaf and hash, and none is signed
-a second time, also when the signer failed or wallet-api did not take the answer. The memory belongs to one signer:
-it ends when the signer is freed (`disconnect`, a new `connect`, a pause while the page is hidden or offline, a
-stop) and survives a failed round. It holds `SPARK_MAX_RENEWED_SIGHASHES` (4096) hashes; beyond them the one signed
-longest ago is forgotten. The SDK tries a renewal the operators did not take again on its next pass with the same
-transactions: the device refuses that repetition until its signer is opened anew.
+**A bounded repeat.** The SDK tries a renewal the operators did not take again on its next pass, with the same
+transactions, so the same hashes are asked for again. The device signs the same hash of a renewal up to
+`SPARK_RENEWAL_MAX_SIGNATURES` (5) times per signer, the number of attempts the SDK makes for a claim, and refuses
+a sixth (`renew-replay`). A repeat is no shortcut: the request is built and checked anew from its context each
+time, and a hash is never signed for having been signed before. Signing it again weakens nothing. The transaction
+is the same one, which pays the leaf's own script or the wallet's own key; the signer draws fresh nonces for every
+share (`spark-dishonest-server-renewal.test.ts` shows it with the real signer: no commitment comes twice), and a
+FROST share binds its nonces to the message and to the commitments of all signers, so several shares over one
+message say nothing about the key and complete nothing but signatures of that one transaction. The bound only keeps
+a sync service from asking without end. A hash is counted before the signer is called, by leaf and hash, also when
+the signer failed or wallet-api did not take the answer. The count belongs to one signer: it ends when the signer is
+freed (`disconnect`, a new `connect`, a pause while the page is hidden or offline, a stop) and survives a failed
+round. `SPARK_MAX_RENEWED_SIGHASHES` (4096) hashes are counted; beyond them the one signed longest ago is
+forgotten. Within one request no hash comes twice.
 
 **What stays refused.**
 
@@ -1000,7 +1008,7 @@ transactions: the device refuses that repetition until its signer is opened anew
   it reserves for a payment before the user is asked; when the sync before did not renew them already, that send
   fails and works after the next sync.
 - A share with an adaptor, with another derivation than the leaf's signing key, or for another verifying key.
-- A hash signed before, until the signer is opened anew.
+- A hash its signer has signed five times, until the signer is opened anew.
 - **The fee ladder.** With the ladder on, the SDK signs further versions of the renewed direct node transaction
   with higher fees (`DirectNodeLadderRung` jobs of `renew_refund`, `direct_node_ladder_txs`), which pay less than
   955 sats under the leaf's value to the leaf's script; the device builds none of them, and `signLeafRefundSpend`

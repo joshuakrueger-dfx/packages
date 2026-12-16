@@ -120,10 +120,18 @@ export const SPARK_SEND_PREPARE_TIMEOUT_MS = 120_000;
 /** Receives and sends of this device the policy remembers (the oldest is dropped first). */
 export const SPARK_MAX_STARTED = 50;
 /**
- * Hashes of renewals the device remembers as signed, so that none is signed twice (the one signed longest ago is
- * dropped first): the 48 leaves wallet-api asks a device to sign for at once, seven transactions each, twelve times.
+ * Hashes of renewals the device remembers as signed, so that none is signed without end (the one signed longest ago
+ * is dropped first): the 48 leaves wallet-api asks a device to sign for at once, seven transactions each, twelve times.
  */
 export const SPARK_MAX_RENEWED_SIGHASHES = 4096;
+/**
+ * How often one signer signs the same hash of a renewal. The SDK tries a renewal the operators did not take again on
+ * its next pass, with the same transactions, so the same hash is asked for again. Signing it again weakens nothing:
+ * the device builds and checks the renewal anew each time, the transaction is the same one, which pays the leaf's own
+ * script or the wallet's own key, and the signer draws fresh nonces for every share. The bound only keeps a sync
+ * service from asking without end; it is the number of attempts the SDK makes for a claim.
+ */
+export const SPARK_RENEWAL_MAX_SIGNATURES = 5;
 
 export type SparkDeviceStatus = 'idle' | 'starting' | 'running' | 'paused' | 'retrying' | 'stopped';
 
@@ -585,10 +593,11 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   private held = new SparkHeldLeafRule();
   /**
-   * The hashes of renewals the device's signer was asked to sign, by leaf and hash: none is signed a second time
-   * (README "Renewal rule"). They belong to one signer: a new one starts with none.
+   * The hashes of renewals the device's signer was asked to sign, by leaf and hash, each with how often: none is
+   * signed more than {@link SPARK_RENEWAL_MAX_SIGNATURES} times (README "Renewal rule"). They belong to one signer: a
+   * new one starts with none.
    */
-  private renewed = new Map<string, true>();
+  private renewed = new Map<string, number>();
   /** Sign requests whose answer wallet-api refused as too large (413) and whose refusal has not arrived yet. */
   private readonly tooLarge = new Map<string, true>();
 
@@ -1382,7 +1391,7 @@ export class SparkDeviceSession implements SparkWalletSession {
    * itself, from the context of the request (`request.context`, untrusted) and from the wallet's own key of each
    * leaf, which it asks its own signer for, and signs only when every FROST job of the request is the hash of one of
    * these transactions, for the leaf id its key is derived from and for the leaf's verifying key, without an
-   * adaptor, each once in the request and never one it has signed before. A renewal comes only in a sync (`claim`)
+   * adaptor, each once in the request and none its signer has signed five times already. A renewal comes only in a sync (`claim`)
    * or in a send the user confirmed. Throws when anything of this does not hold; the request is refused then.
    */
   private async renewalHashes(
@@ -1411,7 +1420,9 @@ export class SparkDeviceSession implements SparkWalletSession {
     );
     const signed = built.matches(request.job, request.jobRef, args[0] as unknown[]);
     if (!signed) throw new SparkSighashError('renew-hash');
-    if (signed.some((entry) => this.renewed.has(entry))) throw new SparkSighashError('renew-replay');
+    if (signed.some((entry) => (this.renewed.get(entry) ?? 0) >= SPARK_RENEWAL_MAX_SIGNATURES)) {
+      throw new SparkSighashError('renew-replay');
+    }
     return signed;
   }
 
@@ -1659,7 +1670,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     // The hashes `signFrost` may sign for the leaves of this request: the device builds them now, from the sign
     // context of the request, and refuses a request it cannot build them for.
     let expected: SparkExpectedSighash[] = [];
-    /** The hashes of a renewal this request signs: built and compared here, and signed once. */
+    /** The hashes of a renewal this request signs: built and compared here, and counted. */
     let renewed: string[] = [];
     try {
       if (renewal) renewed = await this.renewalHashes(request, args as unknown[], envelope.context, signer, budget);
@@ -1683,8 +1694,10 @@ export class SparkDeviceSession implements SparkWalletSession {
         this.sighashes.use(request.job, request.jobRef, jobs);
         this.packageSighashes.use(request.job, request.jobRef, jobs);
       }
-      // Renewal rule: the hashes of a renewal are remembered before the signer is called. Each is signed once.
-      for (const hash of renewed) rememberUpTo(this.renewed, hash, true, SPARK_MAX_RENEWED_SIGHASHES);
+      // Renewal rule: the hashes of a renewal are counted before the signer is called, whatever it then answers.
+      for (const hash of renewed) {
+        rememberUpTo(this.renewed, hash, (this.renewed.get(hash) ?? 0) + 1, SPARK_MAX_RENEWED_SIGHASHES);
+      }
       result = await signer.call(request.signer as SparkSignerKind, request.method, args as unknown[], budget);
       if (signer.closed) throw new WalletError('spark-signer-closed', 'The Spark signer was closed meanwhile');
       // A `prepareClaim` this device answered opens one claim: the payload built from the request and this answer.

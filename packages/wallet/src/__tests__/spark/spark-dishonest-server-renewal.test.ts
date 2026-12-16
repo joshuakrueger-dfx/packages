@@ -15,7 +15,14 @@
  */
 import fixture from '../fixtures/spark-renewal-vectors.json';
 import refundFixture from '../fixtures/spark-refund-vectors.json';
-import { buildSparkTx, parseSparkTx, sparkKeyScript, sparkPrevout, SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../index';
+import {
+  buildSparkTx,
+  parseSparkTx,
+  sparkKeyScript,
+  sparkPrevout,
+  SPARK_RENEWAL_MAX_SIGNATURES,
+  SPARK_SSP_IDENTITY_PUBLIC_KEY,
+} from '../../index';
 import { SparkSdkLoader } from '../../spark/loader';
 import { bytesOf, claimLeaf, claimRequest, contextOf, frostJob, madeUpKey, transferLeaf } from './fake-signers';
 import {
@@ -500,16 +507,19 @@ describe('a renewal for a leaf of another key', () => {
 
 describe('a replayed hash', () => {
   it.each(KINDS)(
-    'signs every hash of a %s renewal once: not the same request again, and not one of its hashes',
+    'signs the same verified %s renewal again as the SDK repeats it, five times for one signer, and not once more',
     async (_kind, vector) => {
+      expect(SPARK_RENEWAL_MAX_SIGNATURES).toBe(5);
       const harness = await start();
-      await honest(harness, vector);
+      // The operators did not take the renewal: the SDK asks for the same transactions again on its next pass.
+      for (let attempt = 1; attempt <= 5; attempt++) await honest(harness, vector);
       const signed = signedHashes(harness);
+      expect(signed).toEqual(Array.from({ length: 5 }, () => vector.jobs.map((item) => item.sighash)).flat());
       expect(await harness.renew(CLAIM, [leafOf(vector)], ...sdkJobs(vector))).toBe(REFUSED);
       for (const item of vector.jobs) {
         expect(await harness.renew(CLAIM, [leafOf(vector)], job(vector, item.sighash))).toBe(REFUSED);
       }
-      // Not in another job either, and not without a context.
+      // Not in another job either, and never without a context.
       await harness.openSwap(swapSend(SEND_1, 1000));
       expect(await harness.renew(sendJob('s-1'), [leafOf(vector)], ...sdkJobs(vector))).toBe(REFUSED);
       expect(await harness.frost(CLAIM, ...sdkJobs(vector))).toBe(REFUSED);
@@ -518,33 +528,59 @@ describe('a replayed hash', () => {
     },
   );
 
-  it('signs no hash twice in one request, and none again next to hashes that are new', async () => {
+  it('builds and checks a repeated renewal anew: a hash it signed before is no pass for another context', async () => {
+    const harness = await start();
+    await honest(harness, REFUND);
+    const other = madeUpKey('the key of another leaf');
+    // The same hashes again, now with a context that does not hold: nothing is signed for having been signed before.
+    expect(await harness.renew(CLAIM, [leafOf(REFUND, LEAF, { verifyingKey: other })], ...sdkJobs(REFUND))).toBe(
+      REFUSED,
+    );
+    expect(await harness.renew(CLAIM, [leafOf(REFUND, LEAF, { kind: 'node' })], ...sdkJobs(REFUND))).toBe(REFUSED);
+    expect(await harness.renew(CLAIM, [leafOf(ZERO)], ...sdkJobs(REFUND))).toBe(REFUSED);
+    expect(await harness.frost(CLAIM, ...sdkJobs(REFUND))).toBe(REFUSED);
+    expect(harness.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(1);
+    // And refused requests count for nothing: four repeats are left.
+    for (let attempt = 2; attempt <= 5; attempt++) await honest(harness, REFUND);
+    expect(await harness.renew(CLAIM, [leafOf(REFUND)], ...sdkJobs(REFUND))).toBe(REFUSED);
+    await harness.session.disconnect();
+  });
+
+  it('signs no hash twice in one request, and counts every hash by itself', async () => {
     const harness = await start();
     const [first, second, ...rest] = sdkJobs(REFUND);
     expect(await harness.renew(CLAIM, [leafOf(REFUND)], first, first)).toBe(REFUSED);
     expect(harness.signers.sparkSigner.signFrost).not.toHaveBeenCalled();
-    // A part of the renewal is signed; a later request that repeats it next to the rest is refused as a whole.
-    expect(await harness.renew(CLAIM, [leafOf(REFUND)], first)).toBe('signed');
+    // One hash of the renewal is asked for five times; a request that names it once more is refused as a whole.
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      expect(await harness.renew(CLAIM, [leafOf(REFUND)], first)).toBe('signed');
+    }
     expect(await harness.renew(CLAIM, [leafOf(REFUND)], first, second, ...rest)).toBe(REFUSED);
+    // Also where it is not the first hash of the request: the bound holds for every hash, not for the request.
+    expect(await harness.renew(CLAIM, [leafOf(REFUND)], second, ...rest, first)).toBe(REFUSED);
     expect(await harness.renew(CLAIM, [leafOf(REFUND)], second, ...rest)).toBe('signed');
-    expect(signedHashes(harness)).toEqual(REFUND.jobs.map((item) => item.sighash));
+    expect(signedHashes(harness).slice(5)).toEqual(REFUND.jobs.slice(1).map((item) => item.sighash));
     await harness.session.disconnect();
   });
 
-  it('counts a hash as signed from the moment its signer is asked: also when the signer fails or the answer is lost', async () => {
+  it('counts a hash from the moment its signer is asked: also when the signer fails, and over a failed round', async () => {
     const failed = await start();
-    failed.signers.sparkSigner.signFrost.mockRejectedValueOnce(new Error('the signer failed'));
-    expect(await failed.renew(CLAIM, [leafOf(ZERO)], ...sdkJobs(ZERO))).toBe('refused: invalid-request');
+    failed.signers.sparkSigner.signFrost.mockRejectedValue(new Error('the signer failed'));
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      expect(await failed.renew(CLAIM, [leafOf(ZERO)], ...sdkJobs(ZERO))).toBe('refused: invalid-request');
+    }
     expect(await failed.renew(CLAIM, [leafOf(ZERO)], ...sdkJobs(ZERO))).toBe(REFUSED);
-    expect(failed.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(1);
+    expect(failed.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(5);
     await failed.session.disconnect();
 
-    // A round that fails announces the session again and keeps the signer: what it signed stays signed.
+    // A round that fails announces the session again and keeps the signer: what it signed stays counted.
     const again = await start();
-    await honest(again, ZERO);
-    await again.failRound();
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await honest(again, ZERO);
+      await again.failRound();
+    }
     expect(await again.renew(CLAIM, [leafOf(ZERO)], ...sdkJobs(ZERO))).toBe(REFUSED);
-    expect(again.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(1);
+    expect(again.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(5);
     await again.session.disconnect();
   });
 
@@ -764,8 +800,11 @@ describe('with the signer of the real SDK 0.28.3', () => {
     const shares = (calls[calls.length - 1][1] as { answer: Record<string, unknown>[] }).answer;
     expect(shares).toHaveLength(4);
     for (const share of shares) expect(Object.keys(share).sort()).toEqual(['commitment', 'signatureShare']);
-    // Once.
-    expect(await harness.renew(CLAIM, [leafOf(ZERO, REAL_LEAF)], ...jobs)).toBe(REFUSED);
+    // A repeat gets shares of fresh nonces: no commitment of the signer comes twice.
+    expect(await harness.renew(CLAIM, [leafOf(ZERO, REAL_LEAF)], ...jobs)).toBe('signed');
+    const repeated = (calls[calls.length - 1][1] as { answer: Record<string, unknown>[] }).answer;
+    const commitments = [...shares, ...repeated].map((share) => JSON.stringify(share.commitment));
+    expect(new Set(commitments).size).toBe(8);
     await harness.session.disconnect();
   });
 });

@@ -79,7 +79,7 @@ export type SparkSighashMismatch =
   | 'renew-kind'
   /** A FROST job of a renewal is no hash of a transaction the device built for that renewal. */
   | 'renew-hash'
-  /** A hash of a renewal the device has signed before: each is signed once. */
+  /** A hash of a renewal the device's signer has signed as often as it may (`SPARK_RENEWAL_MAX_SIGNATURES`). */
   | 'renew-replay';
 
 /** The device cannot rebuild what it is asked to sign for; nothing was signed. */
