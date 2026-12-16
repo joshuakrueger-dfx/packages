@@ -36,6 +36,12 @@ flag that makes any method or an unmarked `signFrost` a renewal, a session that 
 the device does not know or in a receive, and a zero renewal with a direct refund, with refunds on the leaf's old node
 transaction, at the leaf's own refund step, or with node transactions at the initial timelock.
 
+`tools/mutations-h.json` lists the variants of the held leaf rule (H01 to H12; README of the wallet, "Held leaf rule"):
+a leaf signed away that never leaves the set, every leaf removed with it, a leaf removed by its node id or by its key
+id only, the old rule that kept it as given away, the package's leaves removed before the signer signs, right after it
+signed, or when the package ran out, never in a send or never for a leaf swap, removed before the swap's signer is
+called, and a held leaf whose claim is not compared.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
@@ -46,11 +52,13 @@ node tools/mutate.mjs tools/mutations-r.json
 node tools/mutate.mjs tools/mutations-d.json
 node tools/mutate.mjs tools/mutations-p.json
 node tools/mutate.mjs tools/mutations-z.json
+node tools/mutate.mjs tools/mutations-h.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10` and `killed 10 / 10`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
+Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10` and `killed 12 / 12`,
+exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.
