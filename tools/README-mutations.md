@@ -30,6 +30,12 @@ wallet, "Receiving"): an unbounded receive, the bound off by one either way or a
 one taken after the signer answers or only for an answer with a payment hash, one that a refused request uses up, one
 that every request of the receive job uses up, and one count for all receives instead of one per receive.
 
+`tools/mutations-z.json` lists the variants of the renewal in a send before its confirmation and of the zero renewal's
+live vectors (Z01 to Z10; README of the wallet, "Renewal rule"): a renewal held to the user's confirmation again, a
+flag that makes any method or an unmarked `signFrost` a renewal, a session that never marks one, a renewal in a send
+the device does not know or in a receive, and a zero renewal with a direct refund, with refunds on the leaf's old node
+transaction, at the leaf's own refund step, or with node transactions at the initial timelock.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
@@ -39,11 +45,12 @@ node tools/mutate.mjs tools/mutations-b.json
 node tools/mutate.mjs tools/mutations-r.json
 node tools/mutate.mjs tools/mutations-d.json
 node tools/mutate.mjs tools/mutations-p.json
+node tools/mutate.mjs tools/mutations-z.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16` and `killed 10 / 10`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
+Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10` and `killed 10 / 10`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.
