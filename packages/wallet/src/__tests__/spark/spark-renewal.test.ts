@@ -296,6 +296,59 @@ describe('buildSparkRenewal: what it refuses', () => {
     expect(refused(ZERO, { nodeTx: `0300000001${'11'.repeat(36)}00000000000000000000` })).toBe('transaction');
   });
 
+  /** `tx` with a second input after its first one: the same transaction's output 1. */
+  function withSecondInput(tx: string): string {
+    const raw = Buffer.from(tx, 'hex');
+    const second = Buffer.from(raw.subarray(5, 46));
+    second.writeUInt32LE(1, 32);
+    return Buffer.concat([raw.subarray(0, 4), Buffer.of(2), raw.subarray(5, 46), second, raw.subarray(46)]).toString(
+      'hex',
+    );
+  }
+
+  /** `tx` with one output per key, each worth what its output 0 is worth and paying the taproot script of the key. */
+  function withOutputs(tx: string, keys: string[]): string {
+    const raw = Buffer.from(tx, 'hex');
+    const value = raw.subarray(47, 55);
+    const outputs = keys.map((key) => Buffer.concat([value, Buffer.of(34), Buffer.from(taproot(key), 'hex')]));
+    return Buffer.concat([
+      raw.subarray(0, 46),
+      Buffer.of(keys.length),
+      ...outputs,
+      raw.subarray(raw.length - 4),
+    ]).toString('hex');
+  }
+
+  it('builds nothing from a leaf transaction with a second input, or whose output 0 is not the leaf, whatever else it pays', () => {
+    const other = madeUpKey('another leaf');
+    // The helpers change only what they name.
+    const twice = parseSparkTx(bytes(withSecondInput(REFUND.nodeTx)));
+    expect(twice.inputs.map((input) => input.vout)).toEqual([0, 1]);
+    expect(hex(twice.outputs[0].script)).toBe(taproot(REFUND.verifyingKey));
+    const paid = parseSparkTx(bytes(withOutputs(REFUND.nodeTx, [other, REFUND.verifyingKey])));
+    expect(paid.inputs).toEqual(parseSparkTx(bytes(REFUND.nodeTx)).inputs);
+    expect(paid.outputs.map((output) => [hex(output.script), output.value])).toEqual([
+      [taproot(other), BigInt(REFUND.value)],
+      [taproot(REFUND.verifyingKey), BigInt(REFUND.value)],
+    ]);
+    for (const vector of [REFUND, NODE, ZERO, DECREMENT]) {
+      // A second input next to the leaf's own: refused, though output 0 pays the leaf.
+      expect(refused(vector, { nodeTx: withSecondInput(vector.nodeTx) })).toBe('transaction');
+      expect(refused(vector, { directTx: withSecondInput(vector.directTx as string) })).toBe('transaction');
+      // Output 0 pays another key and output 1 the leaf's: output 0 is the one a renewal spends.
+      expect(refused(vector, { nodeTx: withOutputs(vector.nodeTx, [other, vector.verifyingKey]) })).toBe('leaf-script');
+      expect(refused(vector, { directTx: withOutputs(vector.directTx as string, [other, vector.verifyingKey]) })).toBe(
+        'leaf-script',
+      );
+    }
+    for (const vector of [REFUND, NODE]) {
+      expect(refused(vector, { parentNodeTx: withSecondInput(vector.parentNodeTx) })).toBe('transaction');
+      expect(refused(vector, { parentNodeTx: withOutputs(vector.parentNodeTx, [other, vector.verifyingKey]) })).toBe(
+        'leaf-script',
+      );
+    }
+  });
+
   it('builds nothing on a parent that is not the parent of the leaf, or not the leaf own output', () => {
     const other = madeUpKey('another leaf');
     for (const vector of [REFUND, NODE]) {

@@ -10,7 +10,8 @@
  * `spark-renewal.test.ts`.
  */
 import fixture from '../fixtures/spark-renewal-vectors.json';
-import { SPARK_MAX_RENEWED_SIGHASHES } from '../../index';
+import type { WalletSparkRenewLeaf } from '@dfx.swiss/core';
+import { buildSparkRenewal, SPARK_MAX_RENEWED_SIGHASHES } from '../../index';
 import { apiError, bytesOf, frostJob, katKeys, transferLeaf } from './fake-signers';
 import {
   CLAIM,
@@ -142,6 +143,27 @@ describe('renewal rule: which requests are renewals', () => {
     expect(harness.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(2);
     await harness.session.disconnect();
   });
+
+  it('refuses a renewal when its own signer answers no key of the leaf: the refunds then pay no key in its place', async () => {
+    const harness = await start();
+    // What a dishonest sync service would ask for: the renewal with refunds to the leaf's verifying key, a key the
+    // operators hold a share of, in place of the wallet's own key.
+    const toVerifyingKey = buildSparkRenewal(
+      leafOf(REFUND) as unknown as WalletSparkRenewLeaf,
+      Uint8Array.from(Buffer.from(REFUND.verifyingKey, 'hex')),
+    ).map((item) =>
+      frostJob('leaf-r', { sighash: Array.from(item.sighash), verifyingKey: bytes(REFUND.verifyingKey) }),
+    );
+    for (const answer of [null, {}, { bytes: 'no bytes' }, { bytes: [] }]) {
+      harness.signers.sparkSigner.getPublicKeyForLeaf.mockImplementation(async () => answer);
+      expect(await harness.renew(CLAIM, [leafOf(REFUND)], ...toVerifyingKey)).toBe(REFUSED);
+      expect(await renewal(harness, REFUND)).toBe(REFUSED);
+    }
+    expect(harness.signers.sparkSigner.signFrost).not.toHaveBeenCalled();
+    harness.signers.sparkSigner.getPublicKeyForLeaf.mockImplementation(async () => bytesOf(REFUND.ownKey));
+    expect(await renewal(harness, REFUND)).toBe('signed');
+    await harness.session.disconnect();
+  });
 });
 
 describe('renewal rule: each hash once, for one signer', () => {
@@ -184,7 +206,10 @@ describe('renewal rule: each hash once, for one signer', () => {
     const rounds = Math.ceil(SPARK_MAX_RENEWED_SIGHASHES / (perRequest * 3));
     for (let round = 0; round < rounds; round++) expect(await request(round)).toBe('signed');
     expect(rounds * perRequest * 3).toBeGreaterThan(SPARK_MAX_RENEWED_SIGHASHES);
-    // The newest are remembered, the very first has been dropped.
+    // The newest are remembered, back to the oldest of the last 4096: the first leaf whose hashes are all still
+    // remembered is refused. The very first has been dropped.
+    const dropped = rounds * perRequest * 3 - SPARK_MAX_RENEWED_SIGHASHES;
+    expect(await renewal(harness, DECREMENT, CLAIM, `leaf-0-${Math.ceil(dropped / 3)}`)).toBe(REFUSED);
     expect(await request(rounds - 1)).toBe(REFUSED);
     expect(await renewal(harness, DECREMENT, CLAIM, `leaf-${rounds - 1}-47`)).toBe(REFUSED);
     expect(await renewal(harness, DECREMENT, CLAIM, 'leaf-0-0')).toBe('signed');
