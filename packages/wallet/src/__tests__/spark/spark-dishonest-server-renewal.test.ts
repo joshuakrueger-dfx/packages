@@ -645,6 +645,23 @@ describe('a renew context on a job that is a payment', () => {
     await harness.session.disconnect();
   });
 
+  it('signs no hash of a claim under a renew context: a hash the device expects is signed only as what it is, once', async () => {
+    const harness = await startSession();
+    // The sync prepares the claim of leaf-c: the device now expects the FROST hash of its refund to the wallet.
+    expect(await harness.claim(CLAIM, ['leaf-c'])).toBe('signed');
+    const CLAIMED = refundJob('claim', 'leaf-c');
+    // Labelled as a renewal, of another leaf or of the claimed leaf itself, it is no hash of a renewal.
+    expect(await harness.renew(CLAIM, [leafOf(REFUND)], CLAIMED)).toBe(REFUSED);
+    expect(await harness.renew(CLAIM, [leafOf(ZERO, 'leaf-c')], CLAIMED)).toBe(REFUSED);
+    expect(harness.signers.sparkSigner.signFrost).not.toHaveBeenCalled();
+    // As what it is, it is signed once, and then neither as itself nor as a renewal.
+    expect(await harness.frost(CLAIM, CLAIMED)).toBe('signed');
+    expect(await harness.frost(CLAIM, CLAIMED)).toBe(REFUSED);
+    expect(await harness.renew(CLAIM, [leafOf(REFUND)], CLAIMED)).toBe(REFUSED);
+    expect(harness.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(1);
+    await harness.session.disconnect();
+  });
+
   it('answers no transfer and no claim that carries a renew context', async () => {
     const harness = await start();
     await harness.openSwap(swapSend(SEND_1, 1000));
