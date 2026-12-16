@@ -42,6 +42,13 @@ id only, the old rule that kept it as given away, the package's leaves removed b
 signed, or when the package ran out, never in a send or never for a leaf swap, removed before the swap's signer is
 called, and a held leaf whose claim is not compared.
 
+`tools/mutations-t.json` lists the variants of what a transfer binds (T01 to T14; README of the wallet, "Sending" and
+"FROST rule"): a fee to a Spark address checked for Lightning instead, a fee of one sat or any fee allowed, the fee
+rule only before a leaf swap or only for the package, or named after the maximum; and for the leaves of a transfer, a
+node id that is never compared with the id its key is derived from, compared with the id of the new leaf or the key
+id with itself, one bound leaf taken as enough, two missing ids taken as the same id, the check only in a leaf swap or
+only in the package of a send, and a swap refused for it only after it used up the confirmation.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
@@ -53,12 +60,13 @@ node tools/mutate.mjs tools/mutations-d.json
 node tools/mutate.mjs tools/mutations-p.json
 node tools/mutate.mjs tools/mutations-z.json
 node tools/mutate.mjs tools/mutations-h.json
+node tools/mutate.mjs tools/mutations-t.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10` and `killed 12 / 12`,
+Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10`, `killed 12 / 12` and `killed 14 / 14`,
 exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.
