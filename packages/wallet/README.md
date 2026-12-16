@@ -368,7 +368,9 @@ seed, and only as ciphertext (section "Imported seeds").
   A send that failed on the way carries wallet-api's `errorCode`: `sign-context`, `package-value`, `swap-cap`,
   `swap-not-minimal`, `swap-changed`, `swap-incomplete` or `swap-interrupted`
   (`WalletSparkSendSwapErrorCode`, `sparkSendSwapError(send)` of `@dfx.swiss/core`); `send()` answers it as
-  `{ outcome: 'failed', mayPayAgain: true }`. The wallet state carries `claim-sign-context` while a claim had no leaf
+  `{ outcome: 'failed', mayPayAgain: true }`. With `swap-interrupted` the outcome of the swap is unknown and the
+  payment was not sent; what the swap moved comes back with a later sync and is claimed in the same session ([Held
+  leaf rule](#held-leaf-rule)). The wallet state carries `claim-sign-context` while a claim had no leaf
   data to hand over (`sparkStateSignError(state)`).
 - **The cap of a swap and what it costs (owner decision of 2026-12-15: the cap stays at 1 000 000 sats, with the
   minimal-set rule):** a swap gives away whole leaves, and no leaf the payment does not need. So **a wallet whose
@@ -1070,17 +1072,25 @@ held. What the device does know is what passed through its own signer since `con
 | The signer answered                                                         | The device knows                                                              | A claim that names the leaf                                                                    |
 | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | a `prepareClaim` (by `nodeId` of each leaf)                                 | the wallet holds the leaf since then                                          | is answered only when it is that claim again: the same transfer id, key ciphertext and sender signature for the leaf (the SDK repeats a claim that did not go through); refused otherwise |
-| a `prepareTransfer`: the package of a confirmed send, or a leaf swap (by `nodeId` and by `signingKey.derivedFrom`) | the device gave the leaf away, but not whether that transfer went through: the wallet may hold it still | is refused                                                                                     |
+| a `prepareTransfer` of a confirmed send that went out: its package, once wallet-api took the signature (or the answer was lost), or a leaf swap (by `nodeId` and by `signingKey.derivedFrom`) | the device gave the leaf away: the wallet holds it no longer, and the leaf leaves the set | is answered like the claim of any leaf that comes in                                          |
 
-A request that names one leaf twice with different bytes is refused as well. A leaf counts from the moment the signer
-answered, so a request the device refused or its signer failed teaches nothing.
+The set holds only the leaves the wallet holds: a leaf leaves it when the device signed it away, and only the leaves of
+that transfer leave it. A package that wallet-api did not take (it ran out, its answer was too large, or the account
+asks for the passkey first) went nowhere, and its leaves stay held. A request that names one leaf twice with different
+bytes is refused as well. A leaf counts from the moment the signer answered, so a request the device refused or its
+signer failed teaches nothing.
+
+**A leaf that comes back.** A leaf the device signed away can come back to the wallet in the same session: a leaf swap
+an operator outage interrupted, which the service provider hands back, or a payment back from another wallet. It comes
+with a new transfer, and its claim is prepared at once (owner decision of 2026-12-16); until then the sats of such a
+leaf stayed unclaimed until the wallet was opened again.
 
 **Its limits.** The memory lasts for one `connect` (a pause and a failed round keep it; `SPARK_MAX_HELD_LEAVES`, 8192,
 leaves, the one known longest is dropped first). A leaf the wallet held before this `connect` is not known, and for it
-the rule does not bind: there is no check of it that does not trust the server. What the forged claim yields then goes
-to the pinned operators only, encrypted to their keys (`checkSparkClaimRequest`), so it needs the operator threshold
-to be used. The rule can also refuse a real claim: a leaf the device gave away in this session and that comes back to
-the wallet in the same session is refused until the next `connect`; the transfer stays pending and is claimed then.
+the rule does not bind: there is no check of it that does not trust the server. Nor does it bind for a leaf whose
+transfer the device signed and the operators did not take: the device cannot tell that from a transfer that went
+through. What the forged claim yields then goes to the pinned operators only, encrypted to their keys
+(`checkSparkClaimRequest`), so it needs the operator threshold to be used.
 
 ### What the device signs
 

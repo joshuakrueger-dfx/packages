@@ -592,8 +592,9 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   private claims = new SparkClaimRule();
   /**
-   * The leaves the device knows the wallet to hold, from what its own signer answered since `connect`: no
-   * `prepareClaim` is answered for them (README "Held leaf rule"). They are knowledge about one wallet, so a new
+   * The leaves the device knows the wallet to hold, from what its own signer answered since `connect`: no other
+   * `prepareClaim` is answered for them, and a leaf leaves them when the device signed it away (README "Held leaf
+   * rule"). They are knowledge about one wallet, so a new
    * `connect` starts with none; a pause or a failed round keeps them.
    */
   private held = new SparkHeldLeafRule();
@@ -1143,7 +1144,6 @@ export class SparkDeviceSession implements SparkWalletSession {
           signed: encodeSparkJson(await signer.prepareTransfer(transfer)),
         };
         signedTransfer = true;
-        this.held.givenAway(transfer);
         // The device signed this package: the hashes of its refunds, which the device built itself, are the ones it
         // gives FROST shares for in the job of this send.
         this.packageSighashes.expect('send', row.id, expected);
@@ -1180,9 +1180,13 @@ export class SparkDeviceSession implements SparkWalletSession {
           // A lost answer: wallet-api may hold the signature. The send is never renewed now, only followed.
         }
         if (runOut) {
+          // Nothing went out: the wallet still holds the leaves of the package.
           row = await renew();
           continue;
         }
+        // The signed package went out (or may have): its leaves are no longer the wallet's (README "Held leaf rule"),
+        // so a leaf of it that comes back is claimed in this session.
+        this.held.givenAway(transfer);
         return await this.follow(row, options.followTimeoutMs, () => progress('following', row.id), true);
       }
     } catch (error) {
@@ -1718,8 +1722,8 @@ export class SparkDeviceSession implements SparkWalletSession {
       // A `prepareClaim` or `prepareTransfer` this device answered names the leaves of its job: the hashes the device
       // built for them are the only ones it signs FROST jobs for, in that job.
       this.sighashes.expect(request.job, request.jobRef, expected);
-      // And it tells the device which leaves the wallet holds: those a claim brought, and those of a transfer it
-      // signed, which may or may not have gone through.
+      // And it tells the device which leaves the wallet holds: those a claim brought, less those of a transfer of a
+      // confirmed send (a leaf swap) it signed.
       // The payment hash of a Lightning receive is made here, by this signer: the invoice of that receive is shown
       // only with one of these hashes.
       if (request.method === 'prepareLightningReceive') {

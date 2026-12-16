@@ -2,7 +2,8 @@
  * THE HELD LEAF RULE (README of this package, section "Held leaf rule"):
  *
  *   The device prepares no claim that names a leaf it knows the wallet to hold: a leaf of a claim its signer
- *   answered before (unless it is that same claim again), or a leaf of a transfer its signer signed.
+ *   answered before (unless it is that same claim again) that the device has not signed away since. A leaf of a
+ *   transfer of a confirmed send that went out is no longer held: when it comes back, its claim is prepared.
  *
  * `prepareClaim` hands the operators shares of "the key in the request minus the wallet's own key for the leaf id".
  * For a leaf the wallet holds, a forged claim would give that key away.
@@ -11,7 +12,7 @@
  */
 import { decideSignRequest, SPARK_MAX_HELD_LEAVES, SparkHeldLeafRule } from '../../index';
 import type { SparkSignContext } from '../../index';
-import { claimLeaf, claimRequest, katKeys, transferLeaf } from './fake-signers';
+import { apiError, claimLeaf, claimRequest, katKeys, transferLeaf } from './fake-signers';
 import {
   CLAIM,
   preparedSend,
@@ -85,43 +86,102 @@ describe('held leaf rule: a leaf of a claim the device answered', () => {
   });
 });
 
-describe('held leaf rule: a leaf of a transfer the device signed', () => {
-  it('prepares no claim for a leaf of the package of a send the user confirmed', async () => {
-    const harness = await startSession();
-    harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
-    await harness.openSend(
-      [preparedSend(SEND_1, [transferLeaf('leaf-p'), transferLeaf('node-q', 'key-q')])],
-      () => true,
-    );
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+describe('held leaf rule: a leaf the device signed away', () => {
+  /** The leaves the wallet holds before each case: two it gives away, one held under another key id, one it keeps. */
+  const HELD = ['leaf-p', 'node-q', 'key-q', 'leaf-k'];
+  const PACKAGE = [transferLeaf('leaf-p'), transferLeaf('node-q', 'key-q')];
 
-    // Whether the transfer went through the device cannot know: the wallet may hold these leaves still.
-    for (const job of [CLAIM, sendJob('s-1')]) {
-      expect(await harness.claim(job, ['leaf-p'], FORGED)).toBe(REFUSED);
-      // By the node id and by the id of the key the leaf is held under.
-      expect(await harness.claim(job, ['node-q'], FORGED)).toBe(REFUSED);
-      expect(await harness.claim(job, ['key-q'], FORGED)).toBe(REFUSED);
-    }
-    expect(harness.signers.sparkSigner.prepareClaim).not.toHaveBeenCalled();
-    expect(await harness.claim(CLAIM, ['leaf-other'], FORGED)).toBe('signed');
+  /** A session whose wallet holds {@link HELD}, claimed with the transfer {@link TRANSFER}. */
+  async function holding() {
+    const harness = await startSession();
+    expect(await harness.claim(CLAIM, HELD)).toBe('signed');
+    for (const id of HELD) expect(await harness.claim(CLAIM, [id], FORGED)).toBe(REFUSED);
+    return harness;
+  }
+
+  it('claims a leaf of the package of a confirmed send that comes back in the same session, and no other', async () => {
+    const harness = await holding();
+    await harness.openSend([preparedSend(SEND_1, PACKAGE)], () => true);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    expect(harness.api.sparkSignSend).toHaveBeenCalledTimes(1);
+
+    // The leaves went out with the package: a payment back from another wallet brings them with a new transfer, by
+    // the node id and by the id of the key the leaf was held under.
+    expect(await harness.claim(CLAIM, ['leaf-p'], NEXT)).toBe('signed');
+    expect(await harness.claim(CLAIM, ['node-q'], NEXT)).toBe('signed');
+    expect(await harness.claim(CLAIM, ['key-q'], NEXT)).toBe('signed');
+    // A leaf the package did not give away is still the wallet's: a claim of it with another transfer is forged.
+    expect(await harness.claim(CLAIM, ['leaf-k'], NEXT)).toBe(REFUSED);
+    expect(await harness.claim(CLAIM, ['leaf-k', 'leaf-p'], NEXT)).toBe(REFUSED);
+    // A leaf that came back is held again, with the claim that brought it back.
+    expect(await harness.claim(CLAIM, ['leaf-p'], FORGED)).toBe(REFUSED);
+    expect(await harness.claim(CLAIM, ['leaf-p'], NEXT)).toBe('signed');
     await harness.session.disconnect();
   });
 
-  it('prepares no claim for a leaf of a leaf swap it signed, and learns none from a transfer it did not sign', async () => {
-    const harness = await startSession();
+  it('removes the leaves of a package when wallet-api took its signature or the answer was lost, not before', async () => {
+    const harness = await holding();
+    // wallet-api has not answered yet: the package may still go nowhere.
+    let post: (value: unknown) => void = () => undefined;
+    harness.api.sparkSignSend.mockReturnValueOnce(new Promise((resolve) => (post = resolve)));
+    await harness.openSend([preparedSend(SEND_1, PACKAGE)], () => true);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    expect(await harness.claim(CLAIM, ['leaf-p'], FORGED)).toBe(REFUSED);
+    post(undefined);
+    expect(await harness.claim(CLAIM, ['leaf-p'], NEXT)).toBe('signed');
+
+    const lost = await holding();
+    lost.api.sparkSignSend.mockRejectedValueOnce(Object.assign(new Error('offline'), { statusCode: 0 }));
+    await lost.openSend([preparedSend(SEND_1, PACKAGE)], () => true);
+    expect(await lost.claim(CLAIM, ['node-q'], NEXT)).toBe('signed');
+    expect(await lost.claim(CLAIM, ['leaf-k'], NEXT)).toBe(REFUSED);
+    await harness.session.disconnect();
+    await lost.session.disconnect();
+  });
+
+  it.each([
+    ['ran out on its way', apiError('SparkRequestExpired', 410)],
+    ['was too large', apiError('SparkAnswerTooLarge', 413)],
+    ['came without the passkey the account asks for', apiError('PaymentConfirmationRequired', 403)],
+  ])('keeps the leaves of a package wallet-api did not take because it %s', async (_case, error) => {
+    const harness = await holding();
+    harness.api.sparkSignSend.mockRejectedValueOnce(error);
+    await harness.openSend([preparedSend(SEND_1, PACKAGE)], () => true);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    for (const id of HELD) expect(await harness.claim(CLAIM, [id], NEXT)).toBe(REFUSED);
+    await harness.session.disconnect();
+  });
+
+  it('keeps the leaves of a package its signer did not sign', async () => {
+    const harness = await holding();
+    harness.signers.sparkSigner.prepareTransfer.mockRejectedValueOnce(new Error('the signer failed'));
+    await harness.openSend([preparedSend(SEND_1, PACKAGE)], () => true);
+    expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
+    for (const id of HELD) expect(await harness.claim(CLAIM, [id], NEXT)).toBe(REFUSED);
+    await harness.session.disconnect();
+  });
+
+  it('claims a leaf of a leaf swap it signed that the service provider hands back, and keeps every other leaf', async () => {
+    const harness = await holding();
+    expect(await harness.claim(CLAIM, ['leaf-x'])).toBe('signed');
     // Two sends the user confirmed with their leaf swaps: a leaf swap is signed inside one, once.
     await harness.openSwap(swapSend(SEND_1, 1000));
     await harness.openSwap(swapSend(SEND_2, 2000));
     harness.signers.sparkSigner.prepareTransfer.mockRejectedValueOnce(new Error('the signer failed'));
     expect(await harness.transfer(sendJob('s-1'), [transferLeaf('leaf-x')])).toBe('refused: invalid-request');
-    const swapped = [transferLeaf('leaf-w'), transferLeaf('node-v', 'key-v')];
-    expect(await harness.transfer(sendJob('s-2'), swapped)).toBe('signed');
+    expect(await harness.transfer(sendJob('s-2'), PACKAGE)).toBe('signed');
 
-    expect(await harness.claim(CLAIM, ['leaf-w'], FORGED)).toBe(REFUSED);
-    expect(await harness.claim(CLAIM, ['node-v'], FORGED)).toBe(REFUSED);
-    expect(await harness.claim(CLAIM, ['key-v'], FORGED)).toBe(REFUSED);
-    expect(harness.signers.sparkSigner.prepareClaim).not.toHaveBeenCalled();
-    expect(await harness.claim(CLAIM, ['leaf-x'], FORGED)).toBe('signed');
+    // An operator outage interrupted the swap, and the service provider hands its leaves back with a new transfer,
+    // which the next send claims.
+    for (const job of [CLAIM, sendJob('s-2')]) {
+      expect(await harness.claim(job, ['leaf-p', 'node-q'], NEXT)).toBe('signed');
+      expect(await harness.claim(job, ['key-q'], NEXT)).toBe('signed');
+      // A dishonest server names a leaf the wallet still holds in the claim of the return, or on its own.
+      expect(await harness.claim(job, ['leaf-p', 'leaf-k'], NEXT)).toBe(REFUSED);
+      expect(await harness.claim(job, ['leaf-k'], NEXT)).toBe(REFUSED);
+      // The leaf of the swap its signer did not sign is still held as well.
+      expect(await harness.claim(job, ['leaf-x'], NEXT)).toBe(REFUSED);
+    }
     await harness.session.disconnect();
   });
 });
@@ -200,23 +260,30 @@ describe('held leaf rule: SparkHeldLeafRule', () => {
     expect(rule.allows(claim(TRANSFER, forgedLeaf('a'), claimLeaf('b'), claimLeaf('a')))).toBe(false);
   });
 
-  it('knows the leaves of a signed transfer by node id and by the key they are held under, whatever claims them', () => {
+  it('forgets the leaves of a signed transfer by node id and by the key they are held under, and only those', () => {
     const rule = new SparkHeldLeafRule();
+    const held = ['a', 'node', 'key', 'bare', 'kept', 'a-new'];
+    rule.claimed(claim(TRANSFER, ...held.map(claimLeaf)));
+    expect(rule.size).toBe(6);
     rule.givenAway({ leaves: [transferLeaf('a'), transferLeaf('node', 'key'), { nodeId: { id: 'bare' } }] });
-    expect(rule.size).toBe(4);
+    expect(rule.size).toBe(2);
     for (const id of ['a', 'node', 'key', 'bare']) {
-      expect(rule.allows(claim(TRANSFER, claimLeaf(id)))).toBe(false);
-      expect(rule.allows(claim(TRANSFER, claimLeaf('x'), claimLeaf(id)))).toBe(false);
+      // A return comes with a new transfer, alone or next to a leaf that comes in.
+      expect(rule.allows(claim(NEXT, claimLeaf(id)))).toBe(true);
+      expect(rule.allows(claim(NEXT, claimLeaf('x'), claimLeaf(id)))).toBe(true);
+      expect(rule.allows(claim(NEXT, claimLeaf(id), claimLeaf('kept')))).toBe(false);
     }
-    expect(rule.allows(claim(TRANSFER, claimLeaf('a-new')))).toBe(true);
-    // A leaf that was claimed and then given away stays refused, also for the claim that brought it.
-    rule.claimed(claim(TRANSFER, claimLeaf('c')));
-    rule.givenAway({ leaves: [transferLeaf('c')] });
-    expect(rule.allows(claim(TRANSFER, claimLeaf('c')))).toBe(false);
-    // A leaf that was given away and comes back with a claim the signer answered is held with that claim.
+    // The leaf `a-new` (the id of the leaf the receiver gets) is no leaf the transfer gave away.
+    expect(rule.allows(claim(NEXT, claimLeaf('a-new')))).toBe(false);
+    expect(rule.allows(claim(NEXT, claimLeaf('kept')))).toBe(false);
+    // Giving away a leaf the rule does not know changes nothing.
+    rule.givenAway({ leaves: [transferLeaf('unknown')] });
+    expect(rule.size).toBe(2);
+    // A leaf that comes back with a claim the signer answered is held with that claim.
     rule.claimed(claim(NEXT, claimLeaf('a')));
     expect(rule.allows(claim(NEXT, claimLeaf('a')))).toBe(true);
     expect(rule.allows(claim(TRANSFER, claimLeaf('a')))).toBe(false);
+    expect(rule.size).toBe(3);
   });
 
   it('reads nothing from a request that is none', () => {
@@ -243,7 +310,7 @@ describe('held leaf rule: SparkHeldLeafRule', () => {
     expect(rule.allows(claim(FORGED, claimLeaf('leaf-0')))).toBe(false);
     // Known again: the first leaf is the newest now, so the second one goes when one more comes.
     rule.claimed(claim(TRANSFER, claimLeaf('leaf-0')));
-    rule.givenAway({ leaves: [{ nodeId: { id: 'one-more' } }] });
+    rule.claimed(claim(TRANSFER, claimLeaf('one-more')));
     expect(rule.size).toBe(SPARK_MAX_HELD_LEAVES);
     expect(rule.allows(claim(FORGED, claimLeaf('leaf-0')))).toBe(false);
     expect(rule.allows(claim(FORGED, claimLeaf('leaf-1')))).toBe(true);

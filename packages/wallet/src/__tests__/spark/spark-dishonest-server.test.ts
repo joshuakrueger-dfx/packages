@@ -271,22 +271,27 @@ describe('a forged claim', () => {
     await harness.session.disconnect();
   });
 
-  it('prepares none for a leaf of a package or of a leaf swap the device signed', async () => {
+  it('prepares none for a leaf the wallet still holds while a leaf swap and a package of the send are signed', async () => {
     const harness = await startSession();
+    expect(await harness.claim(CLAIM, ['leaf-w', 'leaf-p', 'leaf-k'])).toBe('signed');
     harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
-    // A send the user confirmed with its leaf swap: the device signs the swap, then the package that follows it.
+    // A send the user confirmed with its leaf swap: the device signs the swap, then the package that follows it,
+    // whose signature wallet-api has not taken yet.
     await harness.openSwap(swapSend(SEND_1, 1000));
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
     await harness.packageAfterSwap(
       preparedSend(SEND_1, [transferLeaf('leaf-p')], { swap: { sats: 1000, confirmedAt: SWAP_CONFIRMED_AT } }),
     );
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
-    // Whether those transfers went through is the server's word: the wallet may hold the leaves still.
-    for (const leaf of ['leaf-p', 'leaf-w']) {
+    // The leaf the send keeps, and the leaf of the package that has not gone out: the wallet holds both.
+    for (const leaf of ['leaf-k', 'leaf-p']) {
       expect(await harness.claim(CLAIM, [leaf], FORGED_TRANSFER)).toBe(REFUSED);
       expect(await harness.claim(JOB, [leaf], FORGED_TRANSFER)).toBe(REFUSED);
+      expect(await harness.claim(JOB, ['leaf-w', leaf], FORGED_TRANSFER)).toBe(REFUSED);
     }
-    expect(harness.signers.sparkSigner.prepareClaim).not.toHaveBeenCalled();
+    expect(harness.signers.sparkSigner.prepareClaim).toHaveBeenCalledTimes(1);
+    // The leaf of the signed swap went to the service provider: a return of it is claimed (README "Held leaf rule").
+    expect(await harness.claim(JOB, ['leaf-w'], FORGED_TRANSFER)).toBe('signed');
     await harness.session.disconnect();
   });
 
