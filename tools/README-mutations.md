@@ -25,6 +25,11 @@ without the vout and the reverse, a direct transaction that spends the node tran
 either way, taken also at or below 955 sats or not at all, a value of at most instead of exactly the twin's, the check
 only in some of send, swap and claim or in none, and a renewal that skips it, or skips it for a decrement.
 
+`tools/mutations-p.json` lists the variants of the bound of the preimages of a receive (P01 to P10; README of the
+wallet, "Receiving"): an unbounded receive, the bound off by one either way or a large one, a count that never grows,
+one taken after the signer answers or only for an answer with a payment hash, one that a refused request uses up, one
+that every request of the receive job uses up, and one count for all receives instead of one per receive.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
@@ -33,11 +38,12 @@ From the root of the repository, after `npm ci`:
 node tools/mutate.mjs tools/mutations-b.json
 node tools/mutate.mjs tools/mutations-r.json
 node tools/mutate.mjs tools/mutations-d.json
+node tools/mutate.mjs tools/mutations-p.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, `killed 8 / 8` and `killed 16 / 16`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
+Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16` and `killed 10 / 10`, exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.
