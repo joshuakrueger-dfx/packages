@@ -34,3 +34,18 @@ export function sparkTransferLeafIds(request: unknown): string[] {
     .map((leaf) => idOf((leaf as { signingKey?: { derivedFrom?: unknown } | null } | null)?.signingKey?.derivedFrom))
     .filter((id): id is string => id !== undefined);
 }
+
+/**
+ * Whether every leaf of a `prepareTransfer` request is held under the key derived from its own node id: `nodeId` and
+ * `signingKey.derivedFrom` name the same id. The device checks the value and the refunds of a leaf by
+ * `signingKey.derivedFrom` ({@link sparkTransferLeafIds}), while the signer tweaks the key of the leaf `nodeId` away;
+ * a leaf whose two ids differ would give away another leaf than the one the device checked. SDK 0.28.3 sends and swaps
+ * only leaves held under the key of their own node id (`leaves_to_send` and `with_node_id_keys`, `crates/spark`).
+ */
+export function sparkTransferLeafKeysBound(request: unknown): boolean {
+  return leavesOf(request).every((leaf) => {
+    const item = leaf as { nodeId?: unknown; signingKey?: { derivedFrom?: unknown } | null } | null;
+    const derivedFrom = idOf(item?.signingKey?.derivedFrom);
+    return derivedFrom !== undefined && idOf(item?.nodeId) === derivedFrom;
+  });
+}

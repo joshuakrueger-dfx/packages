@@ -303,7 +303,7 @@ describe('checkSparkSend pins the operators of the transfer the device signs its
       status: 'prepared',
       expiresAt: new Date(NOW + 60_000).toISOString(),
       amountSat: 1000,
-      feeSat: 5,
+      feeSat: 0,
       package: {
         type: 'transfer',
         prepareTransfer: {
@@ -313,7 +313,7 @@ describe('checkSparkSend pins the operators of the transfer the device signs its
           ...request(change),
         },
         amountSat: 1000,
-        feeSat: 5,
+        feeSat: 0,
         target: { type: 'spark', address: RECEIVER.address },
       },
     };

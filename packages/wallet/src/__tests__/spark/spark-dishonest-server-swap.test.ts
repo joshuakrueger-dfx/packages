@@ -16,9 +16,12 @@ import { secp256k1 } from '@noble/curves/secp256k1';
 import { randomBytes } from 'node:crypto';
 import type { WalletSparkSend } from '@dfx.swiss/core';
 import fixture from '../fixtures/spark-refund-vectors.json';
+import { decodeBolt11 } from '../../spark/device/bolt11';
 import { SparkSdkLoader } from '../../spark/loader';
+import { BOLT11_DONATION } from './bolt11-vectors';
 import { apiError, frostJob, leafData, OPERATOR_RECIPIENTS, OPERATOR_THRESHOLD, transferLeaf } from './fake-signers';
 import {
+  asLightning,
   CLAIM,
   flush,
   preparedSend,
@@ -101,7 +104,7 @@ describe('a swap without a confirmation', () => {
     );
     // The user sees amount, fee and what the swap hands to the service provider.
     expect(confirm.mock.calls.map(([prepared]) => prepared)).toEqual([
-      expect.objectContaining({ amountSat: 1000, feeSat: 5, totalSat: 1005, swapSats: 1000 }),
+      expect.objectContaining({ amountSat: 1005, feeSat: 0, totalSat: 1005, swapSats: 1000 }),
     ]);
     expect(await swapOf(harness, [1000])).toBe(REFUSED);
     expect(harness.api.sparkConfirmSend).not.toHaveBeenCalled();
@@ -144,7 +147,7 @@ describe('a swap without a confirmation', () => {
     // A package for the send is still shown and confirmed like any package, and signed after the yes.
     await harness.packageAfterSwap(packageAfter(1000));
     expect(confirm.mock.calls.map(([prepared]) => prepared)).toEqual([
-      expect.objectContaining({ amountSat: 1000, feeSat: 5, swapSats: null }),
+      expect.objectContaining({ amountSat: 1005, feeSat: 0, swapSats: null }),
     ]);
     expect(signedTransfers(harness)).toEqual([['leaf-p']]);
     // And that yes, given to a package, allows no swap either.
@@ -295,38 +298,64 @@ describe('a second swap for one confirmation', () => {
 
 describe('a package after the swap with another amount or fee', () => {
   it.each([
-    ['a fee one sat higher', { feeSat: 6 }],
-    ['a fee one sat lower', { feeSat: 4 }],
-    ['no fee', { feeSat: 0 }],
-    ['ten times the fee', { feeSat: 50 }],
+    ['a fee of one sat to the Spark address', { feeSat: 1 }],
+    ['a fee of 50 000 sats to the Spark address', { feeSat: 50_000 }],
   ])('signs no package with %s, and does not ask the user a second time', async (_label, shape) => {
+    // Every leaf of a transfer to a Spark address goes to the receiver: a fee would be more money for the receiver.
     const harness = await startSession();
     const { confirm, ended } = await harness.openSwap(swapSend(SEND_1, 1000));
     expect(await swapOf(harness, [1000])).toBe('signed');
     await harness.packageAfterSwap(packageAfter(1000, shape));
-    expect(ended.error).toMatchObject({
-      code: 'spark-swap-changed',
-      confirmedAmountSat: 1000,
-      confirmedFeeSat: 5,
-      amountSat: 1000,
-      feeSat: shape.feeSat,
-    });
+    expect(ended.error).toMatchObject({ code: 'spark-send-mismatch', mismatch: 'fee' });
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
     expect(signedTransfers(harness)).toEqual([['leaf-w-0']]);
     expect(harness.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'policy' }, 'tok');
-    // Nothing of the send is signed any more: not the refunds of that package, not a claim, not another swap.
-    const total = 1000 + shape.feeSat;
+    const total = 1005 + shape.feeSat;
     expect(await harness.frost(JOB, refundJob('send', 'leaf-p', { value: total }))).toBe(REFUSED);
     expect(await harness.claim(JOB, ['leaf-c'])).toBe(REFUSED);
-    expect(await swapOf(harness, [1000], 'leaf-x')).toBe(REFUSED);
     await harness.session.disconnect();
   });
 
   it.each([
-    ['a higher amount', 1001],
-    ['a lower amount', 999],
-    ['the value of the swap as its amount', 995],
+    ['a fee one sat higher', { feeSat: 6 }],
+    ['a fee one sat lower', { feeSat: 4 }],
+    ['no fee', { feeSat: 0 }],
+    ['ten times the fee', { feeSat: 50 }],
+  ])(
+    'signs no package of a Lightning payment with %s, and does not ask the user a second time',
+    async (_label, shape) => {
+      // An amount-less invoice of 1000 sats with a fee of 5, which the service provider takes.
+      const lightning = { ...SEND_1, amountSat: 1000, receiverPublicKey: SSP };
+      const harness = await startSession();
+      const { confirm, ended } = await harness.openSwap(asLightning(swapSend({ ...lightning, feeSat: 5 }, 1000)));
+      expect(await swapOf(harness, [1000])).toBe('signed');
+      await harness.packageAfterSwap(asLightning(packageAfter(1000, { ...lightning, ...shape })));
+      expect(ended.error).toMatchObject({
+        code: 'spark-swap-changed',
+        confirmedAmountSat: 1000,
+        confirmedFeeSat: 5,
+        amountSat: 1000,
+        feeSat: shape.feeSat,
+      });
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
+      expect(signedTransfers(harness)).toEqual([['leaf-w-0']]);
+      expect(harness.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'policy' }, 'tok');
+      // Nothing of the send is signed any more: not the refunds of that package, not a claim, not another swap.
+      const total = 1000 + shape.feeSat;
+      const paymentHash = decodeBolt11(BOLT11_DONATION).paymentHash;
+      expect(await harness.frost(JOB, refundJob('send', 'leaf-p', { value: total, paymentHash }))).toBe(REFUSED);
+      expect(await harness.claim(JOB, ['leaf-c'])).toBe(REFUSED);
+      expect(await swapOf(harness, [1000], 'leaf-x')).toBe(REFUSED);
+      await harness.session.disconnect();
+    },
+  );
+
+  it.each([
+    ['a higher amount', 1006],
+    ['a lower amount', 1004],
+    ['the value of the swap as its amount', 1000],
   ])('signs no package with %s', async (_label, amountSat) => {
     const harness = await startSession();
     const { confirm, ended } = await harness.openSwap(swapSend(SEND_1, 1000));
@@ -429,7 +458,7 @@ describe('the confirmation replayed', () => {
     harness.api.sparkSend.mockResolvedValue(swapSend(SEND_1, 65_536, {}, SWAP_CONFIRMED_AT));
     const confirm = jest.fn((_prepared: unknown) => new Promise<boolean>((resolve) => answers.push(resolve)));
     void harness.session
-      .send({ destination: first.destination, amountSats: 1000, clientRequestId: SEND_1.clientRequestId }, confirm)
+      .send({ destination: first.destination, amountSats: 1005, clientRequestId: SEND_1.clientRequestId }, confirm)
       .catch(() => undefined);
     await flush();
     answers[0](true);
@@ -448,7 +477,7 @@ describe('the confirmation replayed', () => {
     // The app repeats the intent (same request id); the server answers the send as unconfirmed, with a larger swap.
     const { confirm } = await harness.openSwap(swapSend(SEND_1, 4096), NEVER);
     expect(confirm.mock.calls.map(([prepared]) => prepared)).toEqual([
-      expect.objectContaining({ swapSats: 4096, amountSat: 1000, feeSat: 5 }),
+      expect.objectContaining({ swapSats: 4096, amountSat: 1005, feeSat: 0 }),
     ]);
     // The yes of the first call is gone with the new question.
     expect(await swapOf(harness, [4096], 'leaf-x')).toBe(REFUSED);

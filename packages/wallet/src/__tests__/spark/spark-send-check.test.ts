@@ -51,11 +51,16 @@ function confirm(destination: string, amountSats: number | undefined, maxTotalSa
   return { destination: parseSparkDestination(destination), amountSats, maxTotalSats };
 }
 
-/** The accepted send of each destination kind; each mismatch below changes one thing of one of them. */
+/**
+ * The accepted send of each destination kind; each mismatch below changes one thing of one of them. A send to a Spark
+ * address has no fee: SDK 0.28.3 builds its package with a fee of 0.
+ */
 const SPARK = () => ({
-  row: prepared({ type: 'spark', address: RECEIVER.address }, 1000, 5, RECEIVER_KEY),
-  confirmation: confirm(RECEIVER.address, 1000, 1005),
+  row: prepared({ type: 'spark', address: RECEIVER.address }, 1005, 0, RECEIVER_KEY),
+  confirmation: confirm(RECEIVER.address, 1005, 1005),
 });
+/** A row whose package and row both carry the fee `feeSat`. */
+const withFee = (row: Row, feeSat: number): Row => ({ ...withPackage(row, { feeSat }), feeSat });
 const BOLT11 = () => ({
   row: prepared({ type: 'lightning', bolt11: BOLT11_250K, feePolicy: 'feesExcluded' }, 250_000, 12),
   confirmation: confirm(BOLT11_250K, undefined, 250_012),
@@ -264,6 +269,16 @@ describe('checkSparkSend: every mismatch is refused', () => {
       'a Spark target for an invoice',
       () => ({ ...BOLT11(), row: withTarget(BOLT11().row, { type: 'spark', address: RECEIVER.address }) }),
       'target',
+    ],
+    // A send to a Spark address gives all its leaves to the receiver: a fee would be more money for the receiver.
+    ['a fee of one sat to a Spark address', () => ({ ...SPARK(), row: withFee(SPARK().row, 1) }), 'fee'],
+    [
+      'a fee of 50 000 sats to a Spark address, within the maximum',
+      () => ({
+        row: withFee(SPARK().row, 50_000),
+        confirmation: { ...SPARK().confirmation, maxTotalSats: 51_005 },
+      }),
+      'fee',
     ],
     [
       'a Spark amount other than confirmed',

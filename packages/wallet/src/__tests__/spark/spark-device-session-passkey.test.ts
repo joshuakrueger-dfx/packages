@@ -88,7 +88,7 @@ function sendRow(status: string, change: Partial<WalletSparkSend> = {}, transfer
       threshold: 2,
     },
     amountSat: 1000,
-    feeSat: 5,
+    feeSat: 0,
     target: { type: 'spark', address: RECEIVER.address },
   };
   return withSignContext({
@@ -103,7 +103,7 @@ function sendRow(status: string, change: Partial<WalletSparkSend> = {}, transfer
     status,
     package: ready ? pkg : null,
     amountSat: ready ? 1000 : null,
-    feeSat: ready ? 5 : null,
+    feeSat: ready ? 0 : null,
     target: ready ? pkg.target : null,
     paymentId: null,
     errorCode: null,
@@ -402,8 +402,8 @@ describe('SparkDeviceSession.send: every signature has its own assertion, starte
     expect((await outcome).result?.outcome).toBe('published');
     expect(confirm).toHaveBeenCalledTimes(2);
     expect(shown.map((prepared) => [prepared.amountSat, prepared.feeSat, prepared.renewals])).toEqual([
-      [1000, 5, 0],
-      [1000, 5, 1],
+      [1000, 0, 0],
+      [1000, 0, 1],
     ]);
     expect(passkey.required).toHaveBeenCalledTimes(1);
     expect(passkey.prepare).toHaveBeenCalledTimes(2);

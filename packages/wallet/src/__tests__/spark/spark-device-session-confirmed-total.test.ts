@@ -2,6 +2,7 @@
  * `SparkDeviceSession.send` without `maxTotalSats`: the total is bound by what the user confirms. The session shows
  * amount, fee and total of the prepared package and signs only the package it showed. The confirmed fee is binding: a
  * renewed package that costs more is rejected, one that costs less or has another amount is confirmed again. The checks of the device (target, receiver, amount) stay as they are.
+ * The fee cases pay an amount-less invoice: a send to a Spark address has no fee, and one with a fee is refused.
  */
 import type { WalletSparkSend } from '@dfx.swiss/core';
 import fixture from '../fixtures/derivation-v1.json';
@@ -35,8 +36,13 @@ const RECEIVER = fixture.vectors[1].spark;
 const RECEIVER_KEY = Array.from(hexToBytes(RECEIVER.identityPublicKey));
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
 const REQUEST_ID = '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01';
-/** An amount in sats without any bound for the total. */
-const REQUEST = { destination: RECEIVER.address, amountSats: 1000, clientRequestId: REQUEST_ID };
+/**
+ * An amount in sats without any bound for the total, to an amount-less invoice: a Lightning payment has a fee, which
+ * the service provider takes. A send to a Spark address has none.
+ */
+const REQUEST = { destination: BOLT11_DONATION, amountSats: 1000, clientRequestId: REQUEST_ID };
+/** The same amount to the Spark address. */
+const SPARK_REQUEST = { destination: RECEIVER.address, amountSats: 1000, clientRequestId: REQUEST_ID };
 
 type Row = WalletSparkSend;
 
@@ -52,7 +58,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
       threshold: 2,
     },
     amountSat: 1000,
-    feeSat: 5,
+    feeSat: 0,
     target: { type: 'spark', address: RECEIVER.address },
     ...packageChange,
   };
@@ -82,27 +88,18 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
   });
 }
 
-/** A prepared send of `amount` sats with `feeSat` and the transfer `transferId`, to the Spark address. */
+/** A prepared send of `amount` sats with `feeSat` and the transfer `transferId`, to the amount-less invoice. */
 function priced(feeSat: number, transferId = 't', amount = 1000): Row {
-  return sendRow(
-    'prepared',
-    { amountSats: amount },
-    {
-      amountSat: amount,
-      feeSat,
-      prepareTransfer: {
-        transferId,
-        receiverPublicKey: RECEIVER_KEY,
-        leaves: [],
-        operatorRecipients: OPERATOR_RECIPIENTS,
-        threshold: 2,
-      },
-    },
-  );
+  return invoiceRow(BOLT11_DONATION, amount, feeSat, transferId);
+}
+
+/** A prepared send of `amount` sats to the Spark address, without a fee. */
+function sparkRow(amount: number): Row {
+  return sendRow('prepared', { amountSats: amount }, { amountSat: amount });
 }
 
 /** A prepared send of an invoice, paid through the SSP. */
-function invoiceRow(invoice: string, amount: number, feeSat = 12): Row {
+function invoiceRow(invoice: string, amount: number, feeSat = 12, transferId = 't'): Row {
   return sendRow(
     'prepared',
     {
@@ -113,7 +110,7 @@ function invoiceRow(invoice: string, amount: number, feeSat = 12): Row {
     },
     {
       prepareTransfer: {
-        transferId: 't',
+        transferId,
         receiverPublicKey: SSP,
         leaves: [],
         operatorRecipients: OPERATOR_RECIPIENTS,
@@ -204,7 +201,7 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
 
     expect((await outcome).result?.outcome).toBe('published');
     expect(context.api.sparkCreateSend).toHaveBeenCalledWith(
-      { destination: RECEIVER.address, amountSats: 1000, clientRequestId: REQUEST_ID },
+      { destination: BOLT11_DONATION, amountSats: 1000, clientRequestId: REQUEST_ID },
       'tok',
     );
     expect(shown).toHaveLength(1);
@@ -214,6 +211,33 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
     );
     expect(signedTransfers(context)).toEqual(['t']);
   });
+
+  it('pays a Spark address without a fee', async () => {
+    const context = await start();
+    context.api.sparkCreateSend.mockResolvedValue(sparkRow(1000));
+    const { shown, outcome } = send(context, SPARK_REQUEST);
+
+    expect((await outcome).result?.outcome).toBe('published');
+    expect(context.api.sparkCreateSend).toHaveBeenCalledWith(SPARK_REQUEST, 'tok');
+    expect(shown[0]).toMatchObject({ amountSat: 1000, feeSat: 0, totalSat: 1000 });
+    expect(signedTransfers(context)).toEqual(['t']);
+  });
+
+  it.each([1, 5, 50_000])(
+    'signs nothing and does not ask the user for a package to a Spark address with a fee of %i sats',
+    async (fee) => {
+      // Every leaf of a transfer to a Spark address goes to the receiver: the "fee" would be the receiver's as well.
+      const context = await start();
+      context.api.sparkCreateSend.mockResolvedValue(sendRow('prepared', { feeSat: fee }, { feeSat: fee }));
+      const { confirm, outcome } = send(context, SPARK_REQUEST);
+
+      const { error } = await outcome;
+      expect((error as SparkSendMismatchError).mismatch).toBe('fee');
+      expect(confirm).not.toHaveBeenCalled();
+      expect(signedTransfers(context)).toEqual([]);
+      expect(context.api.sparkRefuseSend).toHaveBeenCalledWith('s-1', { code: 'policy' }, 'tok');
+    },
+  );
 
   it('pays an invoice with its own amount: the amount is the one read from the invoice on the device', async () => {
     const context = await start();
@@ -243,8 +267,9 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
   });
 
   it.each([
-    ['a Spark address', REQUEST, priced(5, 't', 1001)],
-    ['a Spark address, one sat less', REQUEST, priced(5, 't', 999)],
+    ['a Spark address', SPARK_REQUEST, sparkRow(1001)],
+    ['a Spark address, one sat less', SPARK_REQUEST, sparkRow(999)],
+    ['an amount-less invoice with a fee', REQUEST, priced(5, 't', 1001)],
     [
       'an invoice with its own amount',
       { destination: BOLT11_250K, clientRequestId: REQUEST_ID },
@@ -285,7 +310,7 @@ describe('SparkDeviceSession.send without maxTotalSats', () => {
   ])('signs nothing and does not ask the user for a package with %s', async (_label, row, mismatch) => {
     const context = await start();
     context.api.sparkCreateSend.mockResolvedValue(row);
-    const { confirm, outcome } = send(context);
+    const { confirm, outcome } = send(context, SPARK_REQUEST);
 
     const { error } = await outcome;
     expect((error as SparkSendMismatchError).mismatch).toBe(mismatch);

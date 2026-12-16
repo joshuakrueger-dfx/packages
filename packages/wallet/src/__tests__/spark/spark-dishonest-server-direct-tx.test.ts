@@ -101,18 +101,17 @@ function sdkJob(leafId: string, variant: 'cpfp' | 'direct' | 'directFromCpfp'): 
 }
 
 /**
- * A prepared send of `totalSats` (a fee of 5 included) to the SDK's receiver whose package gives away the leaf
+ * A prepared send of `totalSats` (without a fee) to the SDK's receiver whose package gives away the leaf
  * `leafId`, described by `leaf`.
  */
 function sdkSend(leafId: string, leaf: Record<string, unknown>, totalSats: number) {
-  const amountSat = totalSats - 5;
+  const amountSat = totalSats;
   const row = preparedSend(
     {
       ...SEND_1,
       address: RECEIVER_ADDRESS,
       receiverPublicKey: bytes(PLAIN.receiverKey),
       amountSat,
-      feeSat: 5,
       transferId: TRANSFER_ID,
     },
     [transferLeaf(leafId)],
@@ -245,7 +244,7 @@ describe('a confirmed send (the finding: a made-up node transaction next to the 
 describe('a confirmed leaf swap (the finding: the cap and the minimal set read only node transactions)', () => {
   /** The send of 100 000 sats to the SDK's receiver, waiting for a leaf swap of `swapSats`. */
   const swap = (swapSats: number) =>
-    swapSend({ ...SEND_1, address: RECEIVER_ADDRESS, amountSat: 99_995, feeSat: 5 }, swapSats, { amountSats: 99_995 });
+    swapSend({ ...SEND_1, address: RECEIVER_ADDRESS, amountSat: 100_000 }, swapSats, { amountSats: 100_000 });
 
   /** A leaf whose node transaction is the honest one of `stated` sats and whose direct one is of `real` sats. */
   function forgedLeaf(id: string, stated: number, real: number): Record<string, unknown> {
@@ -438,7 +437,7 @@ describe('with the signer of the real SDK 0.28.3', () => {
     const harness = await real();
     const shown = 1005;
     await harness.openSwap(
-      swapSend({ ...SEND_1, address: RECEIVER_ADDRESS, amountSat: 99_995, feeSat: 5 }, shown, { amountSats: 99_995 }),
+      swapSend({ ...SEND_1, address: RECEIVER_ADDRESS, amountSat: 100_000 }, shown, { amountSats: 100_000 }),
     );
     const leaf = '019a0000-0000-7000-8000-00000000ffff';
     const forged = {

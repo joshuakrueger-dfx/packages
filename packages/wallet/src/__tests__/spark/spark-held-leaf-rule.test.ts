@@ -87,9 +87,12 @@ describe('held leaf rule: a leaf of a claim the device answered', () => {
 });
 
 describe('held leaf rule: a leaf the device signed away', () => {
-  /** The leaves the wallet holds before each case: two it gives away, one held under another key id, one it keeps. */
-  const HELD = ['leaf-p', 'node-q', 'key-q', 'leaf-k'];
-  const PACKAGE = [transferLeaf('leaf-p'), transferLeaf('node-q', 'key-q')];
+  /**
+   * The leaves the wallet holds before each case: two it gives away and one it keeps. A leaf of a transfer is held
+   * under the key of its own node id; the device signs no transfer of a leaf held under another one (FROST rule).
+   */
+  const HELD = ['leaf-p', 'leaf-q', 'leaf-k'];
+  const PACKAGE = [transferLeaf('leaf-p'), transferLeaf('leaf-q')];
 
   /** A session whose wallet holds {@link HELD}, claimed with the transfer {@link TRANSFER}. */
   async function holding() {
@@ -105,11 +108,9 @@ describe('held leaf rule: a leaf the device signed away', () => {
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(harness.api.sparkSignSend).toHaveBeenCalledTimes(1);
 
-    // The leaves went out with the package: a payment back from another wallet brings them with a new transfer, by
-    // the node id and by the id of the key the leaf was held under.
+    // The leaves went out with the package: a payment back from another wallet brings them with a new transfer.
     expect(await harness.claim(CLAIM, ['leaf-p'], NEXT)).toBe('signed');
-    expect(await harness.claim(CLAIM, ['node-q'], NEXT)).toBe('signed');
-    expect(await harness.claim(CLAIM, ['key-q'], NEXT)).toBe('signed');
+    expect(await harness.claim(CLAIM, ['leaf-q'], NEXT)).toBe('signed');
     // A leaf the package did not give away is still the wallet's: a claim of it with another transfer is forged.
     expect(await harness.claim(CLAIM, ['leaf-k'], NEXT)).toBe(REFUSED);
     expect(await harness.claim(CLAIM, ['leaf-k', 'leaf-p'], NEXT)).toBe(REFUSED);
@@ -133,7 +134,7 @@ describe('held leaf rule: a leaf the device signed away', () => {
     const lost = await holding();
     lost.api.sparkSignSend.mockRejectedValueOnce(Object.assign(new Error('offline'), { statusCode: 0 }));
     await lost.openSend([preparedSend(SEND_1, PACKAGE)], () => true);
-    expect(await lost.claim(CLAIM, ['node-q'], NEXT)).toBe('signed');
+    expect(await lost.claim(CLAIM, ['leaf-q'], NEXT)).toBe('signed');
     expect(await lost.claim(CLAIM, ['leaf-k'], NEXT)).toBe(REFUSED);
     await harness.session.disconnect();
     await lost.session.disconnect();
@@ -174,8 +175,8 @@ describe('held leaf rule: a leaf the device signed away', () => {
     // An operator outage interrupted the swap, and the service provider hands its leaves back with a new transfer,
     // which the next send claims.
     for (const job of [CLAIM, sendJob('s-2')]) {
-      expect(await harness.claim(job, ['leaf-p', 'node-q'], NEXT)).toBe('signed');
-      expect(await harness.claim(job, ['key-q'], NEXT)).toBe('signed');
+      expect(await harness.claim(job, ['leaf-p'], NEXT)).toBe('signed');
+      expect(await harness.claim(job, ['leaf-q'], NEXT)).toBe('signed');
       // A dishonest server names a leaf the wallet still holds in the claim of the return, or on its own.
       expect(await harness.claim(job, ['leaf-p', 'leaf-k'], NEXT)).toBe(REFUSED);
       expect(await harness.claim(job, ['leaf-k'], NEXT)).toBe(REFUSED);

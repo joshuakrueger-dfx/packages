@@ -191,7 +191,7 @@ function preparedSend(id: string, clientRequestId: string): WalletSparkSend {
       threshold: 2,
     },
     amountSat: 1000,
-    feeSat: 5,
+    feeSat: 0,
     target: { type: 'spark', address: RECEIVER.address },
   };
   return withSignContext({
@@ -206,7 +206,7 @@ function preparedSend(id: string, clientRequestId: string): WalletSparkSend {
     status: 'prepared',
     package: pkg,
     amountSat: 1000,
-    feeSat: 5,
+    feeSat: 0,
     target: pkg.target,
     paymentId: null,
     errorCode: null,

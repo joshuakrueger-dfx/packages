@@ -22,6 +22,8 @@ import {
 } from '../../index';
 import type { SparkPreparedSend, SparkSendDecision, SparkSendResult } from '../../index';
 import type { PaymentPasskey, PreparedPasskeyConfirmation } from '../../session/payment-confirmation';
+import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
+import { BOLT11_DONATION } from './bolt11-vectors';
 import { apiError, katKeys, transferLeaf } from './fake-signers';
 import {
   flush,
@@ -50,6 +52,8 @@ type Decide = (
 ) => SparkSendDecision | Promise<SparkSendDecision>;
 
 const JOB = sendJob('s-1');
+/** The pinned service provider of mainnet, the receiver of a Lightning payment. */
+const SSP_KEY = Array.from(Buffer.from(SPARK_SSP_IDENTITY_PUBLIC_KEY, 'hex'));
 const YES: Decide = () => true;
 const NEVER: Decide = () => new Promise(() => undefined);
 /** What wallet-api answers for the swap of a send once the device confirmed it. */
@@ -160,8 +164,8 @@ describe('a send that needs a leaf swap: the confirmation', () => {
         id: 's-1',
         clientRequestId: SEND_1.clientRequestId,
         destination: { kind: 'spark', address: RECEIVER.address, identityPublicKey: RECEIVER.identityPublicKey },
-        amountSat: 1000,
-        feeSat: 5,
+        amountSat: 1005,
+        feeSat: 0,
         totalSat: 1005,
         swapSats: 1000,
         amountFiat: null,
@@ -299,11 +303,15 @@ describe('a send that needs a leaf swap: what is checked before the user is aske
 
   it('applies the amount checks of a package to the amount and the fee of the send', async () => {
     // Another amount than the user entered.
-    await refusedUnasked(swapSend({ ...SEND_1, amountSat: 1001 }, 1000), { mismatch: 'amount' });
-    await refusedUnasked(swapSend({ ...SEND_1, amountSat: 999 }, 1000), { mismatch: 'amount' });
-    // Amount and fee above the maximum the caller gave.
-    await refusedUnasked(swapSend(SEND_1, 1000), { mismatch: 'total' }, { maxTotalSats: 1004 });
-    await refusedUnasked(swapSend({ ...SEND_1, feeSat: 6 }, 1000), { mismatch: 'total' }, { maxTotalSats: 1005 });
+    await refusedUnasked(swapSend({ ...SEND_1, amountSat: 1006 }, 1000, { amountSats: 1005 }), { mismatch: 'amount' });
+    await refusedUnasked(swapSend({ ...SEND_1, amountSat: 1004 }, 1000, { amountSats: 1005 }), { mismatch: 'amount' });
+    // Amount and fee above the maximum the caller gave: a Lightning payment, whose fee the service provider takes.
+    const invoice = { destination: BOLT11_DONATION, kind: 'bolt11', amountSats: 1000 } as const;
+    const lightning = swapSend({ ...SEND_1, amountSat: 1000, feeSat: 5 }, 1000, invoice);
+    await refusedUnasked(lightning, { mismatch: 'total' }, { maxTotalSats: 1004 });
+    // A fee to a Spark address, also within the maximum: every leaf goes to the receiver, the fee as well.
+    await refusedUnasked(swapSend({ ...SEND_1, feeSat: 1 }, 1000), { mismatch: 'fee' }, { maxTotalSats: 1006 });
+    await refusedUnasked(swapSend({ ...SEND_1, feeSat: 50_000 }, 1000), { mismatch: 'fee' });
     // No amounts in whole sats.
     await refusedUnasked(swapSend(SEND_1, 1000, { amountSat: null }), { mismatch: 'amount-invalid' });
     await refusedUnasked(swapSend(SEND_1, 1000, { feeSat: null }), { mismatch: 'amount-invalid' });
@@ -359,13 +367,13 @@ describe('a send that needs a leaf swap: what is checked before the user is aske
   it('checks the quote of an amount entered in fiat before the swap is shown', async () => {
     const fiat = { amount: '10.50', currency: 'chf' as const };
     const rate = { currency: 'chf', price: 72514.31, time: '2026-12-01T11:59:50.000Z' };
-    const quoted = { amountSats: 14_480, amountFiat: fiat, rate, amountSat: 14_480, feeSat: 3 };
+    const quoted = { amountSats: 14_480, amountFiat: fiat, rate, amountSat: 14_480, feeSat: 0 };
     const request = { amountSats: undefined, amountFiat: fiat };
 
     const harness = await start();
     const { shown } = await run(harness, swapSend(SEND_1, 16_384, quoted), NEVER, request);
     expect(shown).toHaveLength(1);
-    expect(shown[0]).toMatchObject({ amountSat: 14_480, feeSat: 3, totalSat: 14_483, swapSats: 16_384 });
+    expect(shown[0]).toMatchObject({ amountSat: 14_480, feeSat: 0, totalSat: 14_480, swapSats: 16_384 });
     expect(shown[0]).toMatchObject({ amountFiat: fiat, rate });
     await harness.session.disconnect();
 
@@ -586,7 +594,7 @@ describe('a send that needs a leaf swap: while the swap runs', () => {
     expect(harness.api.sparkRenewSend).toHaveBeenCalledTimes(1);
     // The same amount and fee, and still a new question: the yes was for the send as it was prepared then.
     expect(confirm).toHaveBeenCalledTimes(2);
-    expect(shown[1]).toMatchObject({ amountSat: 1000, feeSat: 5, swapSats: null, renewals: 1 });
+    expect(shown[1]).toMatchObject({ amountSat: 1005, feeSat: 0, swapSats: null, renewals: 1 });
     expect(await harness.claim(JOB, ['leaf-c'])).toBe(REFUSED);
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await harness.session.disconnect();
@@ -608,7 +616,7 @@ describe('a send that needs a leaf swap: while the swap runs', () => {
     harness.api.sparkSend.mockResolvedValueOnce(packageRow());
     await tick();
     expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm.mock.calls[0][0]).toMatchObject({ amountSat: 1000, feeSat: 5, swapSats: null });
+    expect(confirm.mock.calls[0][0]).toMatchObject({ amountSat: 1005, feeSat: 0, swapSats: null });
     expect(harness.signerCalls()).toEqual([]);
     await harness.session.disconnect();
   });
@@ -616,30 +624,55 @@ describe('a send that needs a leaf swap: while the swap runs', () => {
 
 describe('a send that needs a leaf swap: the package after the swap', () => {
   it.each([
-    ['a higher fee', { feeSat: 6 }, {}],
-    ['a lower fee', { feeSat: 4 }, {}],
-    ['a higher amount', { amountSat: 1001 }, { amountSats: 1001 }],
-  ])('refuses a package with %s: not signed, and no second question', async (_label, shape, change) => {
+    // A send to a Spark address has no fee: a package with one fails the check of every package.
+    ['a fee', { feeSat: 1 }, {}, 'fee'],
+    // Another amount than the user entered fails the check of every package.
+    ['a higher amount', { amountSat: 1006 }, { amountSats: 1006 }, 'amount'],
+  ])('refuses a package with %s: not signed, and no second question', async (_label, shape, change, mismatch) => {
     const harness = await start();
-    const request = 'amountSats' in change ? { amountSats: 1000 } : {};
-    const { confirm, ended } = await run(harness, swapSend(SEND_1, 1000), YES, request);
+    const { confirm, ended } = await run(harness, swapSend(SEND_1, 1000), YES);
     expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
     harness.api.sparkSend.mockResolvedValueOnce(packageRow(shape, change));
     await tick();
-    if ('amountSats' in change) {
-      // Another amount than the user entered fails the check of every package.
-      expect(ended.error).toMatchObject({ code: 'spark-send-mismatch', mismatch: 'amount' });
-    } else {
-      expect(ended.error).toBeInstanceOf(SparkSwapChangedError);
-      expect(ended.error).toMatchObject({
-        code: 'spark-swap-changed',
-        sendId: 's-1',
-        confirmedAmountSat: 1000,
-        confirmedFeeSat: 5,
-        amountSat: 1000,
-        feeSat: (shape as { feeSat: number }).feeSat,
-      });
-    }
+    expect(ended.error).toMatchObject({ code: 'spark-send-mismatch', mismatch });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
+    expect(harness.api.sparkRefuseSend.mock.calls).toEqual([['s-1', { code: 'policy' }, 'tok']]);
+    expect(await harness.claim(JOB, ['leaf-c'])).toBe(REFUSED);
+    await harness.session.disconnect();
+  });
+
+  it.each([
+    ['a higher fee', 6],
+    ['a lower fee', 4],
+  ])('refuses a package of a Lightning payment with %s: not signed, and no second question', async (_label, fee) => {
+    // An amount-less invoice of 1000 sats with a fee of 5, which the service provider takes.
+    const invoice = { destination: BOLT11_DONATION, kind: 'bolt11', amountSats: 1000 } as const;
+    const lightning = (row: WalletSparkSend): WalletSparkSend => {
+      const target = { type: 'lightning', bolt11: BOLT11_DONATION };
+      return row.package ? { ...row, ...invoice, target, package: { ...(row.package as object), target } } : row;
+    };
+    const shape = { ...SEND_1, amountSat: 1000, receiverPublicKey: SSP_KEY };
+    const harness = await start();
+    const swapping = swapSend({ ...shape, feeSat: 5 }, 1000, invoice, SWAP_CONFIRMED_AT);
+    harness.api.sparkConfirmSend.mockResolvedValue(swapping);
+    harness.api.sparkSend.mockResolvedValue(swapping);
+    const { confirm, ended } = await run(harness, swapSend({ ...shape, feeSat: 5 }, 1000, invoice), YES);
+    expect(await harness.transfer(JOB, [transferLeaf('leaf-w')])).toBe('signed');
+    harness.api.sparkSend.mockResolvedValueOnce(
+      lightning(preparedSend({ ...shape, feeSat: fee }, [transferLeaf('leaf-p')], SWAPPED)),
+    );
+    await tick();
+    expect(ended.error).toBeInstanceOf(SparkSwapChangedError);
+    expect(ended.error).toMatchObject({
+      code: 'spark-swap-changed',
+      sendId: 's-1',
+      confirmedAmountSat: 1000,
+      confirmedFeeSat: 5,
+      amountSat: 1000,
+      feeSat: fee,
+    });
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
@@ -652,7 +685,7 @@ describe('a send that needs a leaf swap: the package after the swap', () => {
   it('refuses a package with another amount of a fiat send, whose sats the device knows only from the confirmation', async () => {
     const fiat = { amount: '10.50', currency: 'chf' as const };
     const rate = { currency: 'chf', price: 72514.31, time: '2026-12-01T11:59:50.000Z' };
-    const quoted = { amountSats: 14_480, amountFiat: fiat, rate, amountSat: 14_480, feeSat: 3 };
+    const quoted = { amountSats: 14_480, amountFiat: fiat, rate, amountSat: 14_480, feeSat: 0 };
     const harness = await start();
     harness.api.sparkConfirmSend.mockResolvedValue(swapSend(SEND_1, 16_384, quoted, SWAP_CONFIRMED_AT));
     harness.api.sparkSend.mockResolvedValue(swapSend(SEND_1, 16_384, quoted, SWAP_CONFIRMED_AT));
@@ -664,7 +697,7 @@ describe('a send that needs a leaf swap: the package after the swap', () => {
     // The package has another amount by one sat, with a quote that still fits (the rounding step of the check).
     const other = { ...quoted, amountSats: 14_479, amountSat: 14_479 };
     harness.api.sparkSend.mockResolvedValueOnce(
-      preparedSend({ ...SEND_1, amountSat: 14_479, feeSat: 3 }, [transferLeaf('leaf-p')], {
+      preparedSend({ ...SEND_1, amountSat: 14_479 }, [transferLeaf('leaf-p')], {
         ...other,
         swap: { sats: 16_384, confirmedAt: SWAP_CONFIRMED_AT },
       }),
@@ -674,8 +707,8 @@ describe('a send that needs a leaf swap: the package after the swap', () => {
       code: 'spark-swap-changed',
       confirmedAmountSat: 14_480,
       amountSat: 14_479,
-      confirmedFeeSat: 3,
-      feeSat: 3,
+      confirmedFeeSat: 0,
+      feeSat: 0,
     });
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
@@ -707,7 +740,7 @@ describe('a send that needs a leaf swap: the package after the swap', () => {
     await tick();
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(confirm).toHaveBeenCalledTimes(2);
-    expect(shown[1]).toMatchObject({ amountSat: 1000, feeSat: 5, swapSats: null });
+    expect(shown[1]).toMatchObject({ amountSat: 1005, feeSat: 0, swapSats: null });
     // Between the run-out and the new yes nothing of the job is answered.
     expect(await harness.claim(JOB, ['leaf-c'])).toBe(REFUSED);
     await harness.session.disconnect();
@@ -736,8 +769,14 @@ describe('checkSparkSwapSend', () => {
     address: RECEIVER.address,
     identityPublicKey: RECEIVER.identityPublicKey,
   };
-  const confirmation = { destination, amountSats: 1000, maxTotalSats: 1005 };
+  const confirmation = { destination, amountSats: 1005, maxTotalSats: 1005 };
   const row = (change: Partial<WalletSparkSend> = {}) => swapSend(SEND_1, 1000, change);
+  /** An amount-less invoice of 1000 sats: a Lightning payment, whose fee the service provider takes. */
+  const lightning = {
+    destination: { kind: 'bolt11' as const, invoice: BOLT11_DONATION },
+    amountSats: 1000,
+    maxTotalSats: 1005,
+  };
   const mismatch = (check: () => unknown): string | undefined => {
     try {
       check();
@@ -750,13 +789,18 @@ describe('checkSparkSwapSend', () => {
 
   it('answers what to show: the amount, the fee and the value of the swap', () => {
     expect(checkSparkSwapSend(row(), confirmation, { now: NOW })).toEqual({
+      amountSat: 1005,
+      feeSat: 0,
+      swapSats: 1000,
+    });
+    // Without a time of its own it reads the clock.
+    expect(checkSparkSwapSend(row(), confirmation)).toEqual({ amountSat: 1005, feeSat: 0, swapSats: 1000 });
+    // A Lightning payment has a fee.
+    expect(checkSparkSwapSend(row({ amountSat: 1000, feeSat: 5 }), lightning, { now: NOW })).toEqual({
       amountSat: 1000,
       feeSat: 5,
       swapSats: 1000,
     });
-    // Without a time of its own it reads the clock.
-    expect(checkSparkSwapSend(row(), confirmation)).toEqual({ amountSat: 1000, feeSat: 5, swapSats: 1000 });
-    expect(checkSparkSwapSend(row({ feeSat: 0 }), confirmation, { now: NOW }).feeSat).toBe(0);
   });
 
   it('names what is wrong, in the order of the checks', () => {
@@ -774,6 +818,11 @@ describe('checkSparkSwapSend', () => {
     expect(mismatch(() => checkSparkSwapSend(row({ feeSat: 0.5 }), confirmation, now))).toBe('amount-invalid');
     expect(mismatch(() => checkSparkSwapSend(row({ swap: null }), confirmation, now))).toBe('swap');
     expect(mismatch(() => checkSparkSwapSend(row({ swap: [1000] as never }), confirmation, now))).toBe('swap');
+    // A fee to a Spark address, named before the amount and the maximum.
+    const fee = { ...confirmation, maxTotalSats: 51_005 };
+    expect(mismatch(() => checkSparkSwapSend(row({ feeSat: 1 }), fee, now))).toBe('fee');
+    expect(mismatch(() => checkSparkSwapSend(row({ feeSat: 50_000 }), fee, now))).toBe('fee');
+    expect(mismatch(() => checkSparkSwapSend(row({ feeSat: 50_000, amountSat: 999 }), confirmation, now))).toBe('fee');
     expect(mismatch(() => checkSparkSwapSend(row({ amountSat: 999 }), confirmation, now))).toBe('amount');
     expect(mismatch(() => checkSparkSwapSend(row(), { ...confirmation, amountSats: undefined }, now))).toBe('amount');
     expect(mismatch(() => checkSparkSwapSend(row(), { ...confirmation, maxTotalSats: 1004 }, now))).toBe('total');

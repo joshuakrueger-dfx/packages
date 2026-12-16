@@ -17,7 +17,7 @@ import { checkSparkOperatorRecipients } from './spark-operators';
 /**
  * The device's check of a prepared send before it signs (wallet-api docs/spark-spike.md, 6.1): the package must pay
  * exactly what the user confirmed on this device, to the receiver the user confirmed (or, for Lightning, to the pinned
- * SSP), within the confirmed maximum, and before it expires.
+ * SSP), without a fee for a Spark address, within the confirmed maximum, and before it expires.
  */
 
 /**
@@ -87,6 +87,8 @@ export type SparkSendMismatch =
   | 'amount-invalid'
   | 'target'
   | 'amount'
+  /** A send to a Spark address carries a fee: its leaves all go to the receiver, so the fee would be theirs too. */
+  | 'fee'
   | 'total'
   | 'receiver'
   /** The transfer names other operators or another threshold than the pinned ones. */
@@ -199,6 +201,16 @@ function targetMatches(target: SdkTransferTarget, destination: SparkDestination)
   }
 }
 
+/**
+ * Whether a send to `destination` may carry the fee `feeSat`. A transfer to a Spark address costs nothing: SDK 0.28.3
+ * builds its package with a fee of 0 (`build_spark_package`), and the leaves of the package, worth amount plus fee, all
+ * go to the receiver. A fee there would be more money for the receiver, shown to the user as a fee. A Lightning
+ * payment pays its fee to the service provider; the user confirms it.
+ */
+function feeAllowed(destination: SparkDestination, feeSat: number): boolean {
+  return destination.kind !== 'spark' || feeSat === 0;
+}
+
 /** Whether `destination` is one of `network`: the prefix of its address, or the currency of its invoice. */
 function destinationOf(destination: SparkDestination, network: SparkNetwork): boolean {
   const decoded =
@@ -247,6 +259,7 @@ export function checkSparkSend(
 
   if (!destinationOf(confirmation.destination, network)) throw new SparkSendMismatchError('network');
   if (!targetMatches(target, confirmation.destination)) throw new SparkSendMismatchError('target');
+  if (!feeAllowed(confirmation.destination, feeSat)) throw new SparkSendMismatchError('fee');
 
   // The target is the invoice the user pasted, whose amount was decoded on the device (`parseSparkDestination`); the
   // server's amount is never taken. An amount-less invoice takes the amount the user entered.
@@ -293,6 +306,7 @@ export function checkSparkSwapSend(
   if (!isSats(amountSat) || amountSat === 0 || !isSats(feeSat)) throw new SparkSendMismatchError('amount-invalid');
   const swapSats = isRecord(send.swap) ? send.swap.sats : undefined;
   if (!isSats(swapSats) || swapSats === 0) throw new SparkSendMismatchError('swap');
+  if (!feeAllowed(confirmation.destination, feeSat)) throw new SparkSendMismatchError('fee');
 
   const confirmed = tryDecode(() => confirmedAmountSats(confirmation));
   if (confirmed === undefined || amountSat !== confirmed) throw new SparkSendMismatchError('amount');

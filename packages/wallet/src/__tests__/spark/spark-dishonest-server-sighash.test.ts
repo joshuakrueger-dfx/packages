@@ -34,6 +34,7 @@ import {
   swapSend,
   useFakeClock,
 } from './session-harness';
+import type { SendShape } from './session-harness';
 
 useFakeClock();
 
@@ -79,20 +80,19 @@ function sdkJob(
 /** The receiver the user confirms: the Spark address of the key the SDK's refunds pay. */
 const RECEIVER_ADDRESS = encodeSparkAddress(Buffer.from(PLAIN.receiverKey, 'hex'));
 
-/** A prepared send of the SDK's leaf to that receiver: 99 995 sats and a fee of 5, the 100 000 sats of the leaf. */
-function sdkSend(change: Record<string, unknown> = {}, send = SEND_1) {
+/** A prepared send of the SDK's leaf to that receiver: the 100 000 sats of the leaf, without a fee. */
+function sdkSend(change: Record<string, unknown> = {}, send: SendShape = SEND_1) {
   return preparedSend(
     {
+      amountSat: 100_000,
       ...send,
       address: RECEIVER_ADDRESS,
       receiverPublicKey: bytes(PLAIN.receiverKey),
-      amountSat: 99_995,
-      feeSat: 5,
       // The id of a transfer as the SDK makes one: its signer reads no other form.
       transferId: '01a26576-a3f9-7f03-8dc2-a1264c16ddd1',
     },
     [transferLeaf('leaf-sdk')],
-    { amountSats: 99_995, signContext: { purpose: 'send', leaves: [sdkLeaf('leaf-sdk')] }, ...change },
+    { amountSats: 100_000, signContext: { purpose: 'send', leaves: [sdkLeaf('leaf-sdk')] }, ...change },
   );
 }
 
@@ -234,11 +234,11 @@ describe('a confirmed send to a Spark address', () => {
   });
 
   it.each([
-    ['is worth more than the confirmed amount and fee', { amountSat: 49_995, amountSats: 49_995 }],
-    ['is worth less', { amountSat: 199_995, amountSats: 199_995 }],
+    ['is worth more than the confirmed amount and fee', { amountSat: 50_000, amountSats: 50_000 }],
+    ['is worth less', { amountSat: 200_000, amountSats: 200_000 }],
   ])('signs no package whose leaf %s', async (_label, amounts) => {
     const harness = await startSession();
-    // The package says 49 995 (or 199 995) sats and a fee of 5; the leaf it gives away is worth 100 000.
+    // The package says 50 000 (or 200 000) sats without a fee; the leaf it gives away is worth 100 000.
     const row = sdkSend(amounts);
     const pkg = { ...(row.package as object), amountSat: amounts.amountSat };
     const { confirm, ended } = await harness.openSend([{ ...row, package: pkg }], () => true);
@@ -278,8 +278,8 @@ describe('a confirmed send to a Spark address', () => {
     expect(direct.readBigUInt64LE(47)).toBe(BigInt(99_045));
     direct.writeBigUInt64LE(BigInt(98_045), 47);
     const lied = { ...sdkLeaf('leaf-sdk'), nodeTx: node.toString('hex'), directTx: direct.toString('hex') };
-    const row = sdkSend({ amountSats: 98_995, amountSat: 98_995, signContext: { purpose: 'send', leaves: [lied] } });
-    await harness.openSend([{ ...row, package: { ...(row.package as object), amountSat: 98_995 } }], () => true);
+    const row = sdkSend({ amountSats: 99_000, amountSat: 99_000, signContext: { purpose: 'send', leaves: [lied] } });
+    await harness.openSend([{ ...row, package: { ...(row.package as object), amountSat: 99_000 } }], () => true);
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     // The refunds of the real leaf, as the SDK built them, are no hashes the device computed: it signs none of them.
     for (const variant of VARIANTS) {
@@ -299,7 +299,11 @@ describe('a confirmed Lightning send', () => {
     const harness = await startSession();
     harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
     const target = { type: 'lightning', bolt11: INVOICE };
-    const row = sdkSend({ destination: INVOICE, kind: 'bolt11', target, amountSats: null });
+    // A Lightning payment has a fee, which the service provider takes: 99 995 sats and 5, the leaf's 100 000.
+    const row = sdkSend(
+      { destination: INVOICE, kind: 'bolt11', target, amountSats: null },
+      { ...SEND_1, amountSat: 99_995, feeSat: 5 },
+    );
     const pkg = { ...(row.package as { prepareTransfer: object }), target };
     const transfer = { ...pkg.prepareTransfer, receiverPublicKey: SSP };
     harness.api.sparkCreateSend.mockResolvedValueOnce({ ...row, package: { ...pkg, prepareTransfer: transfer } });
@@ -332,7 +336,7 @@ describe('a confirmed Lightning send', () => {
 describe('a leaf swap', () => {
   /** The send of 100 000 sats to the SDK's receiver, waiting for a leaf swap of `swapSats`. */
   const sdkSwap = (swapSats: number) =>
-    swapSend({ ...SEND_1, address: RECEIVER_ADDRESS, amountSat: 99_995, feeSat: 5 }, swapSats, { amountSats: 99_995 });
+    swapSend({ ...SEND_1, address: RECEIVER_ADDRESS, amountSat: 100_000 }, swapSats, { amountSats: 100_000 });
 
   /** A session whose user confirmed that send with its swap, when the swap may be confirmed at all. */
   async function confirmedSdkSwap(swapSats: number): Promise<Harness> {

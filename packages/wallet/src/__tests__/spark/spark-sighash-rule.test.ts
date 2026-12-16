@@ -394,6 +394,17 @@ describe('FROST rule: what a package must be before the device signs it', () => 
     await refused(row({ signContext: signContext('send', ['leaf-p'], 1005) }, twice), 'leaves');
   });
 
+  it('signs no package whose leaf is held under the key of another leaf: the key tweak goes to the node it names', async () => {
+    // The device checks the value and the refunds of the leaf `key-p`, while the signer gives the leaf `node-p` away.
+    const context = signContext('send', ['key-p'], 1005);
+    await refused(row({ signContext: context }, [transferLeaf('node-p', 'key-p')]), 'leaf-key');
+    // Also next to an honest leaf, and for a leaf that names no node at all.
+    const pair = { purpose: 'send', leaves: [leafData('leaf-0', 1000), leafData('key-1', 5)] };
+    await refused(row({ signContext: pair }, [transferLeaf('leaf-0'), transferLeaf('node-1', 'key-1')]), 'leaf-key');
+    const bare = { signingKey: { derivedFrom: { id: 'key-p' } } };
+    await refused(row({ signContext: context }, [bare]), 'leaf-key');
+  });
+
   it.each([
     ['one sat more than the confirmed amount and fee', [1006]],
     ['one sat less', [1004]],
@@ -430,7 +441,9 @@ describe('FROST rule: what a package must be before the device signs it', () => 
     const harness = await startSession();
     // An invoice with two payment hashes, as the user pasted it; the server prepares a send to it.
     const invoice = invoiceOf('lnbc10u', paymentHashField('ab'.repeat(32)), paymentHashField('cd'.repeat(32)));
-    const prepared = preparedSend({ ...SEND_1, receiverPublicKey: SSP }, [transferLeaf('leaf-p')]);
+    const prepared = preparedSend({ ...SEND_1, amountSat: 1000, feeSat: 5, receiverPublicKey: SSP }, [
+      transferLeaf('leaf-p'),
+    ]);
     const target = { type: 'lightning', bolt11: invoice };
     harness.api.sparkCreateSend.mockResolvedValueOnce({
       ...prepared,
@@ -464,27 +477,39 @@ describe('FROST rule: a leaf swap inside a confirmed send', () => {
   it('signs the refunds of the swapped leaves that pay the pinned service provider, the cpfp one also with an adaptor', async () => {
     // The user confirmed a swap of 2000 sats: the two leaves of 1000 the 1005 sats of the send need.
     const harness = await confirmedSwap(2000);
-    expect(await harness.transfer(JOB, [transferLeaf('leaf-w'), transferLeaf('node-v', 'key-v')])).toBe('signed');
+    expect(await harness.transfer(JOB, [transferLeaf('leaf-w'), transferLeaf('leaf-v')])).toBe('signed');
     // As the SDK asks (`submit_swap`): the cpfp refunds with the adaptor, the direct ones without.
     expect(
       await harness.frost(
         JOB,
         refundJob('swap', 'leaf-w', { change: adaptor }),
-        refundJob('swap', 'key-v', { change: adaptor }),
+        refundJob('swap', 'leaf-v', { change: adaptor }),
       ),
     ).toBe('signed');
     expect(await harness.frost(JOB, refundJob('swap', 'leaf-w', { variant: 'direct' }))).toBe('signed');
     // A direct refund never with an adaptor.
-    expect(await harness.frost(JOB, refundJob('swap', 'key-v', { variant: 'direct', change: adaptor }))).toBe(REFUSED);
-    expect(await harness.frost(JOB, refundJob('swap', 'key-v', { variant: 'directFromCpfp', change: adaptor }))).toBe(
+    expect(await harness.frost(JOB, refundJob('swap', 'leaf-v', { variant: 'direct', change: adaptor }))).toBe(REFUSED);
+    expect(await harness.frost(JOB, refundJob('swap', 'leaf-v', { variant: 'directFromCpfp', change: adaptor }))).toBe(
       REFUSED,
     );
-    expect(await harness.frost(JOB, refundJob('swap', 'key-v', { variant: 'directFromCpfp' }))).toBe('signed');
-    // The leaf is known by the key it is held under, not by its node id.
-    expect(await harness.frost(JOB, refundJob('swap', 'node-v'))).toBe(REFUSED);
+    expect(await harness.frost(JOB, refundJob('swap', 'leaf-v', { variant: 'directFromCpfp' }))).toBe('signed');
+    // No refund of a leaf the swap did not name.
+    expect(await harness.frost(JOB, refundJob('swap', 'leaf-u'))).toBe(REFUSED);
     // A refund of a swapped leaf to anyone else, also to the receiver of the send.
     expect(await harness.frost(JOB, refundJob('send', 'leaf-w', { variant: 'directFromCpfp' }))).toBe(REFUSED);
     expect(signedHashes(harness)).toHaveLength(4);
+    await harness.session.disconnect();
+  });
+
+  it('answers no swap whose leaf is held under the key of another leaf, and keeps the swap of the confirmation', async () => {
+    // The device would check the value and the refunds of `key-v`, while the signer gives the leaf `node-v` away.
+    const harness = await confirmedSwap(2000);
+    expect(await harness.transfer(JOB, [transferLeaf('leaf-w'), transferLeaf('node-v', 'key-v')])).toBe(REFUSED);
+    expect(await harness.transfer(JOB, [transferLeaf('node-w', 'leaf-w'), transferLeaf('leaf-v')])).toBe(REFUSED);
+    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    expect(await harness.frost(JOB, refundJob('swap', 'key-v'))).toBe(REFUSED);
+    // A refused swap uses the confirmation not up: the honest one is answered.
+    expect(await harness.transfer(JOB, [transferLeaf('leaf-w'), transferLeaf('leaf-v')])).toBe('signed');
     await harness.session.disconnect();
   });
 

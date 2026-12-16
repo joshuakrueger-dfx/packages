@@ -14,7 +14,7 @@ import type { SparkRefundSequences, SparkRefundVariant } from '../../index';
 import type { SparkDeviceSessionOptions } from '../../index';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 import type { SdkExternalSigners } from '../../spark/sdk-types';
-import { invoiceFor } from './bolt11-vectors';
+import { BOLT11_DONATION, invoiceFor } from './bolt11-vectors';
 import {
   apiError,
   claimLeaf,
@@ -103,14 +103,17 @@ export interface SendShape {
   address?: string;
 }
 
-/** A prepared Spark-address send to {@link RECEIVER} whose package gives away `leaves`. */
+/**
+ * A prepared Spark-address send to {@link RECEIVER} whose package gives away `leaves`: by default 1005 sats without a
+ * fee, as SDK 0.28.3 builds every package to a Spark address (`build_spark_package`).
+ */
 export function preparedSend(
   send: SendShape,
   leaves: unknown[],
   change: Partial<WalletSparkSend> = {},
 ): WalletSparkSend {
-  const amountSat = send.amountSat ?? 1000;
-  const feeSat = send.feeSat ?? 5;
+  const amountSat = send.amountSat ?? 1005;
+  const feeSat = send.feeSat ?? 0;
   const pkg = {
     type: 'transfer',
     prepareTransfer: {
@@ -129,7 +132,7 @@ export function preparedSend(
     destination: send.address ?? RECEIVER.address,
     kind: 'sparkAddress',
     invoiceExpiresAt: null,
-    amountSats: 1000,
+    amountSats: amountSat,
     amountFiat: null,
     rate: null,
     clientRequestId: send.clientRequestId,
@@ -149,6 +152,17 @@ export function preparedSend(
   };
   // The sync service hands the sign context of the package over with it: the leaves and their values.
   return { ...withSignContext(row), ...change };
+}
+
+/**
+ * `row` ({@link preparedSend} or {@link swapSend}) as a payment of the amount-less invoice {@link BOLT11_DONATION}: a
+ * Lightning payment, whose fee the service provider takes. Give the send `receiverPublicKey: SSP`.
+ */
+export function asLightning(row: WalletSparkSend): WalletSparkSend {
+  const invoice = { destination: BOLT11_DONATION, kind: 'bolt11' as const };
+  if (!row.package) return { ...row, ...invoice };
+  const target = { type: 'lightning', bolt11: BOLT11_DONATION };
+  return { ...row, ...invoice, target, package: { ...(row.package as object), target } };
 }
 
 /**

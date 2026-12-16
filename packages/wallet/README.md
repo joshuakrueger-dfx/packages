@@ -311,13 +311,16 @@ seed, and only as ciphertext (section "Imported seeds").
   client for the session's network
   (`SPARK_NETWORKS[network].sspIdentityPublicKey`, from `defaultConfig(network)` of SDK 0.28.3); a BOLT11 amount is read from the
   invoice on the device (`decodeBolt11`), an amount-less invoice takes the amount the user entered, a Spark address
-  exactly the requested `amountSats`; amount plus fee stay within `maxTotalSats` when the caller gave one; the package
-  has not expired. Then `confirm` shows amount, fee and total, the device signs
+  exactly the requested `amountSats`; a send to a Spark address has no fee (`fee` otherwise: every leaf of such a
+  transfer goes to the receiver, so a "fee" would be more money for the receiver, and SDK 0.28.3 builds such a package
+  with a fee of 0, `build_spark_package`); amount plus fee stay within `maxTotalSats` when the caller gave one; the
+  package has not expired. Then `confirm` shows amount, fee and total, the device signs
   `package.prepareTransfer` and posts the signature. A mismatch throws `SparkSendMismatchError`; nothing is signed.
 - **What binds the total:** `maxTotalSats` is optional on every send. Without it the bound is what the user confirms:
   `confirm` gets `amountSat`, `feeSat` and `totalSat` of the prepared package, and the device signs only that package;
   a package renewed after the yes is never signed with a higher fee (next point). The amount is checked on the device as
-  above. The fee is not: without `maxTotalSats` the fee is whatever wallet-api prepared, the package applies no limit
+  above, and so is the fee of a send to a Spark address, which must be 0. The fee of a Lightning payment is not:
+  without `maxTotalSats` the fee is whatever wallet-api prepared, the package applies no limit
   of its own, and the user's confirmation of the shown fee is its only guard. So the screen must show the fee and the
   total before `confirm` answers `true`. With `maxTotalSats` a total above it is refused (`total`) before the user is
   asked.
@@ -337,9 +340,9 @@ seed, and only as ciphertext (section "Imported seeds").
   `@dfx.swiss/core`). `swap.sats` is the value of the leaves that go to the service provider, which sends leaves of
   the same total back in the denominations the payment needs. `send()` treats such a row as a swap to confirm:
   1. **Checked before the user is asked** (`checkSparkSwapSend`): the amount is the one the user entered or the
-     invoice carries, for an amount in fiat the quote fits (`checkSparkFiatQuote`), amount plus fee stay within
-     `maxTotalSats`, and `swap.sats` is whole sats above zero (`SparkSendMismatchError`: `amount`, `total`, `fiat`,
-     `rate`, `amount-invalid`, `swap`). A swap above `SPARK_SWAP_MAX_SATS` (1 000 000 sats) is refused here, before
+     invoice carries, for an amount in fiat the quote fits (`checkSparkFiatQuote`), a send to a Spark address has no
+     fee, amount plus fee stay within `maxTotalSats`, and `swap.sats` is whole sats above zero
+     (`SparkSendMismatchError`: `amount`, `fee`, `total`, `fiat`, `rate`, `amount-invalid`, `swap`). A swap above `SPARK_SWAP_MAX_SATS` (1 000 000 sats) is refused here, before
      the question, with `SparkSwapTooLargeError` (code `spark-swap-too-large`, with `swapSats` and `maxSwapSats`; its
      message is the sentence `SPARK_SWAP_TOO_LARGE_MESSAGE` for the user). The send is closed with `policy`.
   2. **One confirmation.** `confirm` gets `amountSat`, `feeSat`, `totalSat` and `swapSats` (`null` for a send
@@ -830,6 +833,13 @@ the device would sign the direct refund of that leaf, past the value rule, the c
 Every pair of node and direct transaction in the SDK's vectors is such a twin, and both spend one output, so only one
 of them can confirm and the direct one is worth no more. The renewal applies the same check to the leaf it renews.
 `spark-dishonest-server-direct-tx.test.ts` runs it against a dishonest sync service, with the real SDK's signer.
+
+Each leaf of a `prepareTransfer` (the package of a send, a leaf swap) names two ids: `nodeId`, the leaf whose key
+the signer tweaks away to the receiver, and `signingKey.derivedFrom`, the id the key it is held under is derived
+from, by which the device finds the leaf's data in the context and checks its value and its refunds. Both must be the
+same id (`sparkTransferLeafKeysBound`), otherwise the request is refused with `leaf-key`: a leaf whose ids differ
+would give away another leaf than the one the device checked. SDK 0.28.3 sends and swaps only leaves held under the
+key of their own node id (`leaves_to_send` and `with_node_id_keys`, `crates/spark`), so no honest transfer is refused.
 
 **What the refunds pay, and when the device expects them.** The output script is never taken from a request:
 

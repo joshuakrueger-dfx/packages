@@ -361,7 +361,7 @@ export {
 } from './spark/device/spark-login-challenge';
 export type { SparkLoginChallenge, SparkLoginChallengeRefusal } from './spark/device/spark-login-challenge';
 export { SPARK_CLAIM_JOBS, SPARK_MAX_OPEN_CLAIMS, SparkClaimRule } from './spark/device/spark-claim-rule';
-export { sparkClaimLeafIds, sparkTransferLeafIds } from './spark/device/spark-leaf-rule';
+export { sparkClaimLeafIds, sparkTransferLeafIds, sparkTransferLeafKeysBound } from './spark/device/spark-leaf-rule';
 export {
   SPARK_MAX_JOB_SIGHASHES,
   SPARK_MAX_SIGHASH_JOBS,

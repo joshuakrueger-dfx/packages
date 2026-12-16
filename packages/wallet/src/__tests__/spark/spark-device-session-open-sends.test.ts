@@ -53,7 +53,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
       threshold: 2,
     },
     amountSat: 1000,
-    feeSat: 5,
+    feeSat: 0,
     target: { type: 'spark', address: RECEIVER.address },
     ...packageChange,
   };
@@ -160,7 +160,7 @@ describe('resuming a send from its row, with nothing stored on the device', () =
     ['a send in sats to a Spark address', sendRow('prepared'), { destination: RECEIVER.address, amountSats: 1000 }],
     [
       'a send in fiat, by the fiat amount as entered',
-      sendRow('prepared', { amountSats: FIAT_SATS, amountFiat: FIAT, rate: RATE }, { amountSat: FIAT_SATS, feeSat: 3 }),
+      sendRow('prepared', { amountSats: FIAT_SATS, amountFiat: FIAT, rate: RATE }, { amountSat: FIAT_SATS, feeSat: 0 }),
       { destination: RECEIVER.address, amountFiat: FIAT },
     ],
     [

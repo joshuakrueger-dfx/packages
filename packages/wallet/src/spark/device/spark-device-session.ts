@@ -75,7 +75,7 @@ import {
 import { SPARK_CLAIM_JOBS, SparkClaimRule } from './spark-claim-rule';
 import { sparkRenewalSighashes } from './spark-renewal';
 import { SparkHeldLeafRule } from './spark-held-leaf-rule';
-import { sparkClaimLeafIds, sparkTransferLeafIds } from './spark-leaf-rule';
+import { sparkClaimLeafIds, sparkTransferLeafIds, sparkTransferLeafKeysBound } from './spark-leaf-rule';
 import { sparkHtlcScript, sparkKeyScript } from './spark-refund-tx';
 import {
   checkSparkSendValue,
@@ -1340,6 +1340,8 @@ export class SparkDeviceSession implements SparkWalletSession {
     const leafIds = sparkTransferLeafIds(transfer);
     // A leaf of the package that names no key is no leaf the device can sign for.
     if (leafIds.length !== transfer.leaves.length) throw new SparkSighashError('leaves');
+    // The key tweak goes to the leaf `nodeId`, the checks below to the leaf its key is derived from: one leaf.
+    if (!sparkTransferLeafKeysBound(transfer)) throw new SparkSighashError('leaf-key');
     const refunds = sparkExpectedSighashes({ context, purpose: 'send', leafIds, script: () => script, htlc });
     checkSparkSendValue(refunds.values, totalSats);
     return refunds.expected;
@@ -1375,6 +1377,7 @@ export class SparkDeviceSession implements SparkWalletSession {
       if (!Array.isArray(transfer.leaves) || leafIds.length !== transfer.leaves.length) {
         throw new SparkSighashError('leaves');
       }
+      if (!sparkTransferLeafKeysBound(transfer)) throw new SparkSighashError('leaf-key');
       const script = sparkKeyScript(hexToBytes(this.sspKey()));
       const refunds = sparkExpectedSighashes({ context, purpose: 'swap', leafIds, script: () => script });
       checkSparkSwapValue(refunds.values, bound.totalSats, shownSats);

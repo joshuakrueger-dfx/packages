@@ -83,7 +83,7 @@ describe('one signed package per confirmation', () => {
     const { api, signers, session } = harness;
     api.sparkCreateSend.mockResolvedValueOnce(rows()[0]);
     const result = session
-      .send({ destination: RECEIVER.address, amountSats: 1000, clientRequestId: SEND_1.clientRequestId }, () => true, {
+      .send({ destination: RECEIVER.address, amountSats: 1005, clientRequestId: SEND_1.clientRequestId }, () => true, {
         // The app declines the send while the device is about to sign it.
         onProgress: ({ stage, sendId }) => {
           if (stage === 'signing') void session.declineSend(sendId as string).catch(() => undefined);

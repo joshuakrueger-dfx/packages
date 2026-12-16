@@ -46,7 +46,7 @@ const RECEIVER_KEY = Array.from(hexToBytes(RECEIVER.identityPublicKey));
 const SSP = Array.from(hexToBytes(SPARK_SSP_IDENTITY_PUBLIC_KEY));
 const REQUEST_ID = '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01';
 const MADE_ID = '11111111-2222-4333-8444-555555555555';
-const REQUEST = { destination: RECEIVER.address, amountSats: 1000, maxTotalSats: 1005, clientRequestId: REQUEST_ID };
+const REQUEST = { destination: RECEIVER.address, amountSats: 1005, maxTotalSats: 1005, clientRequestId: REQUEST_ID };
 const FIAT = { amount: '10.50', currency: 'chf' as const };
 const RATE = { currency: 'chf', price: 72514.31, time: '2026-12-01T11:59:50.000Z' };
 /** 10.50 CHF at 72514.31 CHF per bitcoin, rounded up to the next sat (the example of wallet-api's README). */
@@ -54,7 +54,10 @@ const FIAT_SATS = 14480;
 
 type Row = WalletSparkSend;
 
-/** A send as wallet-api answers it; `prepared` carries a package for the Spark address of {@link RECEIVER}. */
+/**
+ * A send as wallet-api answers it; `prepared` carries a package for the Spark address of {@link RECEIVER}: 1005 sats
+ * without a fee, as SDK 0.28.3 builds a package to a Spark address.
+ */
 function sendRow(status: string, change: Partial<Row> = {}, packageChange: Record<string, unknown> = {}): Row {
   const ready = status === 'prepared';
   const pkg = {
@@ -66,8 +69,8 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
       operatorRecipients: OPERATOR_RECIPIENTS,
       threshold: 2,
     },
-    amountSat: 1000,
-    feeSat: 5,
+    amountSat: 1005,
+    feeSat: 0,
     target: { type: 'spark', address: RECEIVER.address },
     ...packageChange,
   };
@@ -76,7 +79,7 @@ function sendRow(status: string, change: Partial<Row> = {}, packageChange: Recor
     destination: RECEIVER.address,
     kind: 'sparkAddress',
     invoiceExpiresAt: null,
-    amountSats: 1000,
+    amountSats: 1005,
     amountFiat: null,
     rate: null,
     clientRequestId: REQUEST_ID,
@@ -102,12 +105,12 @@ function fiatRow(change: Partial<Row> = {}, packageChange: Record<string, unknow
   return sendRow(
     'prepared',
     { amountSats: FIAT_SATS, amountFiat: FIAT, rate: RATE, ...change },
-    { amountSat: FIAT_SATS, feeSat: 3, ...packageChange },
+    { amountSat: FIAT_SATS, ...packageChange },
   );
 }
 
 /** A prepared send of the 250 000 sat example invoice, paid through the SSP. */
-function invoiceRow(status = 'prepared', change: Partial<Row> = {}): Row {
+function invoiceRow(status = 'prepared', change: Partial<Row> = {}, packageChange: Record<string, unknown> = {}): Row {
   return sendRow(
     status,
     {
@@ -128,6 +131,7 @@ function invoiceRow(status = 'prepared', change: Partial<Row> = {}): Row {
       amountSat: 250_000,
       feeSat: 12,
       target: { type: 'lightning', bolt11: BOLT11_250K },
+      ...packageChange,
     },
   );
 }
@@ -268,7 +272,7 @@ describe('SparkDeviceSession.send: request id and amount', () => {
 
     expect((await outcome).result?.outcome).toBe('published');
     expect(context.api.sparkCreateSend).toHaveBeenCalledWith(
-      { destination: RECEIVER.address, amountSats: 1000, clientRequestId: REQUEST_ID },
+      { destination: RECEIVER.address, amountSats: 1005, clientRequestId: REQUEST_ID },
       'tok',
     );
     expect(progress[0]).toEqual({ stage: 'creating', clientRequestId: REQUEST_ID });
@@ -481,8 +485,8 @@ describe('SparkDeviceSession.send: confirmation and signature', () => {
         id: 's-1',
         clientRequestId: REQUEST_ID,
         destination: { kind: 'spark', address: RECEIVER.address, identityPublicKey: RECEIVER.identityPublicKey },
-        amountSat: 1000,
-        feeSat: 5,
+        amountSat: 1005,
+        feeSat: 0,
         totalSat: 1005,
         swapSats: null,
         amountFiat: null,
@@ -593,7 +597,9 @@ describe('SparkDeviceSession.send: confirmation and signature', () => {
 
   it.each([
     ['another amount', sendRow('prepared', { amountSat: 2000 }, { amountSat: 2000 }), 'amount'],
-    ['a fee above the maximum', sendRow('prepared', { feeSat: 6 }, { feeSat: 6 }), 'total'],
+    // A send to a Spark address has no fee: every leaf goes to the receiver, a fee as well.
+    ['a fee to a Spark address', sendRow('prepared', { feeSat: 1 }, { feeSat: 1 }), 'fee'],
+    ['a fee of 50 000 sats to a Spark address', sendRow('prepared', { feeSat: 50_000 }, { feeSat: 50_000 }), 'fee'],
     ['another receiver', sendRow('prepared', {}, { prepareTransfer: { receiverPublicKey: SSP } }), 'receiver'],
     [
       'another target',
@@ -670,8 +676,8 @@ describe('SparkDeviceSession.send: amount in fiat', () => {
     expect(shown).toHaveLength(1);
     expect(shown[0]).toMatchObject({
       amountSat: FIAT_SATS,
-      feeSat: 3,
-      totalSat: FIAT_SATS + 3,
+      feeSat: 0,
+      totalSat: FIAT_SATS,
       amountFiat: FIAT,
       rate: RATE,
       renewals: 0,
@@ -734,22 +740,22 @@ describe('SparkDeviceSession.send: amount in fiat', () => {
   it('holds a maximum the user gave next to the fiat amount', async () => {
     const context = await start();
     context.api.sparkCreateSend.mockResolvedValue(fiatRow());
-    const { confirm, outcome } = send(context, { ...request, maxTotalSats: FIAT_SATS + 2 });
+    const { confirm, outcome } = send(context, { ...request, maxTotalSats: FIAT_SATS - 1 });
 
     expect(((await outcome).error as SparkSendMismatchError).mismatch).toBe('total');
     expect(confirm).not.toHaveBeenCalled();
 
     context.api.sparkCreateSend.mockResolvedValue(fiatRow());
     context.api.sparkSignSend.mockResolvedValue(fiatRow({ status: 'published' }));
-    const within = send(context, { ...request, maxTotalSats: FIAT_SATS + 3 });
+    const within = send(context, { ...request, maxTotalSats: FIAT_SATS });
     expect((await within.outcome).result?.outcome).toBe('published');
   });
 
-  it('rejects a renewed package that costs more than the user confirmed, and signs nothing', async () => {
+  it('rejects a renewed package that costs more than the user confirmed (a fee to the Spark address), and signs nothing', async () => {
     const context = await start();
     const { api, signers } = context;
     api.sparkCreateSend.mockResolvedValue(fiatRow());
-    // The package runs out while the user decides; the renewed one has a higher fee.
+    // The package runs out while the user decides; the renewed one has a fee, which a Spark address never has.
     api.sparkRenewSend.mockResolvedValue(sendRow('requested', { amountSats: FIAT_SATS, amountFiat: FIAT, rate: RATE }));
     api.sparkSend.mockImplementation(async () => fiatRow({ feeSat: 4 }, { feeSat: 4 }));
     const { shown, outcome } = send(context, request, (_prepared, call) => {
@@ -758,9 +764,9 @@ describe('SparkDeviceSession.send: amount in fiat', () => {
     });
     await tick();
 
-    expect((await outcome).error).toMatchObject({ code: 'spark-fee-increased', confirmedFeeSat: 3, feeSat: 4 });
+    expect((await outcome).error).toMatchObject({ code: 'spark-send-mismatch', mismatch: 'fee' });
     expect(shown.map((prepared) => [prepared.feeSat, prepared.totalSat, prepared.renewals])).toEqual([
-      [3, FIAT_SATS + 3, 0],
+      [0, FIAT_SATS, 0],
     ]);
     expect(api.sparkRenewSend).toHaveBeenCalledTimes(1);
     expect(signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
@@ -829,20 +835,22 @@ describe('SparkDeviceSession.send: renewing a package', () => {
   });
 
   it('asks again when the renewed package has another fee', async () => {
+    // A Lightning payment: a send to a Spark address has no fee.
     const context = await start();
     const { api } = context;
-    api.sparkCreateSend.mockResolvedValue(sendRow('prepared'));
-    api.sparkRenewSend.mockResolvedValue(sendRow('requested'));
-    api.sparkSend.mockImplementation(async () => sendRow('prepared', { feeSat: 4 }, { feeSat: 4 }));
+    api.sparkCreateSend.mockResolvedValue(invoiceRow());
+    api.sparkRenewSend.mockResolvedValue(invoiceRow('requested'));
+    api.sparkSend.mockImplementation(async () => invoiceRow('prepared', { feeSat: 11 }, { feeSat: 11 }));
     api.sparkSignSend.mockResolvedValue(sendRow('published'));
-    const { shown, outcome } = send(context, REQUEST, (_prepared, call) => {
+    const request = { destination: BOLT11_250K, clientRequestId: REQUEST_ID };
+    const { shown, outcome } = send(context, request, (_prepared, call) => {
       if (call === 1) jest.setSystemTime(Date.now() + 120_000);
       return true;
     });
     await tick();
 
     expect((await outcome).result?.outcome).toBe('published');
-    expect(shown.map((prepared) => prepared.feeSat)).toEqual([5, 4]);
+    expect(shown.map((prepared) => prepared.feeSat)).toEqual([12, 11]);
   });
 
   it('renews when the user asks for a current package, and confirms that one', async () => {

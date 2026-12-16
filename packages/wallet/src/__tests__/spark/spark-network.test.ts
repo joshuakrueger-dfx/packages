@@ -339,7 +339,7 @@ describe.each(SPARK_NETWORK_NAMES)('destinations and packages of a %s session', 
       amountSats: 1000,
       maxTotalSats: 1005,
     };
-    const sparkRow = prepared({ type: 'spark', address: ADDRESS[network] }, 1000, 5, RECEIVER_KEY);
+    const sparkRow = prepared({ type: 'spark', address: ADDRESS[network] }, 1000, 0, RECEIVER_KEY);
     expect(checkSparkSend(sparkRow, spark, { now: NOW, network }).receiverPublicKey).toEqual(RECEIVER_KEY);
 
     const lightning = { destination: parseSparkDestination(INVOICE[network], network), maxTotalSats: 250_012 };
@@ -358,7 +358,7 @@ describe.each(SPARK_NETWORK_NAMES)('destinations and packages of a %s session', 
 
   it('refuses a package for a destination of the other network, although everything else matches', () => {
     const spark = { destination: parseSparkDestination(ADDRESS[other], other), amountSats: 1000, maxTotalSats: 1005 };
-    const sparkRow = prepared({ type: 'spark', address: ADDRESS[other] }, 1000, 5, RECEIVER_KEY);
+    const sparkRow = prepared({ type: 'spark', address: ADDRESS[other] }, 1000, 0, RECEIVER_KEY);
     expect(checkSparkSend(sparkRow, spark, { now: NOW, network: other }).transferId).toBe('t');
     expect(mismatchOf(() => checkSparkSend(sparkRow, spark, { now: NOW, network }))).toBe('network');
 
@@ -373,7 +373,7 @@ describe.each(SPARK_NETWORK_NAMES)('destinations and packages of a %s session', 
       amountSats: 1000,
       maxTotalSats: 1005,
     };
-    const row = prepared({ type: 'spark', address: ADDRESS[other] }, 1000, 5, RECEIVER_KEY);
+    const row = prepared({ type: 'spark', address: ADDRESS[other] }, 1000, 0, RECEIVER_KEY);
     expect(mismatchOf(() => checkSparkSend(row, spark, { now: NOW, network }))).toBe('target');
   });
 
@@ -526,6 +526,8 @@ describe('SparkDeviceSession on a network', () => {
 
   function sendRow(network: SparkNetwork, status: string, target: unknown, receiver: number[], amountSat = 1000) {
     const ready = status === 'prepared';
+    // A Lightning payment has a fee; a send to a Spark address has none.
+    const feeSat = (target as { type?: unknown } | null)?.type === 'spark' ? 0 : 5;
     const pkg = {
       type: 'transfer',
       prepareTransfer: {
@@ -536,7 +538,7 @@ describe('SparkDeviceSession on a network', () => {
         threshold: 2,
       },
       amountSat,
-      feeSat: 5,
+      feeSat,
       target,
     };
     return withSignContext({
@@ -546,7 +548,7 @@ describe('SparkDeviceSession on a network', () => {
       status,
       package: ready ? pkg : null,
       amountSat: ready ? amountSat : null,
-      feeSat: ready ? 5 : null,
+      feeSat: ready ? feeSat : null,
       target: ready ? target : null,
       paymentId: null,
       errorCode: null,

@@ -249,7 +249,7 @@ describe('SparkDeviceSession: a signer call that hangs', () => {
         threshold: 2,
       },
       amountSat: 1000,
-      feeSat: 5,
+      feeSat: 0,
       target: { type: 'spark', address: RECEIVER.address },
     };
     api.sparkCreateSend.mockResolvedValue(
@@ -260,7 +260,7 @@ describe('SparkDeviceSession: a signer call that hangs', () => {
         package: pkg,
         amountSats: 1000,
         amountSat: 1000,
-        feeSat: 5,
+        feeSat: 0,
         signedAt: null,
         expiresAt: new Date(Date.now() + 120_000).toISOString(),
       } as unknown as WalletSparkSend),

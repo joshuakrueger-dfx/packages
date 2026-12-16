@@ -55,7 +55,7 @@ function sendRow(status: string): WalletSparkSend {
       threshold: 2,
     },
     amountSat: 1000,
-    feeSat: 5,
+    feeSat: 0,
     target: { type: 'spark', address: RECEIVER.address },
   };
   return withSignContext({
@@ -70,7 +70,7 @@ function sendRow(status: string): WalletSparkSend {
     status,
     package: ready ? pkg : null,
     amountSat: ready ? 1000 : null,
-    feeSat: ready ? 5 : null,
+    feeSat: ready ? 0 : null,
     target: ready ? pkg.target : null,
     paymentId: null,
     errorCode: null,

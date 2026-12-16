@@ -17,6 +17,7 @@ import {
   transferLeaf,
 } from './fake-signers';
 import {
+  asLightning,
   CLAIM,
   flush,
   NOW,
@@ -94,7 +95,7 @@ describe('a send is bound at the confirmation, not at its creation', () => {
       () => new Promise((resolve) => (answer = resolve)),
     );
     expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm.mock.calls[0][0]).toMatchObject({ amountSat: 1000, feeSat: 5, totalSat: 1005, swapSats: 1000 });
+    expect(confirm.mock.calls[0][0]).toMatchObject({ amountSat: 1005, feeSat: 0, totalSat: 1005, swapSats: 1000 });
     // The swap is on the screen; the server asks for it already.
     expect(await askAll(harness)).toEqual([REFUSED, REFUSED, REFUSED, REFUSED, REFUSED, REFUSED]);
     expect(harness.signerCalls()).toEqual([]);
@@ -137,11 +138,13 @@ describe('a send is bound at the confirmation, not at its creation', () => {
   it('is unbound again when the user, after a yes whose package ran out, asks for a current package', async () => {
     const harness = await startSession();
     const later = { expiresAt: new Date(NOW + 3_600_000).toISOString() };
+    // A Lightning payment of 1000 sats with a fee of 5, which the service provider takes.
+    const shape = { ...SEND_1, amountSat: 1000, receiverPublicKey: SSP };
     const rows = [
-      preparedSend(SEND_1, [transferLeaf('leaf-p')]),
+      asLightning(preparedSend({ ...shape, feeSat: 5 }, [transferLeaf('leaf-p')])),
       // Renewed after the yes with a lower fee: shown and confirmed again.
-      preparedSend({ ...SEND_1, feeSat: 4 }, [transferLeaf('leaf-p')], later),
-      preparedSend({ ...SEND_1, feeSat: 4 }, [transferLeaf('leaf-p')], later),
+      asLightning(preparedSend({ ...shape, feeSat: 4 }, [transferLeaf('leaf-p')], later)),
+      asLightning(preparedSend({ ...shape, feeSat: 4 }, [transferLeaf('leaf-p')], later)),
     ];
     const { confirm } = await harness.openSend(rows, (asked) => {
       if (asked === 1) {

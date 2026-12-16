@@ -51,6 +51,11 @@ export type SparkSighashMismatch =
   | 'purpose'
   /** The context does not name exactly the leaves of the request, each once. */
   | 'leaves'
+  /**
+   * A leaf of a transfer is not held under the key derived from its own node id (`nodeId` and
+   * `signingKey.derivedFrom` differ): the key tweak would give away another leaf than the one the device checked.
+   */
+  | 'leaf-key'
   /** A node or direct transaction is no transaction of a leaf: unreadable, or not exactly one input. */
   | 'transaction'
   /** A node or direct transaction does not pay the script of the leaf's verifying key. */
