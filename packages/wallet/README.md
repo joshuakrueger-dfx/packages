@@ -974,8 +974,20 @@ request is refused with `policy`):
 - every FROST job of the request is the hash of one of the transactions the device built, for the leaf id the key
   is derived from and for the leaf's verifying key, without an adaptor, no hash twice (`renew-hash`), and none the
   device's signer has signed five times already (`renew-replay`; "A bounded repeat" below);
-- the request comes in a sync (job `claim`) or in a send the user confirmed (`renew-job`; an unconfirmed send gets
-  public keys only, as always).
+- the request comes in a sync (job `claim`) or in the job of a send this device started or took up (`renew-job`;
+  a receive and the session job get none). In a send it is answered also before the user's confirmation, the one
+  request besides the public keys that is: SDK 0.28.3 renews the leaves it selects for a package while it prepares
+  it (`select_leaves_for_package`, `renew_leaves_timelocks`), before the user sees the package, and a renewal moves
+  nothing. Refused there, the send could not be prepared at all once a leaf of it was due (a leaf passed on 18 times,
+  whose refund timelock is 100, is renewed with the kind `zero` in the next send).
+
+**Live vectors.** `spark-renewal-live-vectors.json` holds renewals the SDK made on a local Spark network (the
+Full-Stack harness's operators and SSP; the SDK as wallet-api runs it, npm `@breeztech/breez-sdk-spark` 0.28.3 with a
+remote signer): two wallets passed one leaf of 4,096 sats back and forth, and after 18 and after 37 transfers the
+receiving wallet renewed it with the kind `zero`, once without and once with a direct transaction. Each vector holds
+the leaf as the wallet held it, the wallet's own public key of the leaf, the four hashes the SDK asked its signer for
+and the transactions the SDK stored afterwards; `spark-renewal.test.ts` builds them all byte for byte. The kinds
+`refund`, `node` and `decrement` did not occur there and have no live vector.
 
 **How the device ties a renewal to its own key, and what it cannot know.** The device talks to no operator, so
 nothing tells it which leaves exist or that the operators hold the other half of a key; a context is the server's
@@ -1102,7 +1114,8 @@ invoice (`ReceivePaymentMethod::SparkInvoice`, `create_spark_invoice`), which wa
 methods, watchtower recovery, `prepareTokenTransaction`, `signSparkInvoice`, `signLeafRefundSpend` and the whole Breez
 signer with `policy`, an unknown method with `unknown-method`. Every request must name a known job, and a `receive`
 or `send` job must be one this device started (`policy` otherwise). In the job of a send the user has not confirmed
-yet, only the two public-key methods are answered; `send` in the table below means a send the user confirmed.
+yet, only the two public-key methods and the renewal of a leaf (`signFrost` with a renewal context) are answered;
+`send` in the table below means a send the user confirmed, except for a renewal.
 
 | Method                        | Jobs                             | What the device checks before the signer is called                                                                                                                                                                                                         | What it cannot check                                                       |
 | ----------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |

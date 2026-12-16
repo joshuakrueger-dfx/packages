@@ -1397,7 +1397,8 @@ export class SparkDeviceSession implements SparkWalletSession {
    * leaf, which it asks its own signer for, and signs only when every FROST job of the request is the hash of one of
    * these transactions, for the leaf id its key is derived from and for the leaf's verifying key, without an
    * adaptor, each once in the request and none its signer has signed five times already. A renewal comes only in a sync (`claim`)
-   * or in a send the user confirmed. Throws when anything of this does not hold; the request is refused then.
+   * or in a send of this device, also one the user has not confirmed yet: the SDK renews the leaves of a package
+   * while it prepares it. Throws when anything of this does not hold; the request is refused then.
    */
   private async renewalHashes(
     request: WalletSparkSignRequest,
@@ -1633,7 +1634,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     // no hash of a payment or a claim. The policy decides everything else about it first.
     const renewal = request.method === 'signFrost' && envelope.context !== undefined;
     const decision = decideSignRequest(
-      { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args },
+      { job: request.job, jobRef: request.jobRef, signer: request.signer, method: request.method, args, renewal },
       {
         receives: this.receives,
         sends: this.boundSends,

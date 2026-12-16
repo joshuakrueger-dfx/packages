@@ -6,12 +6,14 @@
  *   wallet's own key of the leaf.
  *
  * The expected transactions and hashes are the SDK's own: `fixtures/spark-renewal-vectors.json` is recorded from the
- * SDK's builders at tag 0.28.3 (`scripts/kat/spark-renewal-vectors.rs`), for each of the four kinds of a renewal. The
- * second part checks what the builder refuses, with transactions written out in the test.
+ * SDK's builders at tag 0.28.3 (`scripts/kat/spark-renewal-vectors.rs`), for each of the four kinds of a renewal, and
+ * `fixtures/spark-renewal-live-vectors.json` holds two renewals of the kind `zero` the SDK made on a local Spark
+ * network. The second part checks what the builder refuses, with transactions written out in the test.
  */
 import { p2tr } from '@scure/btc-signer';
 import type { WalletSparkRenewKind, WalletSparkRenewLeaf } from '@dfx.swiss/core';
 import fixture from '../fixtures/spark-renewal-vectors.json';
+import live from '../fixtures/spark-renewal-live-vectors.json';
 import {
   buildSparkNodeTxs,
   buildSparkRenewal,
@@ -21,11 +23,13 @@ import {
   SPARK_INITIAL_SEQUENCES,
   SPARK_NODE_RENEWAL_TIMELOCK,
   SPARK_ZERO_SEQUENCES,
+  sparkClaimSequences,
   sparkRenewalSighashes,
   SparkSighashError,
   sparkTimelock,
+  sparkTransferSequences,
 } from '../../index';
-import type { SparkRenewalTx } from '../../index';
+import type { SparkRefundSequences, SparkRenewalTx } from '../../index';
 import { madeUpKey } from './fake-signers';
 
 type Vector = (typeof fixture.vectors)[number];
@@ -126,6 +130,77 @@ describe('buildSparkRenewal: every transaction and every hash of the SDK', () =>
           ? ['CpfpRefund', 'DirectFromCpfpRefund']
           : ['CpfpRefund', 'DirectRefund', 'DirectFromCpfpRefund'],
       );
+    }
+  });
+});
+
+describe('buildSparkRenewal: the renewals the SDK made on a local Spark network', () => {
+  type Live = (typeof live.vectors)[number];
+  /** The leaf as the receiving wallet held it: its refund is the sender's, one step of 100 blocks lower. */
+  const liveLeaf = (vector: Live): WalletSparkRenewLeaf => {
+    const sender = parseSparkTx(bytes(vector.senderRefundTx)).inputs[0].sequence;
+    const claimed = sparkClaimSequences((sparkTransferSequences(sender, false) as SparkRefundSequences).cpfp);
+    return {
+      leafId: vector.leafId,
+      nodeTx: vector.nodeTx,
+      ...(vector.directTx === null ? {} : { directTx: vector.directTx }),
+      refundSequence: (claimed as SparkRefundSequences).cpfp,
+      verifyingKey: vector.verifyingKey,
+      kind: 'zero',
+    };
+  };
+  const txid = (tx: string | Uint8Array) => hex(parseSparkTx(typeof tx === 'string' ? bytes(tx) : tx).txid);
+  const STORED = {
+    CpfpNode: 'nodeTx',
+    DirectNode: 'directTx',
+    CpfpRefund: 'refundTx',
+    DirectFromCpfpRefund: 'directFromCpfpRefundTx',
+  } as const;
+
+  it('are two renewals of the kind zero, of a leaf whose refund timelock ran down to 100, one with a direct transaction', () => {
+    expect(live.vectors.map((vector) => [vector.kind, vector.directTx === null])).toEqual([
+      ['zero', true],
+      ['zero', false],
+    ]);
+    for (const vector of live.vectors) {
+      const leaf = liveLeaf(vector);
+      expect(leaf.refundSequence).toBe(100);
+      expect(sparkTimelock(parseSparkTx(bytes(vector.nodeTx)).inputs[0].sequence)).toBe(0);
+      expect(vector.jobs.map((job) => job.job)).toEqual([
+        'CpfpNode',
+        'DirectNode',
+        'CpfpRefund',
+        'DirectFromCpfpRefund',
+      ]);
+    }
+  });
+
+  it.each(live.vectors.map((vector): [string, Live] => [vector.name, vector]))(
+    'builds every hash the SDK asked for, and the transactions it stored: %s',
+    (_name, vector) => {
+      const built = buildSparkRenewal(liveLeaf(vector), bytes(vector.ownKey));
+      expect(built.map((item) => [item.job, hex(item.sighash)])).toEqual(
+        vector.jobs.map((job) => [job.job, job.sighash]),
+      );
+      // The SDK stored the renewed leaf with exactly these transactions, signed: the same ids.
+      for (const item of built)
+        expect(txid(item.tx)).toBe(txid(vector.stored[STORED[item.job as keyof typeof STORED]]));
+      // Both refunds pay the wallet's own key of the leaf, and both node transactions the leaf's script.
+      for (const item of built) {
+        const script = hex(parseSparkTx(item.tx).outputs[0].script);
+        expect(script).toBe(taproot(item.job.endsWith('Refund') ? vector.ownKey : vector.verifyingKey));
+      }
+    },
+  );
+
+  it('builds other refunds for any other key: the two refunds of the SDK belong to the own key of the leaf alone', () => {
+    for (const vector of live.vectors) {
+      for (const key of [vector.verifyingKey, madeUpKey('another key')]) {
+        const built = buildSparkRenewal(liveLeaf(vector), bytes(key)).map((item) => hex(item.sighash));
+        const sdk = vector.jobs.map((job) => job.sighash);
+        expect(built.slice(0, 2)).toEqual(sdk.slice(0, 2));
+        expect(built.slice(2).some((hash) => sdk.includes(hash))).toBe(false);
+      }
     }
   });
 });

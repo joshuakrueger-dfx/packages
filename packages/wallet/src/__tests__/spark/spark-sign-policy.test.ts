@@ -147,6 +147,37 @@ describe('Spark sign policy: details', () => {
     }
   });
 
+  it('answers a send the user has not confirmed only its public keys and a renewal, and a renewal only in a send of this device', () => {
+    const unconfirmed = { ...context, confirmedSend: () => false };
+    const renewal = (change: Partial<DecodedSignRequest> = {}) => ({
+      ...request('send', 'signFrost'),
+      renewal: true,
+      ...change,
+    });
+    // The renewal is not held to the confirmation; the hashes are the renewal rule's to judge (the session's).
+    const renewing = { ...unconfirmed, sighashes: { allows: () => true } };
+    expect(decideSignRequest(renewal(), renewing)).toEqual({ allow: true });
+    const refused = { allow: false, code: 'policy', reason: 'unconfirmed-send' };
+    // Without the flag, or with it on any other method, the send waits for the user's yes.
+    const others: Partial<DecodedSignRequest>[] = [
+      { renewal: false },
+      { renewal: undefined },
+      { method: 'prepareTransfer', args: ARGS.prepareTransfer },
+      { method: 'prepareClaim', args: ARGS.prepareClaim },
+    ];
+    for (const change of others) {
+      expect(decideSignRequest(renewal(change), renewing)).toEqual(refused);
+      // The same request in a confirmed send is decided by its own rule.
+      expect(decideSignRequest(renewal(change), { ...renewing, confirmedSend: () => true })).not.toEqual(refused);
+    }
+    // A send this device does not know gets nothing, a renewal neither.
+    expect(decideSignRequest(renewal({ jobRef: 's-made-up' }), renewing)).toEqual({
+      allow: false,
+      code: 'policy',
+      reason: 'unbound-job',
+    });
+  });
+
   it('compares the SSP identity in any case and takes another pinned key from the context', () => {
     const upper = { ...context, sspIdentityPublicKey: SPARK_SSP_IDENTITY_PUBLIC_KEY.toUpperCase() };
     expect(decideSignRequest(request('send', 'prepareTransfer'), upper).allow).toBe(true);

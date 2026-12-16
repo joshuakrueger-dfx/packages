@@ -2,7 +2,8 @@
  * THE RENEWAL RULE (README of this package, section "Renewal rule"):
  *
  *   The device signs the renewal of a leaf only when it has itself built every transaction of it and each stays with
- *   the wallet's own key; each hash once, without a confirmation of the user, in a sync or in a confirmed send.
+ *   the wallet's own key; each hash once, without a confirmation of the user, in a sync or in a send of this device
+ *   (also before the user confirmed it: the SDK renews the leaves of a package while it prepares it).
  *
  * The tests run the real `SparkDeviceSession` with its policy and rule; wallet-api and the SDK's signer are fakes.
  * The leaves and hashes are those of Breez SDK Spark 0.28.3 (`fixtures/spark-renewal-vectors.json`). What a dishonest
@@ -10,8 +11,17 @@
  * `spark-renewal.test.ts`.
  */
 import fixture from '../fixtures/spark-renewal-vectors.json';
+import live from '../fixtures/spark-renewal-live-vectors.json';
 import type { WalletSparkRenewLeaf } from '@dfx.swiss/core';
-import { buildSparkRenewal, SPARK_MAX_RENEWED_SIGHASHES, SPARK_RENEWAL_MAX_SIGNATURES } from '../../index';
+import {
+  buildSparkRenewal,
+  parseSparkTx,
+  SPARK_MAX_RENEWED_SIGHASHES,
+  SPARK_RENEWAL_MAX_SIGNATURES,
+  sparkClaimSequences,
+  sparkTransferSequences,
+} from '../../index';
+import type { SparkRefundSequences } from '../../index';
 import { apiError, bytesOf, frostJob, katKeys, transferLeaf } from './fake-signers';
 import {
   CLAIM,
@@ -69,6 +79,20 @@ async function start(): Promise<Harness> {
 const renewal = (harness: Harness, vector: Vector, job = CLAIM, leafId = 'leaf-r') =>
   harness.renew(job, [leafOf(vector, leafId)], ...sdkJobs(vector, leafId));
 
+/** A live vector's leaf as the receiving wallet held it: the sender's refund timelock, one step of 100 blocks lower. */
+function liveLeaf(vector: (typeof live.vectors)[number]): Record<string, unknown> {
+  const sender = parseSparkTx(Uint8Array.from(Buffer.from(vector.senderRefundTx, 'hex'))).inputs[0].sequence;
+  const next = sparkTransferSequences(sender, false) as SparkRefundSequences;
+  return {
+    leafId: vector.leafId,
+    nodeTx: vector.nodeTx,
+    ...(vector.directTx === null ? {} : { directTx: vector.directTx }),
+    refundSequence: (sparkClaimSequences(next.cpfp) as SparkRefundSequences).cpfp,
+    verifyingKey: vector.verifyingKey,
+    kind: vector.kind,
+  };
+}
+
 describe('renewal rule: which requests are renewals', () => {
   it('signs a renewal in a sync, and in a send the user confirmed, with or without a swap', async () => {
     const harness = await start();
@@ -119,16 +143,50 @@ describe('renewal rule: which requests are renewals', () => {
     await harness.session.disconnect();
   });
 
-  it('refuses a renewal in a receive, and one in a send of this device the user has not confirmed', async () => {
+  it('refuses a renewal in a receive and in a send this device does not know', async () => {
     const harness = await start();
     await harness.openReceive('r-1');
-    await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])]);
     expect(await renewal(harness, REFUND, receiveJob('r-1'))).toBe(REFUSED);
-    expect(await renewal(harness, REFUND, sendJob('s-1'))).toBe(REFUSED);
+    expect(await renewal(harness, REFUND, sendJob('s-made-up'))).toBe(REFUSED);
     // Neither asked the signer for anything: not for a key, and not for a share.
+    expect(harness.signers.sparkSigner.getPublicKeyForLeaf).not.toHaveBeenCalled();
     expect(harness.signers.sparkSigner.signFrost).not.toHaveBeenCalled();
     expect(await renewal(harness, REFUND)).toBe('signed');
     await harness.session.disconnect();
+  });
+
+  it('signs a renewal in a send of this device the user has not confirmed yet: the SDK renews while it prepares', async () => {
+    const harness = await start();
+    await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])]);
+    for (const vector of [REFUND, NODE, ZERO, DECREMENT]) {
+      expect(await renewal(harness, vector, sendJob('s-1'), `leaf-${vector.kind}`)).toBe('signed');
+    }
+    // Only the renewal: every other request of the send waits for the user's yes, a share without a context too.
+    expect(await harness.frost(sendJob('s-1'), ...sdkJobs(REFUND, 'leaf-refund'))).toBe(REFUSED);
+    expect(await harness.transfer(sendJob('s-1'), [transferLeaf('leaf-p')])).toBe(REFUSED);
+    expect(harness.signers.sparkSigner.signFrost).toHaveBeenCalledTimes(4);
+    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    await harness.session.disconnect();
+  });
+
+  it('signs the zero renewal Breez SDK 0.28.3 made on a local Spark network, in a sync and before a send is confirmed', async () => {
+    for (const vector of live.vectors) {
+      const harness = await startSession();
+      harness.signers.sparkSigner.getPublicKeyForLeaf.mockImplementation(async () => bytesOf(vector.ownKey));
+      const jobs = vector.jobs.map((item) =>
+        frostJob(vector.leafId, { sighash: bytes(item.sighash), verifyingKey: bytes(vector.verifyingKey) }),
+      );
+      // The send whose package the sync service prepares: the SDK selects the leaf, finds its refund timelock at 100
+      // and renews it first, all before the user sees the package.
+      await harness.openSend([preparedSend(SEND_1, [transferLeaf(vector.leafId)])]);
+      expect(await harness.renew(sendJob('s-1'), [liveLeaf(vector)], ...jobs)).toBe('signed');
+      expect(await harness.renew(CLAIM, [liveLeaf(vector)], ...jobs)).toBe('signed');
+      expect(harness.signers.sparkSigner.signFrost.mock.calls).toEqual([[jobs], [jobs]]);
+      // The refunds of the renewal stay with the wallet's own key: refunds the SDK built for another key are refused.
+      harness.signers.sparkSigner.getPublicKeyForLeaf.mockImplementation(async () => bytesOf(vector.verifyingKey));
+      expect(await harness.renew(sendJob('s-1'), [liveLeaf(vector)], ...jobs)).toBe(REFUSED);
+      await harness.session.disconnect();
+    }
   });
 
   it('refuses a request whose signer fails, and one whose answer wallet-api does not take', async () => {

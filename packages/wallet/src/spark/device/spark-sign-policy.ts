@@ -16,7 +16,8 @@ import type { SparkLoginChallengeRefusal } from './spark-login-challenge';
  * Policy of the device signer (wallet-api docs/spark-spike.md, section 6.2): decides per sign request, before
  * anything is signed, whether the device answers it. Every sign request names the job of the sync service that caused
  * it; a request is signed only when its method is allowed for that job, and for the jobs `receive` and `send` only
- * when the job is a receive the user started, or a send the user confirmed, on this device.
+ * when the job is a receive the user started, or a send the user confirmed, on this device (a renewal of a leaf, which
+ * moves nothing, also in a send of this device the user has not confirmed yet).
  */
 
 export type SparkSignJob = 'session' | 'claim' | 'receive' | 'send';
@@ -114,6 +115,13 @@ export interface DecodedSignRequest {
   signer: string;
   method: string;
   args: unknown;
+  /**
+   * The request is a `signFrost` with a renewal context (README "Renewal rule"): the session judges its hashes by
+   * the renewal rule, against transactions it builds itself that pay the wallet's own key. Such a request moves
+   * nothing, so in a send of this device it is not held to the user's confirmation: SDK 0.28.3 renews the leaves it
+   * selects while it prepares the package (`select_leaves_for_package`), before the user sees it.
+   */
+  renewal?: boolean;
 }
 
 /**
@@ -279,8 +287,14 @@ function bindJob(request: DecodedSignRequest, context: SparkSignContext): SparkS
   const bound = job === 'receive' ? context.receives.has(request.jobRef) : context.sends.has(request.jobRef);
   if (!bound) return refuse('policy', 'unbound-job');
   // A send is bound at the user's confirmation, not at its creation: until the user said yes, its job gets public
-  // keys and nothing else.
-  if (job === 'send' && !PUBLIC_DATA.includes(request.method) && context.confirmedSend?.(request.jobRef) !== true) {
+  // keys and the renewal of a leaf (which pays the wallet's own key only), and nothing else.
+  const renewal = request.renewal === true && request.method === 'signFrost';
+  if (
+    job === 'send' &&
+    !PUBLIC_DATA.includes(request.method) &&
+    !renewal &&
+    context.confirmedSend?.(request.jobRef) !== true
+  ) {
     return refuse('policy', 'unconfirmed-send');
   }
   return ALLOW;

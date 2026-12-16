@@ -74,7 +74,7 @@ export type SparkSighashMismatch =
   | 'swap-unconfirmed'
   /** A leaf swap gives away another value than the one the user was shown and confirmed. */
   | 'swap-value'
-  /** A renewal in a job that renews no leaf: only a sync (`claim`) and a confirmed send do. */
+  /** A renewal in a job that renews no leaf: only a sync (`claim`) and a send of this device do. */
   | 'renew-job'
   /** The device's signer answered no public key for the leaf of a renewal: there is no own key its refunds could pay. */
   | 'renew-own-key'

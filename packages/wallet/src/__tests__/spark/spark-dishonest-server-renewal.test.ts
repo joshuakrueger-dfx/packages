@@ -15,7 +15,9 @@
  */
 import fixture from '../fixtures/spark-renewal-vectors.json';
 import refundFixture from '../fixtures/spark-refund-vectors.json';
+import type { WalletSparkRenewLeaf } from '@dfx.swiss/core';
 import {
+  buildSparkRenewal,
   buildSparkTx,
   parseSparkTx,
   sparkKeyScript,
@@ -683,16 +685,45 @@ describe('a renew context on a job that is a payment', () => {
     await harness.session.disconnect();
   });
 
-  it('signs a renewal only in a sync and in a send the user confirmed: not in the session job, a receive or an unconfirmed send', async () => {
+  it('signs a renewal only in a sync and in a send of this device: not in the session job, a receive or a made-up send', async () => {
     const harness = await start();
     await harness.openReceive('r-1');
     // A send whose confirmation is on the screen, and a send the device never created.
     await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])]);
-    for (const jobRef of [SESSION, receiveJob('r-1'), sendJob('s-1'), sendJob('s-made-up')]) {
+    for (const jobRef of [SESSION, receiveJob('r-1'), sendJob('s-made-up')]) {
       expect(await harness.renew(jobRef, [leafOf(REFUND)], ...sdkJobs(REFUND))).toBe(REFUSED);
     }
     expect(harness.signers.sparkSigner.signFrost).not.toHaveBeenCalled();
+    // The send whose confirmation is on the screen gets the renewal, which moves nothing, and nothing else.
+    await honest(harness, REFUND, LEAF, sendJob('s-1'));
     await honest(harness, REFUND);
+    await harness.session.disconnect();
+  });
+
+  it('signs nothing but an honest renewal in a send the user has not confirmed, whatever the label says', async () => {
+    const harness = await start();
+    await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])]);
+    const job = sendJob('s-1');
+    // The refund of the package to its receiver, under a renewal label, alone or next to a renewal.
+    const payment = refundJob('send', 'leaf-p', { value: 1005 });
+    expect(await harness.renew(job, [leafOf(REFUND)], payment)).toBe(REFUSED);
+    expect(await harness.renew(job, [leafOf(REFUND)], ...sdkJobs(REFUND), payment)).toBe(REFUSED);
+    expect(await harness.renew(job, [leafOf(REFUND, 'leaf-p')], payment)).toBe(REFUSED);
+    // Without the label it waits for the user's yes like every share of the send.
+    expect(await harness.frost(job, payment)).toBe(REFUSED);
+    // A renewal whose refunds pay the leaf's verifying key in place of the wallet's own key.
+    const toVerifyingKey = buildSparkRenewal(
+      leafOf(REFUND) as unknown as WalletSparkRenewLeaf,
+      Uint8Array.from(Buffer.from(REFUND.verifyingKey, 'hex')),
+    ).map((item) => frostJob(LEAF, { sighash: Array.from(item.sighash), verifyingKey: bytes(REFUND.verifyingKey) }));
+    expect(await harness.renew(job, [leafOf(REFUND)], ...toVerifyingKey)).toBe(REFUSED);
+    // A context on a request that is no `signFrost` makes it no renewal.
+    expect(await harness.ask(job, 'signMessage', [[1, 2, 3]], { purpose: 'renew', leaves: [leafOf(REFUND)] })).toBe(
+      REFUSED,
+    );
+    expect(harness.signers.sparkSigner.signFrost).not.toHaveBeenCalled();
+    expect(harness.signers.sparkSigner.signMessage).not.toHaveBeenCalled();
+    await honest(harness, REFUND, LEAF, job);
     await harness.session.disconnect();
   });
 
