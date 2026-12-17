@@ -694,6 +694,25 @@ export interface WalletDestination {
   uriAmountSats?: number;
   /** Only for `bolt11`: when the invoice expires, ISO 8601. */
   expiresAt?: string;
+  /**
+   * Only for the `bitcoinAddress` of a BIP-21 URI whose `lightning` value is not paid: the address is the on-chain
+   * fallback of that value, with the reason it was not taken. Never pay it silently: show the payment as on-chain, not
+   * Lightning, with its on-chain fee, for the user to confirm. Absent on a wallet-api before the field.
+   */
+  fallback?: WalletDestinationFallback;
+}
+
+/** Why the `lightning` value of a BIP-21 URI was not paid; a reason this client does not know is a string as well. */
+export type WalletDestinationFallbackReason =
+  | 'expired'
+  | 'otherNetwork'
+  | 'hostNotAllowed'
+  | 'unsupported'
+  | 'unrecognized';
+
+export interface WalletDestinationFallback {
+  from: 'lightning' | string;
+  reason: WalletDestinationFallbackReason | string;
 }
 
 // --- Prices -------------------------------------------------------------------------------------------------

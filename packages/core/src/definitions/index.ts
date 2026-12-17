@@ -497,6 +497,8 @@ export type {
   WalletDestination,
   WalletDestinationFamily,
   WalletDestinationAmountSource,
+  WalletDestinationFallback,
+  WalletDestinationFallbackReason,
   WalletDestinationKind,
   WalletDestinationRequest,
   WalletDiagnostic,
