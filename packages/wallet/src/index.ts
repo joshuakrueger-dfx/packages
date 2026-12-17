@@ -441,16 +441,26 @@ export {
   SparkLnurlMismatchError,
   SparkLnurlUnreachableError,
   checkSparkLnurlDirect,
+  checkSparkLnurlInvoice,
+  checkSparkLnurlInvoiceSend,
   checkSparkLnurlOffer,
   checkSparkLnurlSend,
   checkSparkLnurlStillValid,
+  fetchSparkLnurlInvoice,
+  fetchSparkLnurlPayRequest,
   sparkLnurlDirectHost,
   sparkLnurlDirectRequest,
   sparkLnurlDirectRequired,
   sparkLnurlPayRequestUrl,
   sparkLnurlServerHost,
 } from './spark/device/spark-lnurl-check';
-export type { SparkLnurlCheck, SparkLnurlDirectCheck, SparkLnurlMismatch } from './spark/device/spark-lnurl-check';
+export type {
+  SparkLnurlCheck,
+  SparkLnurlDirectCheck,
+  SparkLnurlInvoiceCheck,
+  SparkLnurlMismatch,
+  SparkLnurlPayRequest,
+} from './spark/device/spark-lnurl-check';
 export type { Bolt11Info } from './spark/device/bolt11';
 export {
   SparkSendMismatchError,

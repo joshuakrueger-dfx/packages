@@ -26,6 +26,7 @@ import type {
   WalletSparkSendsQuery,
   WalletSparkSignRequest,
   WalletSparkState,
+  SparkWalletLnurlInvoice,
 } from '@dfx.swiss/core';
 import { decodeWalletSparkRenewContext, WALLET_SPARK_SIGN_MAX_LEAVES } from '@dfx.swiss/core';
 import type { SparkNetwork } from '../../config/environment';
@@ -61,13 +62,15 @@ import { encodeSparkAddress } from '../../derivation/spark-keys';
 import { decodeBolt11 } from './bolt11';
 import {
   checkSparkLnurlDirect,
+  checkSparkLnurlInvoice,
+  checkSparkLnurlInvoiceSend,
   checkSparkLnurlOffer,
   checkSparkLnurlSend,
   checkSparkLnurlStillValid,
   SparkLnurlUnreachableError,
   sparkLnurlDirectRequired,
 } from './spark-lnurl-check';
-import type { SparkLnurlCheck, SparkLnurlDirectCheck } from './spark-lnurl-check';
+import type { SparkLnurlCheck, SparkLnurlDirectCheck, SparkLnurlInvoiceCheck } from './spark-lnurl-check';
 import type { Bolt11Info } from './bolt11';
 import {
   byteArrayHex,
@@ -949,12 +952,16 @@ export class SparkDeviceSession implements SparkWalletSession {
     this.requireRunning();
     const keys = this.keys;
     // A send of a scanned link: the device reads the lookup and checks its invoice itself before anything is created.
-    const lnurl = request.lookupId === undefined ? undefined : await this.lnurlCheck(request);
-    // The direct check (D1, D2) is required for every send of a lookup: without the app's `get` the device cannot ask
-    // the server of the link, and nothing is created, asked or signed.
-    if (lnurl && sparkLnurlDirectRequired(lnurl) && !this.options.lnurlDirectCheck) {
+    // A send of an invoice the device fetched itself from a third-party server (D2): checked again here, before anything
+    // is created, and handed to wallet-api as exactly that invoice.
+    const fetched = request.lnurlInvoice === undefined ? undefined : this.lnurlInvoiceCheck(request);
+    const lookup = request.lookupId === undefined ? undefined : await this.lnurlCheck(request);
+    // The direct check (D1) is required for every send of a lookup: without the app's `get` the device cannot ask
+    // the DFX API, and nothing is created, asked or signed.
+    if (lookup && sparkLnurlDirectRequired(lookup) && !this.options.lnurlDirectCheck) {
       throw new SparkLnurlUnreachableError();
     }
+    const lnurl = fetched ?? lookup;
     const destination = lnurl ? lnurl.destination : parseSparkDestination(request.destination as string, this.network);
     const intent = this.sendIntent(request, destination);
     const { api, token } = this.options;
@@ -963,15 +970,16 @@ export class SparkDeviceSession implements SparkWalletSession {
     const check = { network: this.network, ...this.ssp() };
 
     progress('creating');
-    let row = await this.creatingRequest(() => this.createSend(destination, intent, lnurl && request.lookupId));
+    let row = await this.creatingRequest(() => this.createSend(destination, intent, lookup && request.lookupId));
     /**
-     * For a send of a scanned link: the send wallet-api prepared pays exactly the checked invoice, and neither the
-     * invoice nor the offer's quote has run out. Checked before the user is asked and again before the signature.
+     * For a send of a scanned link: the send wallet-api prepared pays exactly the checked invoice (of the lookup, or
+     * the one the device fetched itself), and neither the invoice nor the offer's quote has run out. Checked before the
+     * user is asked and again before the signature.
      */
     const lnurlStillHolds = () => {
-      if (!lnurl) return;
-      checkSparkLnurlSend(lnurl, row);
-      checkSparkLnurlStillValid(lnurl, this.now());
+      if (fetched) checkSparkLnurlInvoiceSend(fetched, row);
+      if (lookup) checkSparkLnurlSend(lookup, row);
+      if (lnurl) checkSparkLnurlStillValid(lnurl, this.now());
     };
     let signedTransfer = false;
     let renewals = 0;
@@ -1204,11 +1212,16 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
         const { transfer, expected } = signable;
-        // The direct check (D1, D2): the server of the scanned link itself must answer exactly this invoice. (A lookup
-        // without the app's `get` was refused before the user was asked.)
-        if (lnurl && this.options.lnurlDirectCheck) {
-          await checkSparkLnurlDirect(lnurl, request.scanned, this.options.lnurlDirectCheck, this.options.env ?? 'prd');
-          checkSparkLnurlStillValid(lnurl, this.now());
+        // The direct check (D1): the DFX API itself must answer exactly this invoice of the lookup. (A lookup without the
+        // app's `get` was refused before the user was asked.) An invoice the device fetched itself needs none.
+        if (lookup && this.options.lnurlDirectCheck) {
+          await checkSparkLnurlDirect(
+            lookup,
+            request.scanned,
+            this.options.lnurlDirectCheck,
+            this.options.env ?? 'prd',
+          );
+          checkSparkLnurlStillValid(lookup, this.now());
         }
         progress('signing', row.id);
         const signer = this.requireRunning();
@@ -1314,6 +1327,26 @@ export class SparkDeviceSession implements SparkWalletSession {
     }
     const lookup = await this.options.api.lnurlLookup(request.lookupId as string, {}, this.options.token);
     return checkSparkLnurlOffer(lookup, { network: this.network, now: this.now() });
+  }
+
+  /**
+   * The check of a send of an invoice the device fetched itself (owner decision D2) before anything is created: the
+   * request names that invoice and nothing else of the payment (no lookup, destination or amount; the invoice fixes the
+   * amount), and the invoice passes `checkSparkLnurlInvoice` again for the session's environment and network, so an
+   * invoice, amount or metadata changed after the fetch is refused here.
+   */
+  private lnurlInvoiceCheck(request: SparkSendRequest): SparkLnurlInvoiceCheck {
+    if (request.lookupId !== undefined || request.destination !== undefined) {
+      throw new WalletError('spark-destination-unsupported', 'A send of a fetched invoice names no other destination');
+    }
+    if (request.amountSats !== undefined || request.amountFiat !== undefined) {
+      throw new WalletError('spark-amount-invalid', 'The invoice of a payment request fixes its amount');
+    }
+    return checkSparkLnurlInvoice(request.lnurlInvoice as SparkWalletLnurlInvoice, {
+      env: this.options.env ?? 'prd',
+      network: this.network,
+      now: this.now(),
+    });
   }
 
   /** Reads what the user asked for and fixes the request id of this payment intent. Throws before anything is sent. */

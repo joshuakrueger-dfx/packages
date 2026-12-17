@@ -644,6 +644,7 @@ export type {
   SparkWalletDestination,
   SparkWalletPreparedSend,
   SparkWalletLnurlShown,
+  SparkWalletLnurlInvoice,
   SparkWalletSendDecision,
   SparkWalletSendOptions,
   SparkWalletSendOutcome,

@@ -1,9 +1,13 @@
-import type { WalletLnurlOffer } from '@dfx.swiss/core';
+import type { SparkWalletLnurlInvoice, WalletLnurlOffer } from '@dfx.swiss/core';
 import {
   checkSparkLnurlDirect,
+  checkSparkLnurlInvoice,
+  checkSparkLnurlInvoiceSend,
   checkSparkLnurlOffer,
   checkSparkLnurlSend,
   checkSparkLnurlStillValid,
+  fetchSparkLnurlInvoice,
+  fetchSparkLnurlPayRequest,
   SPARK_LNURL_DIRECT_HOSTS,
   SPARK_LNURL_LOCAL_HOSTS,
   SparkLnurlMismatchError,
@@ -462,6 +466,287 @@ describe('the direct check of a third-party server (D2)', () => {
       '@pay.example',
     ]) {
       expect([scanned, payUrl(scanned)]).toEqual([scanned, undefined]);
+    }
+  });
+
+  // The reversed flow of D2: wallet-api resolves no third-party server any more, so a lookup that is no OpenCryptoPay
+  // link is checked only at a DFX API host. Red on 9ebd8a64, where the device asked the third-party server.
+  it('checks a lookup that is no OpenCryptoPay link only at a DFX API host', async () => {
+    const plain = { ...check(), shown: { ...check().shown, kind: 'lnurlPay' } };
+    const dfx = jest.fn(async (url: string) =>
+      url === LINK ? { tag: 'payRequest', callback: CALLBACK, metadata: METADATA } : { pr: lnurlInvoice() },
+    );
+    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(plain, LINK, { get: dfx }, 'prd'))).toBe('passed');
+    expect(dfx.mock.calls).toEqual([[LINK], [`${CALLBACK}?amount=${SATS * 1000}`]]);
+    const unasked = jest.fn();
+    for (const scanned of [
+      'alice@pay.example.com',
+      'https://pay.example.com/.well-known/lnurlp/alice',
+      'hello',
+      undefined,
+    ]) {
+      expect(await asyncMismatchOf(() => checkSparkLnurlDirect(plain, scanned, { get: unasked }, 'prd'))).toBe(
+        'lnurl-direct',
+      );
+    }
+    expect(unasked).not.toHaveBeenCalled();
+    // A callback of a DFX pay request on another origin is no check either.
+    const away = jest.fn(async () => ({ tag: 'payRequest', callback: 'https://evil.example/cb' }));
+    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(plain, LINK, { get: away }, 'prd'))).toBe('lnurl-direct');
+    // The DFX API answers another invoice than the lookup's.
+    const other = jest.fn(async (url: string) =>
+      url === LINK
+        ? { tag: 'payRequest', callback: CALLBACK, metadata: METADATA }
+        : { pr: lnurlInvoice({ paymentHash: 'cd'.repeat(32) }) },
+    );
+    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(plain, LINK, { get: other }, 'prd'))).toBe('lnurl-direct');
+  });
+});
+
+describe('the reversed flow of a third-party server (D2): the device fetches the invoice itself', () => {
+  const ADDRESS = 'alice@pay.example.com';
+  const PAY_URL = 'https://pay.example.com/.well-known/lnurlp/alice';
+  const SERVER_CALLBACK = 'https://pay.example.com/lnurlp/cb/alice?k=1';
+  const payRequestAnswer = (change: Record<string, unknown> = {}) => ({
+    tag: 'payRequest',
+    callback: SERVER_CALLBACK,
+    metadata: METADATA,
+    minSendable: 1000,
+    maxSendable: 100_000_000,
+    ...change,
+  });
+  const server = (payRequest: unknown = payRequestAnswer(), invoice: unknown = { pr: lnurlInvoice() }) =>
+    jest.fn(async (url: string) => (url.startsWith('https://pay.example.com/lnurlp/cb/') ? invoice : payRequest));
+  const options = { env: 'prd' as const, network: 'mainnet' as const, now: LNURL_NOW };
+  const fetched = (change: Partial<SparkWalletLnurlInvoice> = {}): SparkWalletLnurlInvoice => ({
+    kind: 'lightningAddress',
+    address: ADDRESS,
+    link: PAY_URL,
+    host: 'pay.example.com',
+    metadata: METADATA,
+    bolt11: lnurlInvoice(),
+    amountSats: SATS,
+    ...change,
+  });
+
+  it('fetches the pay request from the scanned server and reads what the user is shown', async () => {
+    const get = server();
+    expect(await fetchSparkLnurlPayRequest(` lightning:${ADDRESS.toUpperCase()} `, { get }, 'prd')).toEqual({
+      kind: 'lightningAddress',
+      address: ADDRESS,
+      link: PAY_URL,
+      host: 'pay.example.com',
+      metadata: METADATA,
+      description: 'Coffeeshop - CHF 4.5',
+      minSats: 1,
+      maxSats: 100_000,
+      callback: SERVER_CALLBACK,
+    });
+    expect(get.mock.calls).toEqual([[PAY_URL]]);
+    const lnurl = await fetchSparkLnurlPayRequest(encodeLnurl(PAY_URL), { get: server() }, 'prd');
+    expect([lnurl.kind, 'address' in lnurl, lnurl.link]).toEqual(['lnurlPay', false, PAY_URL]);
+    // Whole sats within the range: 1500 msat to 5999 msat are the sats 2 to 5.
+    const odd = await fetchSparkLnurlPayRequest(
+      ADDRESS,
+      { get: server(payRequestAnswer({ minSendable: 1500, maxSendable: 5999 })) },
+      'prd',
+    );
+    expect([odd.minSats, odd.maxSats]).toEqual([2, 5]);
+    const zero = await fetchSparkLnurlPayRequest(
+      ADDRESS,
+      { get: server(payRequestAnswer({ minSendable: 0, maxSendable: 1000 })) },
+      'prd',
+    );
+    expect([zero.minSats, zero.maxSats]).toEqual([1, 1]);
+  });
+
+  it('refuses a scanned text or a server it does not ask, and asks nothing', async () => {
+    for (const scanned of ['hello', 'alice@printer.local', encodeLnurl('http://pay.example.com/x')]) {
+      const get = server();
+      expect(await asyncMismatchOf(() => fetchSparkLnurlPayRequest(scanned, { get }, 'prd'))).toBe('lnurl-offer');
+      expect(get).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refuses an answer that is no pay request of one whole sat at least, with its callback on its own origin', async () => {
+    for (const answer of [
+      payRequestAnswer({ tag: 'withdrawRequest' }),
+      payRequestAnswer({ callback: 'https://evil.example/cb' }),
+      payRequestAnswer({ callback: 'http://pay.example.com/cb' }),
+      payRequestAnswer({ callback: 'https://u:p@pay.example.com/cb' }),
+      payRequestAnswer({ callback: 'not a url' }),
+      payRequestAnswer({ callback: 7 }),
+      payRequestAnswer({ metadata: 7 }),
+      payRequestAnswer({ metadata: '[["text/plain","a"],["text/plain","b"]]' }),
+      payRequestAnswer({ metadata: 'not json' }),
+      payRequestAnswer({ minSendable: '1000' }),
+      payRequestAnswer({ maxSendable: 1_000_000.5 }),
+      payRequestAnswer({ minSendable: 2000, maxSendable: 1999 }),
+      payRequestAnswer({ minSendable: 1001, maxSendable: 1999 }),
+      payRequestAnswer({ maxSendable: 999 }),
+      { status: 'ERROR', reason: 'no' },
+      null,
+      ['x'],
+    ]) {
+      expect([
+        answer,
+        await asyncMismatchOf(() => fetchSparkLnurlPayRequest(ADDRESS, { get: server(answer) }, 'prd')),
+      ]).toEqual([answer, 'lnurl-offer']);
+    }
+  });
+
+  it('signs nothing when the server cannot be asked', async () => {
+    const failing = jest.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(fetchSparkLnurlPayRequest(ADDRESS, { get: failing }, 'prd')).rejects.toBeInstanceOf(
+      SparkLnurlUnreachableError,
+    );
+  });
+
+  it('fetches the invoice of the amount at the callback with only the amount, and checks it at once', async () => {
+    const payRequest = await fetchSparkLnurlPayRequest(ADDRESS, { get: server() }, 'prd');
+    const get = server();
+    expect(await fetchSparkLnurlInvoice(payRequest, SATS, { get }, options)).toEqual(fetched());
+    expect(get.mock.calls).toEqual([[`${SERVER_CALLBACK}&amount=${SATS * 1000}`]]);
+    const upper = server(undefined, { pr: ` LIGHTNING:${lnurlInvoice().toUpperCase()} ` });
+    expect((await fetchSparkLnurlInvoice(payRequest, SATS, { get: upper }, options)).bolt11).toBe(lnurlInvoice());
+    const plain = await fetchSparkLnurlPayRequest(encodeLnurl(PAY_URL), { get: server() }, 'prd');
+    const invoice = await fetchSparkLnurlInvoice(plain, SATS, { get: server() }, options);
+    expect([invoice.kind, 'address' in invoice]).toEqual(['lnurlPay', false]);
+  });
+
+  it('asks nothing for an amount out of range or not whole sats', async () => {
+    const payRequest = await fetchSparkLnurlPayRequest(
+      ADDRESS,
+      { get: server(payRequestAnswer({ minSendable: SATS * 1000, maxSendable: SATS * 1000 })) },
+      'prd',
+    );
+    for (const amount of [SATS - 1, SATS + 1, SATS + 0.5, Number.NaN]) {
+      const get = server();
+      expect(await asyncMismatchOf(() => fetchSparkLnurlInvoice(payRequest, amount, { get }, options))).toBe(
+        'lnurl-amount',
+      );
+      expect(get).not.toHaveBeenCalled();
+    }
+    const moved = { ...payRequest, callback: 'https://evil.example/cb' };
+    const get = server();
+    expect(await asyncMismatchOf(() => fetchSparkLnurlInvoice(moved, SATS, { get }, options))).toBe('lnurl-offer');
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  // The dishonest server of the scanned address: another amount, other metadata, another network, no invoice.
+  it('refuses an invoice of the callback that is not the one asked for', async () => {
+    const payRequest = await fetchSparkLnurlPayRequest(ADDRESS, { get: server() }, 'prd');
+    for (const [answer, expected] of [
+      [{ pr: lnurlInvoice({ sats: SATS + 1 }) }, 'lnurl-amount'],
+      [{ pr: lnurlInvoice({ metadata: '[["text/plain","Evil Shop"]]' }) }, 'lnurl-description'],
+      [{ pr: lnurlInvoice({ prefix: `lnbcrt${SATS * 10}n` }) }, 'lnurl-network'],
+      [{ status: 'ERROR', reason: 'no' }, 'lnurl-offer'],
+      [{ pr: 7 }, 'lnurl-offer'],
+      [null, 'lnurl-offer'],
+    ] as const) {
+      const get = server(undefined, answer);
+      expect([answer, await asyncMismatchOf(() => fetchSparkLnurlInvoice(payRequest, SATS, { get }, options))]).toEqual(
+        [answer, expected],
+      );
+    }
+    const failing = jest.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    await expect(fetchSparkLnurlInvoice(payRequest, SATS, { get: failing }, options)).rejects.toBeInstanceOf(
+      SparkLnurlUnreachableError,
+    );
+  });
+
+  it('checks a handed invoice again without any server: what the user is shown and until when', () => {
+    const checked = checkSparkLnurlInvoice(fetched(), options);
+    expect(checked).toEqual({
+      invoice: lnurlInvoice(),
+      destination: { kind: 'bolt11', invoice: lnurlInvoice(), amountSats: SATS },
+      expiresAt: INVOICE_EXPIRES_AT,
+      shown: {
+        lookupId: '',
+        kind: 'lightningAddress',
+        address: ADDRESS,
+        description: 'Coffeeshop - CHF 4.5',
+        merchant: null,
+        fiat: null,
+        host: 'pay.example.com',
+        amountSats: SATS,
+        paymentHash: LNURL_PAYMENT_HASH,
+        expiresAt: new Date(INVOICE_EXPIRES_AT).toISOString(),
+      },
+    });
+    const plain = checkSparkLnurlInvoice(fetched({ kind: 'lnurlPay', address: undefined }), options);
+    expect([plain.shown.kind, 'address' in plain.shown]).toEqual(['lnurlPay', false]);
+    expect(checkSparkLnurlInvoice(fetched({ bolt11: `lightning:${lnurlInvoice()}` }), options).invoice).toBe(
+      lnurlInvoice(),
+    );
+    jest.useFakeTimers({ now: LNURL_NOW });
+    try {
+      expect(checkSparkLnurlInvoice(fetched(), { env: 'prd' }).invoice).toBe(lnurlInvoice());
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['no invoice at all', null, 'lnurl-offer'],
+    ['no BOLT11', fetched({ bolt11: 7 as never }), 'lnurl-offer'],
+    ['no metadata', fetched({ metadata: undefined as never }), 'lnurl-offer'],
+    ['a link that is no URL', fetched({ link: 'not a url' }), 'lnurl-offer'],
+    [
+      'a link of a server it does not ask',
+      fetched({ link: 'http://pay.example.com/x', host: 'pay.example.com' }),
+      'lnurl-offer',
+    ],
+    ['a host other than the link', fetched({ host: 'other.example.com' }), 'lnurl-offer'],
+    ['metadata without one text/plain entry', fetched({ metadata: '[]' }), 'lnurl-offer'],
+    ['metadata changed after the fetch', fetched({ metadata: '[["text/plain","Evil Shop"]]' }), 'lnurl-description'],
+    ['an amount changed after the fetch', fetched({ amountSats: SATS + 1 }), 'lnurl-amount'],
+    ['an amount of no whole sats', fetched({ amountSats: 1.5 }), 'lnurl-amount'],
+    ['an amount of nothing', fetched({ amountSats: 0 }), 'lnurl-amount'],
+    ['an invoice without an amount', fetched({ bolt11: lnurlInvoice({ prefix: 'lnbc' }) }), 'lnurl-amount'],
+    [
+      'an invoice of another network',
+      fetched({ bolt11: lnurlInvoice({ prefix: `lnbcrt${SATS * 10}n` }) }),
+      'lnurl-network',
+    ],
+    ['no invoice it can read', fetched({ bolt11: 'lnbc1notaninvoice' }), 'lnurl-invoice'],
+    [
+      'an invoice without a payment hash',
+      fetched({ bolt11: lnurlInvoice({ paymentHash: null }) }),
+      'lnurl-payment-hash',
+    ],
+    ['an invoice that has run out', fetched({ bolt11: lnurlInvoice({ expiresAt: LNURL_NOW }) }), 'lnurl-expired'],
+  ])('refuses %s', (_name, invoice, expected) => {
+    expect(mismatchOf(() => checkSparkLnurlInvoice(invoice as SparkWalletLnurlInvoice, options))).toBe(expected);
+  });
+
+  it('refuses an invoice whose expiry it cannot read', () => {
+    const twoExpiries = lnurlInvoice({
+      fields: [
+        paymentHashField(LNURL_PAYMENT_HASH),
+        descriptionHashField(sha256Hex(METADATA)),
+        expiryField(expiryUntil(INVOICE_EXPIRES_AT)),
+        expiryField(expiryUntil(INVOICE_EXPIRES_AT)),
+      ],
+    });
+    expect(mismatchOf(() => checkSparkLnurlInvoice(fetched({ bolt11: twoExpiries }), options))).toBe('lnurl-invoice');
+  });
+
+  it('requires a prepared send that pays exactly the fetched invoice and is no send of a lookup', () => {
+    const checked = checkSparkLnurlInvoice(fetched(), options);
+    expect(mismatchOf(() => checkSparkLnurlInvoiceSend(checked, { destination: lnurlInvoice() }))).toBe('passed');
+    expect(mismatchOf(() => checkSparkLnurlInvoiceSend(checked, { destination: lnurlInvoice(), lnurl: null }))).toBe(
+      'passed',
+    );
+    for (const send of [
+      { destination: lnurlInvoice({ paymentHash: 'cd'.repeat(32) }) },
+      { destination: lnurlInvoice(), lnurl: { lookupId: LOOKUP_ID, offer: lnurlOffer() } },
+    ]) {
+      expect(mismatchOf(() => checkSparkLnurlInvoiceSend(checked, send))).toBe('lnurl-send');
     }
   });
 });

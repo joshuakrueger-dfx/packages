@@ -65,6 +65,13 @@ export interface SparkWalletSendRequest {
    * server answer.
    */
   scanned?: string;
+  /**
+   * Instead of `destination` and `lookupId`: the invoice of a Lightning address or an LNURL-pay of a third-party server
+   * that the device fetched itself from the scanned server (owner decision D2; `fetchSparkLnurlInvoice` of
+   * `@dfx.swiss/wallet`). The device checks it again (amount, description hash of `metadata`, network, expiry), hands
+   * exactly `bolt11` to wallet-api, and signs only a package that pays it. No amount is given with it.
+   */
+  lnurlInvoice?: SparkWalletLnurlInvoice;
   /** The amount in sats. Not together with `amountFiat`; neither for an invoice that carries its own amount. */
   amountSats?: number;
   /** The amount in fiat instead: wallet-api converts it once, and the user confirms the sats it answers. */
@@ -81,6 +88,22 @@ export interface SparkWalletSendRequest {
    * a second send. The session makes one when it is absent and reports it with the first progress.
    */
   clientRequestId?: string;
+}
+
+/**
+ * The invoice of a third-party LNURL-pay server as the device fetched it itself (owner decision D2): the pay request's
+ * URL, host and `metadata` exactly as the server answered, and the BOLT11 of its callback for `amountSats`.
+ */
+export interface SparkWalletLnurlInvoice {
+  kind: 'lnurlPay' | 'lightningAddress' | string;
+  /** For a Lightning address: the address in lower case. */
+  address?: string;
+  /** The URL of the pay request, read from the scanned text on the device. */
+  link: string;
+  host: string;
+  metadata: string;
+  bolt11: string;
+  amountSats: number;
 }
 
 /** What the user confirms before the device signs: exactly these sats, to this destination. */
@@ -123,8 +146,11 @@ export interface SparkWalletPreparedSend {
  * offer next to it and are only shown, never bound.
  */
 export interface SparkWalletLnurlShown {
+  /** The lookup of wallet-api; empty for an invoice the device fetched itself (`lnurlInvoice`, owner decision D2). */
   lookupId: string;
   kind: string;
+  /** For a Lightning address the device fetched itself: the address in lower case. */
+  address?: string;
   description: string;
   merchant: { displayName?: string; recipientName?: string } | null;
   fiat: { asset: string; amount: number } | null;

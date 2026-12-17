@@ -1,4 +1,10 @@
-import type { SparkWalletLnurlShown, WalletLnurlLookup, WalletLnurlOffer, WalletSparkSend } from '@dfx.swiss/core';
+import type {
+  SparkWalletLnurlInvoice,
+  SparkWalletLnurlShown,
+  WalletLnurlLookup,
+  WalletLnurlOffer,
+  WalletSparkSend,
+} from '@dfx.swiss/core';
 import { sha256 } from '@noble/hashes/sha2';
 import { bech32 } from '@scure/base';
 import type { SparkNetwork, WalletEnv } from '../../config/environment';
@@ -322,22 +328,21 @@ export function sparkLnurlServerHost(url: URL, env: WalletEnv): boolean {
 }
 
 /** The pay request URL of a Lightning address (LUD-16), `https://<domain>/.well-known/lnurlp/<user>`. */
-function addressUrl(text: string): URL | undefined {
+function addressOf(text: string): { url: URL; address: string } | undefined {
   const match = LIGHTNING_ADDRESS.exec(text.trim().toLowerCase());
-  return match ? new URL(`https://${match[2]}/.well-known/lnurlp/${match[1]}`) : undefined;
+  return match
+    ? { url: new URL(`https://${match[2]}/.well-known/lnurlp/${match[1]}`), address: `${match[1]}@${match[2]}` }
+    : undefined;
 }
 
-/**
- * The URL of the pay request the user scanned, read on the device, never from a server answer: a Lightning address, an
- * LNURL, an `lnurlp://` URI (as https), a link or BIP-21 URI with one of them in `lightning`, or the URL itself.
- */
-export function sparkLnurlPayRequestUrl(scanned: string): URL | undefined {
+/** The pay request the user scanned: its URL and, for a Lightning address, the address. */
+function scannedPayRequest(scanned: string): { url: URL; address?: string } | undefined {
   const text = scanned.trim().replace(/^lightning:/i, '');
-  const address = addressUrl(text);
+  const address = addressOf(text);
   if (address) return address;
   if (/^lnurlp:\/\//i.test(text)) {
     try {
-      return new URL(text.replace(/^lnurlp:\/\//i, 'https://'));
+      return { url: new URL(text.replace(/^lnurlp:\/\//i, 'https://')) };
     } catch {
       return undefined;
     }
@@ -350,16 +355,53 @@ export function sparkLnurlPayRequestUrl(scanned: string): URL | undefined {
       return undefined;
     }
     const embedded = url.searchParams.get('lightning');
-    if (embedded !== null && !/^lnurl1/i.test(embedded.trim())) return addressUrl(embedded);
+    if (embedded !== null && !/^lnurl1/i.test(embedded.trim())) return addressOf(embedded);
   }
-  return scannedUrl(text);
+  const url = scannedUrl(text);
+  return url ? { url } : undefined;
 }
 
 /**
- * The direct check of a Lightning address or an LNURL-pay (owner decision D2): the device asks the server the user
- * scanned for its pay request and then its callback (on the same origin; with only the amount of the checked invoice)
- * and signs only exactly the invoice that callback answers. Throws `lnurl-direct` for a scanned text or a server it
- * does not ask, a pay request that is none, a callback on another origin, or another invoice.
+ * The URL of the pay request the user scanned, read on the device, never from a server answer: a Lightning address, an
+ * LNURL, an `lnurlp://` URI (as https), a link or BIP-21 URI with one of them in `lightning`, or the URL itself.
+ */
+export function sparkLnurlPayRequestUrl(scanned: string): URL | undefined {
+  return scannedPayRequest(scanned)?.url;
+}
+
+/** One GET of the device; every failure to get an answer is {@link SparkLnurlUnreachableError}. */
+async function askServer(direct: SparkLnurlDirectCheck, url: URL): Promise<unknown> {
+  try {
+    return await direct.get(url.toString());
+  } catch {
+    throw new SparkLnurlUnreachableError();
+  }
+}
+
+/** The callback of a pay request answer, only on the origin of the pay request itself. */
+function sameOriginCallback(payRequest: unknown, origin: string): URL | undefined {
+  if (!isRecord(payRequest) || payRequest.tag !== 'payRequest' || typeof payRequest.callback !== 'string') {
+    return undefined;
+  }
+  try {
+    const callback = new URL(payRequest.callback);
+    return callback.origin === origin && callback.username === '' && callback.password === '' ? callback : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The invoice of a callback answer in lower case, or `undefined`. */
+function callbackInvoice(answer: unknown): string | undefined {
+  const pr = isRecord(answer) && typeof answer.pr === 'string' ? answer.pr.trim().toLowerCase() : undefined;
+  return pr?.replace(/^lightning:/, '');
+}
+
+/**
+ * The direct check of a lookup that is no OpenCryptoPay link: since the reversed flow of D2 wallet-api resolves only
+ * links of the DFX API, so the device asks only a DFX API host ({@link sparkLnurlDirectHost}) for the pay request and its
+ * callback and signs only exactly the invoice that callback answers. A Lightning address or an LNURL-pay of any other
+ * server is no lookup: the device fetches its invoice itself ({@link fetchSparkLnurlInvoice}).
  */
 async function checkSparkLnurlServer(
   check: Pick<SparkLnurlCheck, 'invoice' | 'destination'>,
@@ -368,34 +410,16 @@ async function checkSparkLnurlServer(
   env: WalletEnv,
 ): Promise<void> {
   const payUrl = scanned === undefined ? undefined : sparkLnurlPayRequestUrl(scanned);
-  if (!payUrl || !sparkLnurlServerHost(payUrl, env)) fail('lnurl-direct');
-  const ask = async (url: URL): Promise<unknown> => {
-    try {
-      return await direct.get(url.toString());
-    } catch {
-      throw new SparkLnurlUnreachableError();
-    }
-  };
-  const payRequest = await ask(payUrl);
-  let callback: URL | undefined;
-  try {
-    callback =
-      isRecord(payRequest) && typeof payRequest.callback === 'string' ? new URL(payRequest.callback) : undefined;
-  } catch {
-    callback = undefined;
-  }
-  if (!isRecord(payRequest) || payRequest.tag !== 'payRequest' || callback?.origin !== payUrl.origin) {
-    fail('lnurl-direct');
-  }
+  if (!payUrl || !sparkLnurlDirectHost(payUrl, env)) fail('lnurl-direct');
+  const callback = sameOriginCallback(await askServer(direct, payUrl), payUrl.origin);
+  if (!callback) fail('lnurl-direct');
   callback.searchParams.set('amount', String((check.destination.amountSats as number) * 1000));
-  const answer = await ask(callback);
-  const pr = isRecord(answer) && typeof answer.pr === 'string' ? answer.pr.trim().toLowerCase() : undefined;
-  if (pr?.replace(/^lightning:/, '') !== check.invoice) fail('lnurl-direct');
+  if (callbackInvoice(await askServer(direct, callback)) !== check.invoice) fail('lnurl-direct');
 }
 
 /**
- * The direct check: for an OpenCryptoPay link (D1) the DFX API's callback of the scanned link with the offer's quote,
- * for every other lookup (D2) the pay request and callback of the scanned server. Throws `lnurl-direct` unless the
+ * The direct check of a lookup: for an OpenCryptoPay link (D1) the DFX API's callback of the scanned link with the
+ * offer's quote, for every other lookup the pay request and callback of the DFX API. Throws `lnurl-direct` unless the
  * answer's `pr` is exactly the checked invoice, and {@link SparkLnurlUnreachableError} when no answer came: in both
  * cases nothing is signed.
  */
@@ -409,21 +433,180 @@ export async function checkSparkLnurlDirect(
     await checkSparkLnurlServer(check, scanned, direct, env);
     return;
   }
-  const url = sparkLnurlDirectRequest(check, scanned, env);
-  let answer: unknown;
-  try {
-    answer = await direct.get(url);
-  } catch {
-    throw new SparkLnurlUnreachableError();
-  }
-  const pr = isRecord(answer) && typeof answer.pr === 'string' ? answer.pr.trim().toLowerCase() : undefined;
-  if (pr?.replace(/^lightning:/, '') !== check.invoice) fail('lnurl-direct');
+  const url = new URL(sparkLnurlDirectRequest(check, scanned, env));
+  if (callbackInvoice(await askServer(direct, url)) !== check.invoice) fail('lnurl-direct');
 }
 
 /**
- * The direct check is required for every send of a lookup: OpenCryptoPay (owner decision D1) and Lightning addresses
- * and LNURL-pay of any server (owner decision D2). A lookup that names no kind is checked as well.
+ * The direct check is required for every send of a lookup: OpenCryptoPay (owner decision D1) and every other link of
+ * the DFX API. A lookup that names no kind is checked as well.
  */
 export function sparkLnurlDirectRequired(check: Pick<SparkLnurlCheck, 'shown'>): boolean {
   return typeof check.shown.lookupId === 'string';
+}
+
+// --- The reversed flow of a third-party Lightning address or LNURL-pay (owner decision D2 of 17.12.) ---------------
+
+/**
+ * The pay request of a Lightning address or an LNURL-pay that the device fetched itself from the server the user
+ * scanned (owner decision D2): what the user is shown before entering the amount. `minSats` and `maxSats` are the whole
+ * sats the server accepts.
+ */
+export interface SparkLnurlPayRequest {
+  kind: 'lightningAddress' | 'lnurlPay';
+  address?: string;
+  /** The URL of the pay request, read from the scanned text. */
+  link: string;
+  host: string;
+  /** The metadata exactly as the server answered: the invoice's description hash must be its SHA-256. */
+  metadata: string;
+  /** The one `text/plain` entry of `metadata`. */
+  description: string;
+  minSats: number;
+  maxSats: number;
+  /** The callback on the pay request's origin. */
+  callback: string;
+}
+
+/** What the device checked of an invoice it fetched itself: the invoice it pays, what the user is shown, its expiry. */
+export type SparkLnurlInvoiceCheck = Omit<SparkLnurlCheck, 'offer'>;
+
+/**
+ * Fetches the pay request of a scanned Lightning address or LNURL-pay from the scanned server itself (owner decision
+ * D2): the URL comes from the scanned text, never from a server; the server must be a public https name
+ * ({@link sparkLnurlServerHost}); the answer must be a pay request with its callback on the same origin, metadata with
+ * exactly one `text/plain` entry, and a range of at least one whole sat. Throws `lnurl-offer` for a scanned text it does
+ * not read or a server or answer it does not accept, and {@link SparkLnurlUnreachableError} when no answer came.
+ */
+export async function fetchSparkLnurlPayRequest(
+  scanned: string,
+  direct: SparkLnurlDirectCheck,
+  env: WalletEnv,
+): Promise<SparkLnurlPayRequest> {
+  const target = scannedPayRequest(scanned);
+  if (!target || !sparkLnurlServerHost(target.url, env)) fail('lnurl-offer');
+  const answer = (await askServer(direct, target.url)) as Record<string, unknown>;
+  const callback = sameOriginCallback(answer, target.url.origin);
+  if (!callback || typeof answer.metadata !== 'string') fail('lnurl-offer');
+  const metadata = answer.metadata;
+  const description = plainDescription(metadata);
+  const min = answer.minSendable;
+  const max = answer.maxSendable;
+  if (description === undefined || !Number.isSafeInteger(min) || !Number.isSafeInteger(max)) fail('lnurl-offer');
+  const minSats = Math.max(1, Math.ceil((min as number) / 1000));
+  const maxSats = Math.floor((max as number) / 1000);
+  if (minSats > maxSats) fail('lnurl-offer');
+  return {
+    kind: target.address ? 'lightningAddress' : 'lnurlPay',
+    ...(target.address ? { address: target.address } : {}),
+    link: target.url.toString(),
+    host: target.url.hostname,
+    metadata,
+    description,
+    minSats,
+    maxSats,
+    callback: callback.toString(),
+  };
+}
+
+/**
+ * Checks an invoice the device fetched itself (owner decision D2), without any server: the pay request's URL is one the
+ * device asks ({@link sparkLnurlServerHost}) and names `host`; the invoice is a BOLT11 of the session's network, for
+ * exactly `amountSats` whole sats, with a description hash equal to the SHA-256 of `metadata` (which has one
+ * `text/plain` entry), exactly one payment hash, and an expiry that has not passed. Throws
+ * {@link SparkLnurlMismatchError}. The session runs it again on what the app hands over, so a changed invoice, amount
+ * or metadata is refused before wallet-api is asked.
+ */
+export function checkSparkLnurlInvoice(
+  invoice: SparkWalletLnurlInvoice,
+  options: { env: WalletEnv; network?: SparkNetwork; now?: number },
+): SparkLnurlInvoiceCheck {
+  const network = knownSparkNetwork(options.network);
+  const now = options.now ?? Date.now();
+  if (!isRecord(invoice) || typeof invoice.bolt11 !== 'string' || typeof invoice.metadata !== 'string') {
+    fail('lnurl-offer');
+  }
+  let link: URL;
+  try {
+    link = new URL(invoice.link);
+  } catch {
+    return fail('lnurl-offer');
+  }
+  if (!sparkLnurlServerHost(link, options.env) || link.hostname !== invoice.host) fail('lnurl-offer');
+  const description = plainDescription(invoice.metadata);
+  if (description === undefined) fail('lnurl-offer');
+  if (!Number.isSafeInteger(invoice.amountSats) || invoice.amountSats < 1) fail('lnurl-amount');
+
+  const decoded = decodeFor(invoice.bolt11.trim().replace(/^lightning:/i, ''), network);
+  if (decoded.amountMsat !== BigInt(invoice.amountSats) * BigInt(1000)) fail('lnurl-amount');
+  if (decoded.descriptionHash !== bytesToHex(sha256(utf8ToBytes(invoice.metadata)))) fail('lnurl-description');
+  if (decoded.paymentHash === undefined) fail('lnurl-payment-hash');
+  const expiresAt = bolt11ExpiresAt(decoded);
+  if (expiresAt === undefined) fail('lnurl-invoice');
+  if (!(expiresAt > now)) fail('lnurl-expired');
+
+  const address = typeof invoice.address === 'string' ? invoice.address : undefined;
+  return {
+    invoice: decoded.invoice,
+    destination: { kind: 'bolt11', invoice: decoded.invoice, amountSats: invoice.amountSats },
+    expiresAt,
+    shown: {
+      lookupId: '',
+      kind: address ? 'lightningAddress' : 'lnurlPay',
+      ...(address ? { address } : {}),
+      description,
+      merchant: null,
+      fiat: null,
+      host: invoice.host,
+      amountSats: invoice.amountSats,
+      paymentHash: decoded.paymentHash as string,
+      expiresAt: new Date(expiresAt).toISOString(),
+    },
+  };
+}
+
+/**
+ * Fetches the invoice for `amountSats` from the callback of a pay request the device fetched itself (owner decision D2):
+ * the amount must be whole sats within the server's range; the callback gets only the amount; the answer's invoice is
+ * checked at once with {@link checkSparkLnurlInvoice}. Answers exactly what the app hands to `send({ lnurlInvoice })`.
+ * Throws `lnurl-amount` for an amount out of range, `lnurl-offer` for a server that refuses or answers no invoice, a
+ * mismatch of the check, and {@link SparkLnurlUnreachableError} when no answer came.
+ */
+export async function fetchSparkLnurlInvoice(
+  payRequest: SparkLnurlPayRequest,
+  amountSats: number,
+  direct: SparkLnurlDirectCheck,
+  options: { env: WalletEnv; network?: SparkNetwork; now?: number },
+): Promise<SparkWalletLnurlInvoice> {
+  if (!Number.isSafeInteger(amountSats) || amountSats < payRequest.minSats || amountSats > payRequest.maxSats) {
+    fail('lnurl-amount');
+  }
+  const link = new URL(payRequest.link);
+  const callback = new URL(payRequest.callback);
+  if (callback.origin !== link.origin) fail('lnurl-offer');
+  callback.searchParams.set('amount', String(amountSats * 1000));
+  const bolt11 = callbackInvoice(await askServer(direct, callback));
+  if (bolt11 === undefined) fail('lnurl-offer');
+  const invoice: SparkWalletLnurlInvoice = {
+    kind: payRequest.kind,
+    ...(payRequest.address ? { address: payRequest.address } : {}),
+    link: payRequest.link,
+    host: payRequest.host,
+    metadata: payRequest.metadata,
+    bolt11,
+    amountSats,
+  };
+  checkSparkLnurlInvoice(invoice, options);
+  return invoice;
+}
+
+/**
+ * Throws `lnurl-send` unless the send wallet-api prepared pays exactly the invoice the device fetched itself: its
+ * destination is that invoice, and it is no send of a lookup.
+ */
+export function checkSparkLnurlInvoiceSend(
+  check: Pick<SparkLnurlInvoiceCheck, 'invoice'>,
+  send: Pick<WalletSparkSend, 'destination' | 'lnurl'>,
+): void {
+  if (send.destination !== check.invoice || (send.lnurl !== undefined && send.lnurl !== null)) fail('lnurl-send');
 }

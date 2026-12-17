@@ -3,6 +3,21 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# Unreleased
+
+### BREAKING CHANGES
+
+- **wallet:** `SparkLnurlDirectCheck` (option `lnurlDirectCheck` of `SparkDeviceSession`) has no `hosts` any more: the
+  device asks only its own host list per `env` and, for a third-party Lightning address or LNURL-pay, a public https
+  name; pass `{ get }` and the session's `env` (README "Scan to pay").
+
+### Features
+
+- **wallet:** the device's direct check of an OpenCryptoPay link is on by default (owner decision D1).
+- **wallet:** a third-party Lightning address or LNURL-pay is paid with the invoice the device fetched itself:
+  `fetchSparkLnurlPayRequest`, `fetchSparkLnurlInvoice`, `checkSparkLnurlInvoice` and `send({ lnurlInvoice })`
+  (owner decision D2); lookups are DFX API links only.
+
 # [1.0.0-beta.27](https://github.com/DFXswiss/packages/compare/@dfx.swiss/wallet@1.0.0-beta.26...@dfx.swiss/wallet@1.0.0-beta.27) (2026-12-14)
 
 **Note:** Version bump only for package @dfx.swiss/wallet

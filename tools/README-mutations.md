@@ -49,7 +49,7 @@ node id that is never compared with the id its key is derived from, compared wit
 id with itself, one bound leaf taken as enough, two missing ids taken as the same id, the check only in a leaf swap or
 only in the package of a send, and a swap refused for it only after it used up the confirmation.
 
-`tools/mutations-l.json` lists the variants of scan to pay (L01 to L64; README of the wallet, "Scan to pay"): the
+`tools/mutations-l.json` lists the variants of scan to pay (L01 to L93; README of the wallet, "Scan to pay"): the
 first of two hashes or expiry fields taken, the description field read as its hash, another default expiry, an
 expiry in the wrong unit; an invoice read for mainnet instead of the session's network, its amount, whole sats and sats
 not compared with the offer, any description hash or the hash of the description text taken, the payment hash not
@@ -63,11 +63,19 @@ and in the session the send not checked before the user is asked and before the 
 for its swap, no expiry check after the direct check or before the signature, a destination sent with the lookup, a
 destination or an amount next to the lookup taken, nothing shown, an OpenCryptoPay link taken without the app's `get`,
 the direct check skipped when `get` is given, the session's environment ignored, and the direct check asked before the
-user's yes. For the direct check of a third-party server (owner decision D2, L49 to L64): required for OpenCryptoPay
-only, every lookup checked as a DFX link, a callback on another origin, an answer that is no pay request, no amount,
-any invoice of the server, a server that cannot be asked taken as passed, a local name, http, another port, a number
-as the top label, user info, the scanned host not checked, the Lightning address read on another path, a Lightning
-address in a BIP-21 URI not read, and an `lnurlp` URI read as http.
+user's yes. For the scanned server (owner decision D2, L49 to L64): required for OpenCryptoPay only, every lookup
+checked as an OpenCryptoPay link, a callback on another origin, an answer that is no pay request, no amount, any
+invoice of the DFX pay request, a server that cannot be asked taken as an empty answer, a local name, http, another
+port, a number as the top label, user info, a lookup of a third-party server asked by the device, the Lightning
+address read on another path, a Lightning address in a BIP-21 URI not read, and an `lnurlp` URI read as http. For the
+reversed flow of D2 (L65 to L93), where the device fetches the invoice itself: the scanned host not checked, metadata
+without one `text/plain` entry, a minimum or maximum that is no whole number, zero sats or a minimum rounded down, a
+range of one sat refused, an LNURL-pay shown as an address, an amount out of range asked, a callback on another
+origin, the amount in sats, the fetched invoice not checked; in the check of a handed invoice a server it does not ask,
+another host, another amount, other metadata, the network read from the invoice, an invoice that ran out or without a
+payment hash; a prepared send of another invoice or of a lookup; and in the session no expiry at the handing, the
+prepared send not compared, no expiry before the signature, a lookup or an amount next to the invoice, the invoice not
+shown as a scanned link, and another environment.
 
 `tools/mutations-f.json` lists the variants of an invoice asked for in fiat (F01 to F07; README of the wallet,
 "Receiving"): wallet-api's sats taken without the fiat check, the check made against wallet-api's fiat amount instead

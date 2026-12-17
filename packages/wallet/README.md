@@ -1223,20 +1223,45 @@ session's `env` on this package's own list (`SPARK_LNURL_DIRECT_HOSTS`: `prd` `a
 of `SparkDeviceSession`, the app's `fetch`; this package makes no network call itself. It is the second exception to
 rule 8 of wallet-api's REVIEW.md. The compact `plp` form names no id and is refused by the direct check.
 
-**A Lightning address or an LNURL-pay of any server (owner decision D2 of 17.12.).** wallet-api resolves these at
-third-party servers too; the device checks them the same way. After the user's yes it reads the pay request URL from
-`scanned` itself (`sparkLnurlPayRequestUrl`: a Lightning address as `https://<domain>/.well-known/lnurlp/<user>`
-(LUD-16), an LNURL, an `lnurlp://` URI as https, a link or BIP-21 URI with one of them in `lightning`), asks only a
-server of `sparkLnurlServerHost` (https, the default port, no user info, a public name: no IP literal, not `localhost`,
-no local suffix; or a DFX API host of its list), takes its pay request, requires the callback on the same origin
-(LUD-06 allows any callback URL; the device keeps the conservative rule of wallet-api), asks the callback with only the
-amount of the checked invoice (no comment, no payer data), and signs only exactly the invoice it answers
-(`lnurl-direct`). A server that makes a new invoice for every callback therefore cannot be paid: the device gets
-another invoice than the package's and signs nothing.
-
 The direct check is required for every send of a lookup: without `get` the send ends with `spark-lnurl-unreachable`
 (`SparkLnurlUnreachableError`) before anything is created; with `get`, a request that gives no answer (offline, a
-server whose CORS blocks the request, a 4xx) ends the same way after the yes, unsigned.
+server whose CORS blocks the request, a 4xx) ends the same way after the yes, unsigned. Lookups are links of the DFX
+API only: a lookup that is no OpenCryptoPay link is checked at the DFX API's pay request and callback of the scanned
+link, and a lookup whose scanned text names another server is refused (`lnurl-direct`) without asking that server.
+
+**A Lightning address or an LNURL-pay of any other server (owner decision D2 of 17.12.).** The device fetches the
+invoice itself, and that fetch is the invoice that is paid; wallet-api neither resolves nor fetches anything for it
+(its destination answer only classifies the scanned text). The order:
+
+1. `fetchSparkLnurlPayRequest(scanned, { get }, env)` reads the pay request URL from `scanned` itself
+   (`sparkLnurlPayRequestUrl`: a Lightning address as `https://<domain>/.well-known/lnurlp/<user>` (LUD-16), an LNURL,
+   an `lnurlp://` URI as https, a link or BIP-21 URI with one of them in `lightning`), asks only a server of
+   `sparkLnurlServerHost` (https, the default port, no user info, a public name: no IP literal, not `localhost`, no
+   local suffix), and requires a pay request (`tag` `payRequest`) with its callback on the same origin (LUD-06 allows
+   any callback URL; the device keeps the conservative rule), metadata with exactly one `text/plain` entry, and a range
+   of at least one whole sat. The app shows its description, host, address and `minSats`..`maxSats`.
+2. The user enters the amount; `fetchSparkLnurlInvoice(payRequest, amountSats, { get }, { env, network })` asks the
+   callback with only that amount (no comment, no payer data) and checks the invoice at once
+   (`checkSparkLnurlInvoice`): a BOLT11 invoice of the session's network, for exactly the amount, with a description
+   hash equal to the SHA-256 of the metadata, one payment hash, and an expiry that has not passed.
+3. `send({ lnurlInvoice }, confirm)` with exactly that answer (`SparkWalletLnurlInvoice` of `@dfx.swiss/core`), and
+   nothing else of the payment (no lookup, destination or amount). The session checks the invoice again before
+   anything is created, so an invoice, amount or metadata changed on the way is refused; it hands exactly that BOLT11
+   to wallet-api as the destination; the prepared send must have it as its destination and be no send of a lookup
+   (`lnurl-send`), and the package must pay it (`target`). Both are checked before the user is asked and again before
+   the signature, with the invoice's expiry. The confirmation shows `lnurl` with an empty `lookupId`, `kind`
+   `lightningAddress` or `lnurlPay`, the `address`, the metadata's description and the host. No further request is
+   made: the invoice already is the device's own.
+
+OpenCryptoPay stays a lookup with the direct check above: the DFX API answers the same open invoice for a quote, so
+the device's request after the yes compares with the invoice the sync service read, and the quote, fiat amount and
+merchant of the offer come with it. The reversed order would be no simpler there (the quote handling of the sync
+service would move to the device) and no safer.
+
+**Breaking change: `SparkLnurlDirectCheck` has no `hosts` any more.** The hosts the device asks are this package's own
+list per `env` (`SPARK_LNURL_DIRECT_HOSTS`, `SPARK_LNURL_LOCAL_HOSTS`) and the public-name rule of
+`sparkLnurlServerHost`, never a list of the app: pass `lnurlDirectCheck: { get }` and the session's `env`. A `hosts`
+field passed from plain JavaScript is ignored.
 
 ### Spark network
 

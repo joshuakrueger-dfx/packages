@@ -659,6 +659,13 @@ export type WalletDestinationFamily = 'spark' | 'bitcoin';
 export interface WalletDestination {
   kind: WalletDestinationKind | string;
   family: WalletDestinationFamily | string;
+  /**
+   * Only for `lnurlPay` and `lightningAddress`: `service` for a link of a listed DFX API host, resolved by wallet-api in
+   * a lookup; `device` for a third-party server, whose pay request and invoice the device fetches itself
+   * (`fetchSparkLnurlPayRequest`, `fetchSparkLnurlInvoice` of `@dfx.swiss/wallet`, owner decision D2). Absent on a
+   * wallet-api before the field: then every such target is a lookup.
+   */
+  resolver?: 'service' | 'device' | string;
   /** The destination as the send routes take it (`POST /wallet/spark/send`, `POST /wallet/bitcoin/:blockchain/prepare`). */
   normalized: string;
   /** Only for `bitcoinAddress`: the blockchain id of the Bitcoin routes. */
