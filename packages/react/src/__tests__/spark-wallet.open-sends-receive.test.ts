@@ -570,8 +570,14 @@ describe('SparkWalletStore: paying the destination wallet-api classified', () =>
     await store.sendDestination(entered);
 
     expect(session.send).toHaveBeenCalledTimes(1);
-    expect(session.send).toHaveBeenCalledWith(request, expect.any(Function), expect.any(Object));
+    // The scanned text goes with the request: the device pays only what it reads there itself.
+    expect(session.send).toHaveBeenCalledWith(
+      { ...request, scanned: 'scanned' },
+      expect.any(Function),
+      expect.any(Object),
+    );
     expect(request).toEqual(sparkSendRequestOfDestination(destination, entered));
+    expect({ ...request, scanned: 'scanned' }).toEqual(sparkSendRequestOfDestination(destination, entered, 'scanned'));
     expect(store.getSnapshot().sending.stage).toBe('done');
     store.dispose();
   });

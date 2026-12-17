@@ -1,114 +1,40 @@
 [
-  {
-    "id": "D01",
-    "rule": "the direct transaction spends the node transaction's outpoint (value checked only)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "if (bytesToHex(twin.txid) !== bytesToHex(spent.txid) || twin.vout !== spent.vout) {",
-    "replace": "if (twin.vout < 0) {"
-  },
-  {
-    "id": "D02",
-    "rule": "the direct transaction pays the node's value less the fee (outpoint checked only)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "if (direct.outputs[0].value !== sparkDirectValue(node.outputs[0].value)) throw new SparkSighashError('direct-tx');",
-    "replace": ""
-  },
-  {
-    "id": "D03",
-    "rule": "the outpoint includes the vout (txid checked only)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": " || twin.vout !== spent.vout",
-    "replace": ""
-  },
-  {
-    "id": "D04",
-    "rule": "the outpoint includes the txid (vout checked only)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "bytesToHex(twin.txid) !== bytesToHex(spent.txid) || ",
-    "replace": ""
-  },
-  {
-    "id": "D05",
-    "rule": "the direct transaction spends what the node spends, not the node transaction itself",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "bytesToHex(twin.txid) !== bytesToHex(spent.txid)",
-    "replace": "bytesToHex(twin.txid) !== bytesToHex(node.txid)"
-  },
-  {
-    "id": "D06",
-    "rule": "the fee is 955 sats (off by one: 954)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "!== sparkDirectValue(node.outputs[0].value)",
-    "replace": "!== sparkDirectValue(node.outputs[0].value + BigInt(1))"
-  },
-  {
-    "id": "D07",
-    "rule": "the fee is 955 sats (off by one: 956)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "!== sparkDirectValue(node.outputs[0].value)",
-    "replace": "!== sparkDirectValue(node.outputs[0].value - BigInt(1))"
-  },
-  {
-    "id": "D08",
-    "rule": "the fee is taken only above 955 sats",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "!== sparkDirectValue(node.outputs[0].value)",
-    "replace": "!== node.outputs[0].value - BigInt(955)"
-  },
-  {
-    "id": "D09",
-    "rule": "the direct transaction pays less than the node: the fee is taken",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "!== sparkDirectValue(node.outputs[0].value)",
-    "replace": "!== node.outputs[0].value"
-  },
-  {
-    "id": "D10",
-    "rule": "the direct value is exactly the twin's, not only at most",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "if (direct.outputs[0].value !== sparkDirectValue(node.outputs[0].value))",
-    "replace": "if (direct.outputs[0].value > sparkDirectValue(node.outputs[0].value))"
-  },
-  {
-    "id": "D11",
-    "rule": "the check holds in a leaf swap too (send and claim only)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "if (directTx) checkSparkDirectTx(nodeTx, directTx);",
-    "replace": "if (directTx && request.purpose !== 'swap') checkSparkDirectTx(nodeTx, directTx);"
-  },
-  {
-    "id": "D12",
-    "rule": "the check holds in a claim and a swap too (send only)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "if (directTx) checkSparkDirectTx(nodeTx, directTx);",
-    "replace": "if (directTx && request.purpose === 'send') checkSparkDirectTx(nodeTx, directTx);"
-  },
-  {
-    "id": "D13",
-    "rule": "the check holds in a send too (swap and claim only)",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "if (directTx) checkSparkDirectTx(nodeTx, directTx);",
-    "replace": "if (directTx && request.purpose !== 'send') checkSparkDirectTx(nodeTx, directTx);"
-  },
-  {
-    "id": "D14",
-    "rule": "the sign context of a send, swap and claim is checked at all",
-    "file": "packages/wallet/src/spark/device/spark-sighash-rule.ts",
-    "find": "if (directTx) checkSparkDirectTx(nodeTx, directTx);",
-    "replace": ""
-  },
-  {
-    "id": "D15",
-    "rule": "the renewal checks the leaf's direct transaction",
-    "file": "packages/wallet/src/spark/device/spark-renewal.ts",
-    "find": "    checkSparkDirectTx(nodeTx, directTx);\n",
-    "replace": ""
-  },
-  {
-    "id": "D16",
-    "rule": "the renewal checks the direct transaction of a decrement, the kind that signs over it",
-    "file": "packages/wallet/src/spark/device/spark-renewal.ts",
-    "find": "    checkSparkDirectTx(nodeTx, directTx);\n",
-    "replace": "    if (leaf.kind !== 'decrement') checkSparkDirectTx(nodeTx, directTx);\n"
-  }
+  { "id": "D01", "rule": "session (the scanned text not read: wallet-api's destination signed)", "file": "packages/wallet/src/spark/device/spark-device-session.ts", "find": "    if (!lnurl && request.scanned !== undefined) {\n      checkSparkScannedSend(", "replace": "    if (!lnurl && request.scanned === null) {\n      checkSparkScannedSend(" },
+  { "id": "D02", "rule": "signer (an LNURL or Lightning address paid as a plain destination)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (!target || (target.kind !== 'bolt11' && target.kind !== 'sparkAddress')) fail('kind');\n  const paid", "replace": "  if (!target) fail('kind');\n  const paid" },
+  { "id": "D03", "rule": "signer (another destination than the scanned one signed)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if ((target.kind === 'bolt11' ? target.invoice : target.address) !== paid) fail('destination');", "replace": "" },
+  { "id": "D04", "rule": "signer (another amount than the URI's sent)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  } else if (uri !== undefined && (request.amountFiat !== undefined || request.amountSats !== uri)) {", "replace": "  } else if (uri !== undefined && request.amountFiat !== undefined) {" },
+  { "id": "D05", "rule": "signer (a fiat amount for a URI with an amount)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  } else if (uri !== undefined && (request.amountFiat !== undefined || request.amountSats !== uri)) {", "replace": "  } else if (uri !== undefined && request.amountSats !== uri) {" },
+  { "id": "D06", "rule": "signer (another amount for an invoice with its own)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "    if (request.amountFiat !== undefined || (request.amountSats ?? own) !== own) fail('amount');", "replace": "    if (request.amountFiat !== undefined) fail('amount');" },
+  { "id": "D07", "rule": "signer (the URI's Lightning value not taken for a BIP-21 URI)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  const target = read.kind === 'bip21' ? read.lightning : read;", "replace": "  const target = read.kind === 'bip21' ? undefined : read;" },
+  { "id": "D08", "rule": "bind (another Spark address taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "    if (answer.normalized !== read.address) fail('destination');", "replace": "" },
+  { "id": "D09", "rule": "bind (another invoice taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "    if (answer.normalized !== read.invoice) fail('destination');", "replace": "" },
+  { "id": "D10", "rule": "bind (another kind taken: an invoice for a Lightning address)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (answer.family !== 'spark' || answer.kind !== read.kind) fail('kind');", "replace": "  if (answer.family !== 'spark') fail('kind');" },
+  { "id": "D11", "rule": "bind (a Lightning destination of the Bitcoin family taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (answer.family !== 'spark' || answer.kind !== read.kind) fail('kind');", "replace": "  if (answer.kind !== read.kind) fail('kind');" },
+  { "id": "D12", "rule": "bind (another amount of an invoice taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "      !sameAmount(answer.amountSats, own ?? uriAmount) ||\n", "replace": "" },
+  { "id": "D13", "rule": "bind (another amount source taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "      answer.amountSource !== source ||\n", "replace": "" },
+  { "id": "D14", "rule": "bind (a URI amount that was not scanned shown)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "      !sameAmount(answer.uriAmountSats, other)\n", "replace": "      false\n" },
+  { "id": "D15", "rule": "bind (another pay request taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "    if (answer.normalized !== read.url || answer.address !== read.address) fail('destination');", "replace": "    if (answer.address !== read.address) fail('destination');" },
+  { "id": "D16", "rule": "bind (another Lightning address taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "    if (answer.normalized !== read.url || answer.address !== read.address) fail('destination');", "replace": "    if (answer.normalized !== read.url) fail('destination');" },
+  { "id": "D17", "rule": "bind (another resolver taken: a third-party server as a lookup)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "    if (answer.resolver !== undefined && answer.resolver !== read.resolver) fail('resolver');", "replace": "" },
+  { "id": "D18", "rule": "bind (an amount for a Spark address or LNURL taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (!sameAmount(answer.amountSats, uriAmount)) fail('amount');\n}\n\nfunction bindBitcoin", "replace": "}\n\nfunction bindBitcoin" },
+  { "id": "D19", "rule": "bind (another Bitcoin address taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (answered !== script(read.address)) fail('destination');", "replace": "" },
+  { "id": "D20", "rule": "bind (another Bitcoin amount taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (answered !== script(read.address)) fail('destination');\n  if (!sameAmount(answer.amountSats, uriAmount)) fail('amount');", "replace": "  if (answered !== script(read.address)) fail('destination');" },
+  { "id": "D21", "rule": "bind (a Bitcoin address of the Lightning family taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (answer.family !== 'bitcoin') fail('kind');", "replace": "" },
+  { "id": "D22", "rule": "bind (an address for a URI without one taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "    if (!read.address) fail('kind');", "replace": "    if (!read.address) return { read, paid: { kind: 'bitcoinAddress', network: 'mainnet', address: answer.normalized } };" },
+  { "id": "D23", "rule": "bind (Lightning for a URI without a readable Lightning value taken)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if (!read.lightning) fail('kind');\n  bindLightning(read.lightning, answer, read.amountSats);", "replace": "  if (!read.lightning) return { read, paid: read.address as SparkScannedBitcoin };\n  bindLightning(read.lightning, answer, read.amountSats);" },
+  { "id": "D24", "rule": "bind (the URI's amount not bound for its Lightning value)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  bindLightning(read.lightning, answer, read.amountSats);", "replace": "  bindLightning(read.lightning, answer, answer.amountSats);" },
+  { "id": "D25", "rule": "read (a URI with a required parameter read)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "if (params.has(key) || key.startsWith('req-')) return undefined;", "replace": "if (params.has(key)) return undefined;" },
+  { "id": "D26", "rule": "read (a parameter given twice read)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "if (params.has(key) || key.startsWith('req-')) return undefined;", "replace": "if (key.startsWith('req-')) return undefined;" },
+  { "id": "D27", "rule": "read (an amount below a sat read)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "const BTC_AMOUNT = /^(\\d{1,8})(?:\\.(\\d{1,8}))?$/;", "replace": "const BTC_AMOUNT = /^(\\d{1,8})(?:\\.(\\d{1,9}))?$/;" },
+  { "id": "D28", "rule": "read (the BTC amount read in the wrong unit)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "Number((match[2] ?? '').padEnd(8, '0'))", "replace": "Number(match[2] ?? '0')" },
+  { "id": "D29", "rule": "read (an address of another network read)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "const network = (only ? [only] : BITCOIN_NETWORK_LIST).find", "replace": "const network = BITCOIN_NETWORK_LIST.find" },
+  { "id": "D30", "rule": "read (an LNURL of a host the device does not ask read)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "      ? 'device'\n      : undefined;", "replace": "      ? 'device'\n      : 'device';" },
+  { "id": "D31", "rule": "read (the DFX API read as a third-party server)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  const resolver = sparkLnurlDirectHost(target.url, env)\n    ? 'service'", "replace": "  const resolver = sparkLnurlDirectHost(target.url, 'loc')\n    ? 'service'" },
+  { "id": "D32", "rule": "read (an unreadable amount of a URI ignored)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if ((amountText !== undefined && amountSats === undefined) || (path !== '' && !address) || (!address && !lightning)) {", "replace": "  if ((path !== '' && !address) || (!address && !lightning)) {" },
+  { "id": "D33", "rule": "read (a URI with an unreadable address read as Lightning)", "file": "packages/wallet/src/spark/device/spark-scanned-destination.ts", "find": "  if ((amountText !== undefined && amountSats === undefined) || (path !== '' && !address) || (!address && !lightning)) {", "replace": "  if ((amountText !== undefined && amountSats === undefined) || (!address && !lightning)) {" },
+  { "id": "D34", "rule": "lnurl reader (an LNURL-withdraw read as a pay request)", "file": "packages/wallet/src/spark/device/spark-lnurl-check.ts", "find": "  return tag !== null && NOT_PAY_TAGS.includes(tag) ? undefined : { kind: 'lnurlPay', url };", "replace": "  return { kind: 'lnurlPay', url };" },
+  { "id": "D35", "rule": "lnurl reader (any link read as a pay request)", "file": "packages/wallet/src/spark/device/spark-lnurl-check.ts", "find": "      url = outer && DFX_PAY_PATH.test(outer.pathname) ? outer : undefined;", "replace": "      url = outer;" },
+  { "id": "D36", "rule": "lnurl reader (a link's Lightning value read as any text)", "file": "packages/wallet/src/spark/device/spark-lnurl-check.ts", "find": "      url = /^lnurl1/i.test(embedded) ? scannedUrl(embedded) : undefined;", "replace": "      url = httpUrl(embedded);" },
+  { "id": "D37", "rule": "lnurl reader (an LNURL of another scheme read)", "file": "packages/wallet/src/spark/device/spark-lnurl-check.ts", "find": "  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined;", "replace": "  if (!url) return undefined;" },
+  { "id": "D38", "rule": "lnurl reader (an lnurlp URI read as http)", "file": "packages/wallet/src/spark/device/spark-lnurl-check.ts", "find": "    url = httpUrl(text.replace(/^lnurlp:\\/\\//i, 'https://'));", "replace": "    url = httpUrl(text.replace(/^lnurlp:\\/\\//i, 'http://'));" }
 ]

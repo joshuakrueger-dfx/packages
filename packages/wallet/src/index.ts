@@ -454,6 +454,7 @@ export {
   sparkLnurlDirectRequired,
   sparkLnurlPayRequestUrl,
   sparkLnurlServerHost,
+  readSparkLnurlTarget,
 } from './spark/device/spark-lnurl-check';
 export type {
   SparkLnurlCheck,
@@ -461,7 +462,25 @@ export type {
   SparkLnurlInvoiceCheck,
   SparkLnurlMismatch,
   SparkLnurlPayRequest,
+  SparkLnurlTarget,
 } from './spark/device/spark-lnurl-check';
+// The binding of a payment to what the user scanned: the device reads the scanned text itself (README "Scanned
+// destination").
+export {
+  SparkDestinationMismatchError,
+  bindSparkScannedDestination,
+  checkSparkScannedSend,
+  readSparkScannedDestination,
+} from './spark/device/spark-scanned-destination';
+export type {
+  SparkBoundDestination,
+  SparkScannedBip21,
+  SparkScannedBitcoin,
+  SparkScannedDestination,
+  SparkScannedLightning,
+  SparkScannedMismatch,
+  SparkScannedOptions,
+} from './spark/device/spark-scanned-destination';
 // The wallet's own Lightning address (wallet-api docs/lightning-address.md): its name, and the one message it signs.
 export {
   LIGHTNING_ADDRESS_DOMAINS,

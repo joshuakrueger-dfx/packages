@@ -194,6 +194,19 @@ describe('sparkSendRequestOfDestination', () => {
     expect(sparkSendRequestOfDestination(address)).toEqual({ destination: 'spark1example' });
   });
 
+  it('sends the scanned text with the request, so the device pays only what it reads there', () => {
+    expect(sparkSendRequestOfDestination(address, { amountSats: 1000 }, 'spark1scanned')).toEqual({
+      destination: 'spark1example',
+      scanned: 'spark1scanned',
+      amountSats: 1000,
+    });
+    const answer: WalletDestination = { ...invoice, amountSats: 2500, amountSource: source('invoice') };
+    expect(sparkSendRequestOfDestination(answer, {}, 'lnbc1scanned')).toEqual({
+      destination: 'lnbc1example',
+      scanned: 'lnbc1scanned',
+    });
+  });
+
   it('sends an amount of a wallet-api that does not name its source yet, as before', () => {
     expect(sparkSendRequestOfDestination({ ...invoice, amountSats: 2500 })).toEqual({
       destination: 'lnbc1example',
