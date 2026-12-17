@@ -14,6 +14,7 @@ import {
   type WalletDestination,
   type WalletDestinationAmountSource,
   type WalletSparkBalanceFiat,
+  type WalletSparkCreateReceiveRequest,
   type WalletSparkReceive,
   type WalletSparkSend,
   type WalletSparkSends,
@@ -244,6 +245,36 @@ describe('the receive, balance and session shapes', () => {
     const { invoiceExpiresAt, paid: _paid, paidAt, paymentId, ...before } = paid;
     const old: WalletSparkReceive = before;
     expect([old.paid, invoiceExpiresAt, _paid, paidAt, paymentId].length).toBe(5);
+  });
+
+  it('asks for an invoice in fiat and reads its converted sats, amount and price', async () => {
+    const answered: WalletSparkReceive = {
+      id: 'r-2',
+      method: 'bolt11',
+      amountSats: 14480,
+      description: null,
+      status: 'requested',
+      paymentRequest: null,
+      errorCode: null,
+      amountFiat: { amount: '10.50', currency: 'chf' },
+      rate: { currency: 'chf', price: 72514.31, time: '2026-12-17T10:00:00.000Z' },
+      createdAt: '2026-12-17T10:00:01.000Z',
+      updatedAt: '2026-12-17T10:00:01.000Z',
+    };
+    const mock = createMockHttpClient(answered);
+    const api = new WalletApi(mock);
+    const request: WalletSparkCreateReceiveRequest = {
+      method: 'bolt11',
+      amountFiat: { amount: '10.50', currency: 'chf' },
+    };
+
+    const answer = await api.sparkCreateReceive(request, 't');
+    expect(lastCall(mock)).toEqual({ url: 'wallet/spark/receive', method: 'POST', data: request, token: 't' });
+    expect([answer.amountSats, answer.amountFiat, answer.rate?.price]).toEqual([
+      14480,
+      { amount: '10.50', currency: 'chf' },
+      72514.31,
+    ]);
   });
 
   it('reads the fiat value of the balance as wallet-api computed it', async () => {

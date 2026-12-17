@@ -416,18 +416,37 @@ interface BoundReceive extends StartedReceive {
 }
 
 /** What a payment request of a receive must be and is not; see {@link SparkReceiveMismatchError}. */
-export type SparkReceiveMismatch = 'payment-request' | 'payment-hash' | 'amount' | 'address';
+export type SparkReceiveMismatch = 'payment-request' | 'payment-hash' | 'amount' | 'fiat' | 'address';
 
 /**
  * wallet-api answered a receive with a payment request that is not this wallet's own, so it is not shown: whoever
  * pays it would pay someone else. `mismatch` names what is wrong: `payment-request` (none, no invoice of the
  * session's network, or another one than the one this session checked for the receive), `payment-hash` (a BOLT11
  * invoice whose payment hash the device's signer did not make for this receive), `amount` (not the amount the user
- * asked for) or `address` (not the Spark address of this wallet).
+ * asked for), `fiat` (an invoice asked for in fiat whose answer does not carry that fiat amount, a price of its
+ * currency, and sats that are the amount at that price) or `address` (not the Spark address of this wallet).
  */
 export class SparkReceiveMismatchError extends WalletError {
   constructor(readonly mismatch: SparkReceiveMismatch) {
     super('spark-receive-mismatch', `The payment request of the receive is not this wallet's own (${mismatch})`);
+  }
+}
+
+/**
+ * The sats the invoice of a receive must ask for: those the user entered, none when the user gave no amount, and for
+ * an amount entered in fiat the sats wallet-api converted it to, once its answer carries that fiat amount and a price
+ * of its currency at which they are that amount (`checkSparkFiatQuote`, the check of a send); `fiat` otherwise. The
+ * device cannot know the market price: it checks that amount, price and sats fit together, and the screen shows them.
+ */
+function askedReceiveSats(row: WalletSparkReceive, request: WalletSparkCreateReceiveRequest): number | undefined {
+  if (request.amountFiat === undefined) return request.amountSats;
+  try {
+    return checkSparkFiatQuote(
+      { amountSats: row.amountSats, amountFiat: row.amountFiat ?? null, rate: row.rate ?? null, amountSat: row.amountSats },
+      request.amountFiat,
+    );
+  } catch {
+    throw new SparkReceiveMismatchError('fiat');
   }
 }
 
@@ -741,6 +760,13 @@ export class SparkDeviceSession implements SparkWalletSession {
     options: { timeoutMs?: number } = {},
   ): Promise<WalletSparkReceive> {
     this.requireRunning();
+    if (request.amountFiat !== undefined) {
+      // An invoice is asked for in sats or in fiat; a Spark address is no request for one amount.
+      if (request.method !== 'bolt11' || request.amountSats !== undefined) {
+        throw new WalletError('spark-amount-invalid', 'Only an invoice takes an amount in fiat, and then none in sats');
+      }
+      fiatAmountCents(request.amountFiat);
+    }
     const keys = this.keys as KeyRing;
     const deadline = this.now() + (options.timeoutMs ?? SPARK_RECEIVE_TIMEOUT_MS);
     const started: BoundReceive = { method: request.method, preparations: 0, paymentHashes: [] };
@@ -795,8 +821,10 @@ export class SparkDeviceSession implements SparkWalletSession {
       if (invoice.paymentHash === undefined || !started.paymentHashes.includes(invoice.paymentHash)) {
         throw new SparkReceiveMismatchError('payment-hash');
       }
-      const asked = request.amountSats === undefined ? undefined : BigInt(request.amountSats) * BigInt(1000);
-      if (invoice.amountMsat !== asked) throw new SparkReceiveMismatchError('amount');
+      const asked = askedReceiveSats(row, request);
+      if (invoice.amountMsat !== (asked === undefined ? undefined : BigInt(asked) * BigInt(1000))) {
+        throw new SparkReceiveMismatchError('amount');
+      }
     } else if (text !== encodeSparkAddress(keys.sparkIdentity().publicKey, this.network)) {
       throw new SparkReceiveMismatchError('address');
     }

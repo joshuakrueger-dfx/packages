@@ -29,6 +29,9 @@ wallet.payments; // { items, hasMore, loadedAt, loading, loadingMore, errorCode?
 if (wallet.payments.hasMore) void wallet.loadMorePayments(); // the next page, appended
 
 await wallet.receive('bolt11', 1000, 'Coffee'); // wallet.receiving: pending -> ready { paymentRequest } | failed { code }
+// In fiat: wallet-api converts it, the device checks amount, price and sats before the invoice is shown
+// (receiving.receive.amountSats, .amountFiat, .rate).
+await wallet.receive('bolt11', { amount: '10.50', currency: 'chf' }, 'Coffee');
 
 await wallet.checkDestination(scannedText); // wallet.destination: checking -> ready { destination } | failed { code }
 if (wallet.destination.status === 'ready' && wallet.destination.destination.family === 'spark') {

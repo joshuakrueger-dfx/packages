@@ -373,6 +373,19 @@ describe('SparkWalletStore: receive', () => {
     store.dispose();
   });
 
+  it('asks for an invoice in fiat with the amount as entered, and none in sats', async () => {
+    const { store, session } = setup();
+    store.start();
+    const answered = { id: 'r-3', status: 'ready', paymentRequest: 'lnbc1example', amountSats: 14480 };
+    session.receive.mockResolvedValue(answered);
+    await store.receive('bolt11', { amount: '10.50', currency: 'chf' }, 'Coffee');
+
+    const request = { method: 'bolt11', amountFiat: { amount: '10.50', currency: 'chf' }, description: 'Coffee' };
+    expect(session.receive).toHaveBeenCalledWith(request);
+    expect(store.getSnapshot().receiving).toMatchObject({ status: 'ready', request, receive: answered });
+    store.dispose();
+  });
+
   it('asks for the Spark address without amount or description', async () => {
     const { store, session } = setup();
     store.start();

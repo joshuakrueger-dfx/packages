@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { SparkWalletSession, WalletPaymentConfirmationControl } from '../definitions/spark-wallet';
+import type { WalletSparkAmountFiat } from '../definitions/wallet-api';
 import { SparkWalletState, SparkWalletStore } from '../spark-wallet/spark-wallet.store';
 import { useWalletApi } from './wallet-api.hook';
 
@@ -35,8 +36,15 @@ export interface SparkWalletInterface extends SparkWalletState {
    * false or a read of the list is on its way (`payments.loading`, `payments.loadingMore`).
    */
   loadMorePayments: () => Promise<void>;
-  /** Asks for a BOLT11 invoice or the Spark address; `receiving` goes `pending`, then `ready` or `failed`. */
-  receive: (method: 'bolt11' | 'sparkAddress', amountSats?: number, description?: string) => Promise<void>;
+  /**
+   * Asks for a BOLT11 invoice or the Spark address; `receiving` goes `pending`, then `ready` or `failed`. The amount of
+   * an invoice is in sats (a number) or in fiat (`{ amount, currency }`, converted by wallet-api, checked on the device).
+   */
+  receive: (
+    method: 'bolt11' | 'sparkAddress',
+    amount?: number | WalletSparkAmountFiat,
+    description?: string,
+  ) => Promise<void>;
   resetReceive: () => void;
   /** Asks wallet-api what a scanned, pasted or typed text is; `destination` goes `checking`, then `ready` or `failed`. */
   checkDestination: (input: string) => Promise<void>;

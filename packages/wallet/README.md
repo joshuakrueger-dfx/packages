@@ -266,7 +266,7 @@ seed, and only as ciphertext (section "Imported seeds").
   `constructor` or `prototype` is refused in both directions (`spark-codec-invalid`; a sign request with one is
   refused with `invalid-request`): assigned to a plain object, `__proto__` would become its prototype, and a check
   of the request would read fields the request does not own.
-- **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats?, description? })` creates the receive and
+- **Receiving:** `receive({ method: 'bolt11' | 'sparkAddress', amountSats? | amountFiat?, description? })` creates the receive and
   waits (up to 60 s) for its payment request. Only a BOLT11 receive started this way gets its preimage shares
   (`prepareLightningReceive`); a Spark-address receive needs no signature of the device, its address is derived from
   the identity public key. Each `prepareLightningReceive` makes a fresh preimage on the device, so one receive gets
@@ -287,6 +287,13 @@ seed, and only as ciphertext (section "Imported seeds").
     asked for, compared in millisatoshis, or none when the user gave none (`amount`). The preimage of that hash is
     made on the device and split for the operators, so a payment to it can only be claimed by this wallet. The
     signature of the invoice, its description and its expiry are not checked;
+  - `bolt11` asked for in fiat (`amountFiat` instead of `amountSats`; refused with `spark-amount-invalid` before
+    wallet-api is asked when it is malformed, comes with `amountSats`, or with `sparkAddress`): wallet-api converts the
+    amount with its current price. The answer must carry the fiat amount the user entered, a price of its currency
+    (`rate`) and `amountSats` that are that amount at that price, rounded up as wallet-api does (`checkSparkFiatQuote`,
+    the check of a send in fiat; `fiat` otherwise), and the invoice must ask for exactly those `amountSats`
+    (`amount`). The device cannot know the market price: it checks that amount, price and sats fit together, and the
+    app shows all three. It needs no key of its own, so a password session gets it exactly as a PRF session;
   - `sparkAddress`: the payment request is the Spark address of this wallet's identity key on the session's network
     (`address` otherwise).
 

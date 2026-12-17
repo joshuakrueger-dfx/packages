@@ -488,15 +488,19 @@ export class SparkWalletStore {
     });
   };
 
-  /** Asks for a payment request: a BOLT11 invoice or the Spark address. The newest call wins. */
+  /**
+   * Asks for a payment request: a BOLT11 invoice or the Spark address. `amount` is the invoice's amount in sats (a
+   * number) or in fiat (`{ amount, currency }`, which wallet-api converts and the device checks); none asks for an
+   * invoice without an amount. The newest call wins.
+   */
   readonly receive = async (
     method: WalletSparkCreateReceiveRequest['method'],
-    amountSats?: number,
+    amount?: number | WalletSparkAmountFiat,
     description?: string,
   ): Promise<void> => {
     const request: WalletSparkCreateReceiveRequest = {
       method,
-      ...(amountSats === undefined ? {} : { amountSats }),
+      ...(amount === undefined ? {} : typeof amount === 'number' ? { amountSats: amount } : { amountFiat: amount }),
       ...(description === undefined ? {} : { description }),
     };
     const run = ++this.receiveRun;

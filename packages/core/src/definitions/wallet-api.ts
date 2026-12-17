@@ -2268,6 +2268,12 @@ export interface WalletSparkPayments {
 export interface WalletSparkCreateReceiveRequest {
   method: 'bolt11' | 'sparkAddress';
   amountSats?: number;
+  /**
+   * For `bolt11` only, instead of `amountSats`: wallet-api converts it once with its current price, rounded up to the
+   * next sat, and the invoice asks for those sats. Both at once answer 400 `SparkAmountConflict`; a malformed one, or
+   * one with `sparkAddress`, 400 `SparkAmountInvalid`; without a price of the last 60 seconds 503 `PricesNotSynced`.
+   */
+  amountFiat?: WalletSparkAmountFiat;
   /** At most 639 characters. */
   description?: string;
 }
@@ -2297,6 +2303,12 @@ export interface WalletSparkReceive {
   paidAt?: string | null;
   /** The id of that payment in `GET /wallet/spark/payments`; `null` while not paid. */
   paymentId?: string | null;
+  /**
+   * For an invoice asked for in fiat: the amount as entered (two decimal places) and the price its sats (`amountSats`)
+   * were converted with; `null` for one in sats or without an amount. Absent on a wallet-api before them.
+   */
+  amountFiat?: WalletSparkAmountFiat | null;
+  rate?: WalletSparkRate | null;
   createdAt: string;
   updatedAt: string;
 }

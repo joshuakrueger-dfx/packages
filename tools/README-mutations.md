@@ -61,6 +61,12 @@ session the send not checked before the user is asked and before the signature, 
 swap, no expiry check after the direct check or before the signature, a destination sent with the lookup, a
 destination or an amount next to the lookup taken, nothing shown, and the direct check on by default.
 
+`tools/mutations-f.json` lists the variants of an invoice asked for in fiat (F01 to F07; README of the wallet,
+"Receiving"): wallet-api's sats taken without the fiat check, the check made against wallet-api's fiat amount instead
+of the entered one, the invoice's amount not compared with the converted sats, an amount in fiat taken for the Spark
+address or together with one in sats, a malformed one sent to wallet-api, and the mismatch named `amount` instead of
+`fiat`. Expected: `killed 7 / 7`.
+
 ## Run
 
 From the root of the repository, after `npm ci`:
