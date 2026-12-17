@@ -1212,6 +1212,18 @@ export class SparkDeviceSession implements SparkWalletSession {
           // the signature of the package that follows the swap.
           const assertion = await approval.confirmation();
           this.requireSameKeys(keys);
+          // The direct check (D1) before the swap, not only before the package's signature: a leaf swap is confirmed,
+          // and its sign requests answered, only for an invoice the DFX API itself answers. Otherwise a dishonest
+          // wallet-api gets the wallet's leaves swapped for a payment the device then refuses.
+          if (lookup && this.options.lnurlDirectCheck) {
+            await checkSparkLnurlDirect(
+              lookup,
+              request.scanned,
+              this.options.lnurlDirectCheck,
+              this.options.env ?? 'prd',
+            );
+            checkSparkLnurlStillValid(lookup, this.now());
+          }
           const { amountSat, feeSat, swapSats } = offered;
           confirmed = { amountSat, feeSat, swap: { assertion } };
           // Bound from the yes on, for one swap of exactly the value shown and one package of exactly this total.

@@ -354,6 +354,58 @@ describe('the direct check (D1)', () => {
     await harness.session.disconnect();
   });
 
+  /** The forged send while it waits for the confirmation of its leaf swap: no package yet. */
+  const forgedSwapSend = (): WalletSparkSend => ({
+    ...forgedSend(),
+    package: null,
+    signContext: null,
+    target: null,
+    swap: { sats: 8000, confirmedAt: null },
+  });
+
+  // Full-Stack test of 17.12. (D1 dishonest, a send that needs a leaf swap). Red on b9716501, where the swap was
+  // confirmed and its sign requests answered before the direct check, which ran only before the package's signature.
+  it('refuses the forged invoice before a leaf swap is confirmed: nothing is swapped or signed', async () => {
+    const get = honestDfx();
+    const { harness, confirm, state } = await sendLookup({
+      lookup: lnurlLookup(forgedOffer()),
+      row: forgedSwapSend(),
+      session: { lnurlDirectCheck: { get } },
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0]).toMatchObject({ swapSats: 8000 });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(mismatch(state.error)).toBe('lnurl-direct');
+    expect(harness.api.sparkConfirmSend).not.toHaveBeenCalled();
+    unsigned(harness);
+    expect(harness.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
+    await harness.session.disconnect();
+  });
+
+  it('asks before the leaf swap of the genuine invoice, after the yes, and confirms the swap then', async () => {
+    const order: string[] = [];
+    const get = honestDfx();
+    get.mockImplementation(async () => {
+      order.push('asked');
+      return { pr: lnurlInvoice() };
+    });
+    const genuine = await sendLookup({
+      row: { ...lnurlSend(), package: null, signContext: null, target: null, swap: { sats: 8000, confirmedAt: null } },
+      session: { lnurlDirectCheck: { get } },
+      decide: () => {
+        order.push('yes');
+        return true;
+      },
+    });
+    expect(order).toEqual(['yes', 'asked']);
+    expect(genuine.harness.api.sparkConfirmSend).toHaveBeenCalledTimes(1);
+    expect(get.mock.invocationCallOrder[0]).toBeLessThan(
+      genuine.harness.api.sparkConfirmSend.mock.invocationCallOrder[0],
+    );
+    expect(mismatch(genuine.state.error)).toBeUndefined();
+    await genuine.harness.session.disconnect();
+  });
+
   it('asks only after the yes, and signs the genuine invoice when the DFX API answers it', async () => {
     const get = honestDfx();
     const order: string[] = [];
@@ -432,6 +484,21 @@ describe('the direct check (D1)', () => {
     });
     const { harness, state } = await sendLookup({ session: { lnurlDirectCheck: { get } } });
     expect(mismatch(state.error)).toBe('lnurl-expired');
+    unsigned(harness);
+    await harness.session.disconnect();
+  });
+
+  it('swaps nothing when the quote runs out while the direct check before the swap waits', async () => {
+    const get = jest.fn(async () => {
+      jest.setSystemTime(QUOTE_EXPIRES_AT);
+      return { pr: lnurlInvoice() };
+    });
+    const { harness, state } = await sendLookup({
+      row: { ...lnurlSend(), package: null, signContext: null, target: null, swap: { sats: 8000, confirmedAt: null } },
+      session: { lnurlDirectCheck: { get } },
+    });
+    expect(mismatch(state.error)).toBe('lnurl-expired');
+    expect(harness.api.sparkConfirmSend).not.toHaveBeenCalled();
     unsigned(harness);
     await harness.session.disconnect();
   });
