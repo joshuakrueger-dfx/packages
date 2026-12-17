@@ -11,6 +11,8 @@ import {
   sparkLnurlDirectHost,
   sparkLnurlDirectRequest,
   sparkLnurlDirectRequired,
+  sparkLnurlPayRequestUrl,
+  sparkLnurlServerHost,
 } from '../../index';
 import type { SparkLnurlCheck, SparkLnurlMismatch } from '../../index';
 import { paymentHashField, taggedField } from './bolt11-vectors';
@@ -378,10 +380,9 @@ describe('the direct check (D1)', () => {
     expect(mismatchOf(() => sparkLnurlDirectRequest(checked(), LINK, 'dev'))).toBe('lnurl-direct');
   });
 
-  it('is required for an OpenCryptoPay link only', () => {
-    expect(sparkLnurlDirectRequired(checked())).toBe(true);
-    for (const kind of ['lnurlPay', 'lightningAddress', 'OpenCryptoPay', '']) {
-      expect(sparkLnurlDirectRequired({ shown: { ...checked().shown, kind } })).toBe(false);
+  it('is required for every lookup (D1 for OpenCryptoPay, D2 for every other kind)', () => {
+    for (const kind of ['openCryptoPay', 'lnurlPay', 'lightningAddress', 'somethingNew', '']) {
+      expect(sparkLnurlDirectRequired({ shown: { ...checked().shown, kind } })).toBe(true);
     }
     const unreachable = new SparkLnurlUnreachableError();
     expect([unreachable.code, unreachable.message]).toEqual([
@@ -395,5 +396,72 @@ describe('the direct check (D1)', () => {
     expect(error.code).toBe('spark-lnurl-mismatch');
     expect(error.message).toBe('The payment request does not pass the check of the device (lnurl-amount)');
     expect(taggedField(1, [])).toEqual([1, 0, 0]);
+  });
+});
+
+describe('the direct check of a third-party server (D2)', () => {
+  it('asks a third-party server only by public name over https on the default port', () => {
+    const host = (url: string, env: 'prd' | 'loc' = 'prd') => sparkLnurlServerHost(new URL(url), env);
+    for (const url of [
+      'https://pay.example.com/x',
+      'https://PAY.example.com./x',
+      'https://xn--bcher-kva.example/x',
+      'https://api.dfx.swiss/x',
+      'https://pay.example.com:443/x',
+    ]) {
+      expect([url, host(url)]).toEqual([url, true]);
+    }
+    expect(host('http://localhost:3000/x', 'loc')).toBe(true);
+    for (const url of [
+      'http://pay.example.com/x',
+      'https://pay.example.com:8443/x',
+      'https://u@pay.example.com/x',
+      'https://u:p@pay.example.com/x',
+      'https://1.1.1.1/x',
+      'https://[::1]/x',
+      'https://localhost/x',
+      'https://wallet/x',
+      'https://printer.local/x',
+      'https://a.localhost/x',
+      'https://svc.internal/x',
+      'https://x.intranet/x',
+      'https://nas.lan/x',
+      'https://pc.home/x',
+      'https://mail.corp/x',
+      'https://router.home.arpa/x',
+      'https://a_b.example/x',
+      'https://-a.example/x',
+      'ftp://pay.example.com/x',
+      'http://localhost:3000/x',
+    ]) {
+      expect([url, host(url)]).toEqual([url, false]);
+    }
+  });
+
+  it('reads the pay request URL from every form of the scanned text, never from a server', () => {
+    const payUrl = (scanned: string) => sparkLnurlPayRequestUrl(scanned)?.toString();
+    const ADDRESS_URL = 'https://pay.example.com/.well-known/lnurlp/alice';
+    for (const scanned of [
+      'alice@pay.example.com',
+      ' Lightning:ALICE@Pay.Example.Com ',
+      'bitcoin:bc1qxyz?amount=1&lightning=alice%40pay.example.com',
+      'https://shop.example/pay?lightning=alice@pay.example.com',
+      encodeLnurl(ADDRESS_URL),
+      `lightning:${encodeLnurl(ADDRESS_URL).toLowerCase()}`,
+      `bitcoin:bc1qxyz?lightning=${encodeLnurl(ADDRESS_URL)}`,
+      'lnurlp://pay.example.com/.well-known/lnurlp/alice',
+      ADDRESS_URL,
+    ]) {
+      expect([scanned, payUrl(scanned)]).toEqual([scanned, ADDRESS_URL]);
+    }
+    for (const scanned of [
+      'hello',
+      'lnurlp://',
+      'lnurl1broken',
+      'bitcoin:bc1qxyz?lightning=nonsense',
+      '@pay.example',
+    ]) {
+      expect([scanned, payUrl(scanned)]).toEqual([scanned, undefined]);
+    }
   });
 });

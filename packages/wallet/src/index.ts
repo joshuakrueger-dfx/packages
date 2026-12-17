@@ -447,6 +447,8 @@ export {
   sparkLnurlDirectHost,
   sparkLnurlDirectRequest,
   sparkLnurlDirectRequired,
+  sparkLnurlPayRequestUrl,
+  sparkLnurlServerHost,
 } from './spark/device/spark-lnurl-check';
 export type { SparkLnurlCheck, SparkLnurlDirectCheck, SparkLnurlMismatch } from './spark/device/spark-lnurl-check';
 export type { Bolt11Info } from './spark/device/bolt11';

@@ -13,6 +13,7 @@ import type { WalletLnurlOffer, WalletSparkSend } from '@dfx.swiss/core';
 import type { SparkDeviceSessionOptions } from '../../index';
 import { transferLeaf } from './fake-signers';
 import {
+  CALLBACK,
   encodeLnurl,
   INVOICE_EXPIRES_AT,
   LINK,
@@ -21,6 +22,7 @@ import {
   lnurlInvoice,
   lnurlLookup,
   lnurlOffer,
+  METADATA,
   QUOTE_EXPIRES_AT,
   QUOTE_ID,
   SATS,
@@ -55,8 +57,22 @@ function lnurlSend(
 
 type Harness = Awaited<ReturnType<typeof startSession>>;
 
-/** The app's `get` of the direct check (D1) against an honest DFX API: it answers the genuine invoice. */
-const honestDfx = () => jest.fn(async (_url: string) => ({ pr: lnurlInvoice() }));
+/**
+ * The app's `get` of the direct check against an honest server: the callback answers the genuine invoice (D1 asks only
+ * the callback of a DFX link), every other URL the pay request of the link (D2 asks it first).
+ */
+const honestDfx = () =>
+  jest.fn(async (url: string) =>
+    url.includes('/lnurlp/cb/')
+      ? { pr: lnurlInvoice() }
+      : {
+          tag: 'payRequest',
+          callback: CALLBACK,
+          metadata: METADATA,
+          minSendable: SATS * 1000,
+          maxSendable: SATS * 1000,
+        },
+  );
 
 /**
  * Starts the send of the lookup `LOOKUP_ID`: wallet-api answers `lookup` for the lookup and `row` for `POST send`.
@@ -70,11 +86,17 @@ async function sendLookup(
     decide?: () => boolean | Promise<boolean>;
     request?: Record<string, unknown>;
     session?: Partial<SparkDeviceSessionOptions>;
+    /** Runs while wallet-api creates the send, before the user is asked. */
+    onCreate?: () => void;
   } = {},
 ): Promise<{ harness: Harness; confirm: jest.Mock; state: { error?: unknown; result?: unknown } }> {
   const harness = await startSession({ session: options.session ?? { lnurlDirectCheck: { get: honestDfx() } } });
   harness.api.lnurlLookup.mockResolvedValue(options.lookup ?? lnurlLookup());
-  harness.api.sparkCreateSend.mockResolvedValue(options.row ?? lnurlSend());
+  const row = options.row ?? lnurlSend();
+  harness.api.sparkCreateSend.mockImplementation(async () => {
+    options.onCreate?.();
+    return row;
+  });
   harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
   const confirm = jest.fn(options.decide ?? (() => true));
   const state: { error?: unknown; result?: unknown } = {};
@@ -236,14 +258,9 @@ describe('a send of a scanned link that needs a leaf swap first', () => {
 describe('the quote runs out between the confirmation and the signature', () => {
   /** A quote of five minutes: it runs out before the package (ten minutes) and the invoice (an hour). */
   const SHORT = NOW + 300_000;
-  // A plain LNURL-pay without the direct check, so that the device's own expiry check before the signature is what
-  // stops it (the direct check, which checks the expiry again, has its own case below).
+  // A plain LNURL-pay: no quote of its own besides the offer's expiry.
   const shortOffer = () => lnurlOffer({ kind: 'lnurlPay', expiresAt: new Date(SHORT).toISOString() });
-  const short = () => ({
-    lookup: lnurlLookup(shortOffer()),
-    row: lnurlSend(lnurlInvoice(), {}, shortOffer()),
-    session: {},
-  });
+  const short = () => ({ lookup: lnurlLookup(shortOffer()), row: lnurlSend(lnurlInvoice(), {}, shortOffer()) });
 
   it('signs nothing once the quote has run out while the user decided', async () => {
     const { harness, confirm, state } = await sendLookup({
@@ -257,6 +274,15 @@ describe('the quote runs out between the confirmation and the signature', () => 
     expect(mismatch(state.error)).toBe('lnurl-expired');
     expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
     expect(harness.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
+    await harness.session.disconnect();
+  });
+
+  it('asks nothing once the quote ran out while wallet-api created the send', async () => {
+    const { harness, confirm, state } = await sendLookup({ ...short(), onCreate: () => jest.setSystemTime(SHORT) });
+    expect(mismatch(state.error)).toBe('lnurl-expired');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(harness.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
+    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
     await harness.session.disconnect();
   });
 
@@ -409,15 +435,22 @@ describe('the direct check (D1)', () => {
     await harness.session.disconnect();
   });
 
-  it("is not required for a plain LNURL-pay of the DFX API without the app's get", async () => {
-    const plain = lnurlOffer({ kind: 'lnurlPay', quote: undefined, expiresAt: undefined });
-    const { harness } = await sendLookup({
-      lookup: lnurlLookup(plain),
-      row: lnurlSend(lnurlInvoice(), {}, plain),
-      session: {},
-    });
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
-    await harness.session.disconnect();
+  // Owner decision D2: every send of a lookup is checked by the device. Red on the D1 head, where a plain LNURL-pay
+  // was paid without the app's get.
+  it("is required for a plain LNURL-pay and a Lightning address too: without the app's get nothing is created", async () => {
+    for (const kind of ['lnurlPay', 'lightningAddress']) {
+      const plain = lnurlOffer({ kind, quote: undefined, expiresAt: undefined });
+      const { harness, confirm, state } = await sendLookup({
+        lookup: lnurlLookup(plain),
+        row: lnurlSend(lnurlInvoice(), {}, plain),
+        session: {},
+      });
+      expect(codeOf(state.error)).toBe('spark-lnurl-unreachable');
+      expect(harness.api.sparkCreateSend).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      unsigned(harness);
+      await harness.session.disconnect();
+    }
   });
 
   it('is not asked for a send that is no send of a lookup', async () => {
@@ -428,5 +461,182 @@ describe('the direct check (D1)', () => {
     expect(get).not.toHaveBeenCalled();
     expect(INVOICE_EXPIRES_AT).toBeGreaterThan(QUOTE_EXPIRES_AT);
     await harness.session.disconnect();
+  });
+});
+
+// Owner decision D2: a Lightning address or an LNURL-pay of a third-party server. The device asks the server the user
+// scanned for its pay request and the callback itself (on the same origin, with only the amount) and signs only the
+// invoice that callback answers. Red on the D1 head, where such a lookup was paid without the device asking anyone.
+describe('the direct check of a third-party server (D2)', () => {
+  const ADDRESS = 'alice@pay.example.com';
+  const PAY_URL = 'https://pay.example.com/.well-known/lnurlp/alice';
+  const SERVER_CALLBACK = 'https://pay.example.com/lnurlp/cb/alice?k=1';
+  const offerOf = (invoice = lnurlInvoice()): WalletLnurlOffer =>
+    lnurlOffer(
+      {
+        kind: 'lightningAddress',
+        address: ADDRESS,
+        link: PAY_URL,
+        host: 'pay.example.com',
+        linkId: undefined,
+        callback: SERVER_CALLBACK,
+        quote: undefined,
+        fiat: undefined,
+        merchant: undefined,
+        expiresAt: undefined,
+      },
+      invoice,
+    );
+  const payRequest = (change: Record<string, unknown> = {}) => ({
+    tag: 'payRequest',
+    callback: SERVER_CALLBACK,
+    metadata: METADATA,
+    minSendable: 1000,
+    maxSendable: 100_000_000,
+    ...change,
+  });
+  /** The server of the address: its pay request, and the genuine invoice (or `invoice`) at its callback. */
+  const server = (options: { payRequest?: unknown; invoice?: string } = {}) =>
+    jest.fn(async (url: string) =>
+      url.startsWith('https://pay.example.com/lnurlp/cb/alice')
+        ? { pr: options.invoice ?? lnurlInvoice() }
+        : 'payRequest' in options
+          ? options.payRequest
+          : payRequest(),
+    );
+  const send = (
+    get: jest.Mock,
+    options: { offer?: WalletLnurlOffer; scanned?: string | null; invoice?: string } = {},
+  ) => {
+    const offer = options.offer ?? offerOf();
+    return sendLookup({
+      lookup: lnurlLookup(offer, { kind: 'lightningAddress', target: PAY_URL, address: ADDRESS }),
+      row: lnurlSend(options.invoice ?? lnurlInvoice(), {}, offer),
+      request: { scanned: options.scanned === null ? undefined : (options.scanned ?? ADDRESS) },
+      session: { lnurlDirectCheck: { get } },
+    });
+  };
+  const unsigned = (harness: Harness) => {
+    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
+  };
+  const forged = lnurlInvoice({ paymentHash: 'ef'.repeat(32) });
+  const forgedOffer = (): WalletLnurlOffer => {
+    const offer = offerOf(forged);
+    return {
+      ...offer,
+      invoice: { ...(offer.invoice as NonNullable<WalletLnurlOffer['invoice']>), paymentHash: 'ef'.repeat(32) },
+    };
+  };
+
+  it('asks the scanned server for its pay request and callback, with only the amount, and signs its invoice', async () => {
+    for (const scanned of [
+      ADDRESS,
+      `lightning:${ADDRESS.toUpperCase()}`,
+      `bitcoin:bc1qxyz?lightning=alice%40pay.example.com`,
+    ]) {
+      const get = server();
+      const { harness, confirm } = await send(get, { scanned });
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(get.mock.calls.map(([url]) => url)).toEqual([PAY_URL, `${SERVER_CALLBACK}&amount=${SATS * 1000}`]);
+      expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+      await harness.session.disconnect();
+    }
+  });
+
+  it('asks the server of a scanned LNURL or lnurlp URI the same way', async () => {
+    for (const scanned of [encodeLnurl(PAY_URL), 'lnurlp://pay.example.com/.well-known/lnurlp/alice']) {
+      const get = server();
+      const { harness } = await send(get, { scanned });
+      expect(get.mock.calls[0][0]).toBe(PAY_URL);
+      expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+      await harness.session.disconnect();
+    }
+  });
+
+  it('refuses the invoice a dishonest sync service made itself with the genuine amount and metadata', async () => {
+    const get = server();
+    const { harness, confirm, state } = await send(get, { offer: forgedOffer(), invoice: forged });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(mismatch(state.error)).toBe('lnurl-direct');
+    unsigned(harness);
+    expect(harness.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
+    await harness.session.disconnect();
+  });
+
+  it('refuses a callback on another origin than the scanned server, and asks it nothing', async () => {
+    for (const callback of ['https://evil.example/cb', 'http://pay.example.com/lnurlp/cb/alice', 'not a url', 7]) {
+      const get = server({ payRequest: payRequest({ callback }) });
+      const { harness, state } = await send(get);
+      expect(mismatch(state.error)).toBe('lnurl-direct');
+      expect(get).toHaveBeenCalledTimes(1);
+      unsigned(harness);
+      await harness.session.disconnect();
+    }
+  });
+
+  it('refuses an answer that is no pay request (a voucher to withdraw, an error, nothing)', async () => {
+    for (const answer of [payRequest({ tag: 'withdrawRequest' }), { status: 'ERROR', reason: 'no' }, null, ['x']]) {
+      const get = server({ payRequest: answer });
+      const { harness, state } = await send(get);
+      expect(mismatch(state.error)).toBe('lnurl-direct');
+      unsigned(harness);
+      await harness.session.disconnect();
+    }
+  });
+
+  // A server that makes a new invoice for every callback cannot be paid this way: the device gets another invoice than
+  // the package's and signs nothing (README "Scan to pay"; an open point for the owner).
+  it('signs nothing when the server answers another invoice than the one of the package', async () => {
+    const get = server({ invoice: lnurlInvoice({ paymentHash: 'cd'.repeat(32) }) });
+    const { harness, state } = await send(get);
+    expect(mismatch(state.error)).toBe('lnurl-direct');
+    unsigned(harness);
+    await harness.session.disconnect();
+    const noInvoice = jest.fn(async (url: string) =>
+      url === PAY_URL ? payRequest() : { status: 'ERROR', reason: 'x' },
+    );
+    const refused = await send(noInvoice);
+    expect(mismatch(refused.state.error)).toBe('lnurl-direct');
+    unsigned(refused.harness);
+    await refused.harness.session.disconnect();
+  });
+
+  it('signs nothing when the server cannot be asked (CORS, offline), at either request', async () => {
+    const failing = jest.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    const first = await send(failing);
+    expect(codeOf(first.state.error)).toBe('spark-lnurl-unreachable');
+    unsigned(first.harness);
+    await first.harness.session.disconnect();
+    const second = jest.fn(async (url: string) => {
+      if (url === PAY_URL) return payRequest();
+      throw new TypeError('Failed to fetch');
+    });
+    const atCallback = await send(second);
+    expect(codeOf(atCallback.state.error)).toBe('spark-lnurl-unreachable');
+    unsigned(atCallback.harness);
+    await atCallback.harness.session.disconnect();
+  });
+
+  it('asks no server that is not public or not https, and no scanned text it cannot read', async () => {
+    for (const scanned of [
+      'alice@printer.local',
+      'alice@10.0.0.1',
+      'alice@localhost.localhost',
+      encodeLnurl('http://pay.example.com/x'),
+      encodeLnurl('https://pay.example.com:8443/x'),
+      'hello',
+      'bitcoin:bc1qxyz?lightning=nonsense',
+      null,
+    ]) {
+      const get = server();
+      const { harness, state } = await send(get, { scanned });
+      expect([scanned, mismatch(state.error)]).toEqual([scanned, 'lnurl-direct']);
+      expect(get).not.toHaveBeenCalled();
+      unsigned(harness);
+      await harness.session.disconnect();
+    }
   });
 });

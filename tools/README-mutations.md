@@ -49,7 +49,7 @@ node id that is never compared with the id its key is derived from, compared wit
 id with itself, one bound leaf taken as enough, two missing ids taken as the same id, the check only in a leaf swap or
 only in the package of a send, and a swap refused for it only after it used up the confirmation.
 
-`tools/mutations-l.json` lists the variants of scan to pay (L01 to L48; README of the wallet, "Scan to pay"): the
+`tools/mutations-l.json` lists the variants of scan to pay (L01 to L64; README of the wallet, "Scan to pay"): the
 first of two hashes or expiry fields taken, the description field read as its hash, another default expiry, an
 expiry in the wrong unit; an invoice read for mainnet instead of the session's network, its amount, whole sats and sats
 not compared with the offer, any description hash or the hash of the description text taken, the payment hash not
@@ -63,7 +63,11 @@ and in the session the send not checked before the user is asked and before the 
 for its swap, no expiry check after the direct check or before the signature, a destination sent with the lookup, a
 destination or an amount next to the lookup taken, nothing shown, an OpenCryptoPay link taken without the app's `get`,
 the direct check skipped when `get` is given, the session's environment ignored, and the direct check asked before the
-user's yes.
+user's yes. For the direct check of a third-party server (owner decision D2, L49 to L64): required for OpenCryptoPay
+only, every lookup checked as a DFX link, a callback on another origin, an answer that is no pay request, no amount,
+any invoice of the server, a server that cannot be asked taken as passed, a local name, http, another port, a number
+as the top label, user info, the scanned host not checked, the Lightning address read on another path, a Lightning
+address in a BIP-21 URI not read, and an `lnurlp` URI read as http.
 
 `tools/mutations-f.json` lists the variants of an invoice asked for in fiat (F01 to F07; README of the wallet,
 "Receiving"): wallet-api's sats taken without the fiat check, the check made against wallet-api's fiat amount instead
@@ -90,6 +94,6 @@ Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in anoth
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10`, `killed 12 / 12`, `killed 14 / 14` and `killed 48 / 48`,
+Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10`, `killed 12 / 12`, `killed 14 / 14` and `killed 64 / 64`,
 exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.

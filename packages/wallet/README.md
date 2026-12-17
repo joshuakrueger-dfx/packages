@@ -1221,10 +1221,22 @@ session's `env` on this package's own list (`SPARK_LNURL_DIRECT_HOSTS`: `prd` `a
 `stg.api.dfx.swiss`, `dev` `dev.api.dfx.swiss`; https, default port; `loc` has none and takes the local hosts
 `SPARK_LNURL_LOCAL_HOSTS` over http or https, in `loc` only). The request is the app's: `lnurlDirectCheck: { get }`
 of `SparkDeviceSession`, the app's `fetch`; this package makes no network call itself. It is the second exception to
-rule 8 of wallet-api's REVIEW.md. For an OpenCryptoPay link it is on by default: without `get` the send ends with
-`spark-lnurl-unreachable` (`SparkLnurlUnreachableError`) before anything is created; with `get`, a request that gives
-no answer (offline, CORS, a 4xx) ends the same way after the yes, unsigned. The compact `plp` form names no id and is
-refused by the direct check.
+rule 8 of wallet-api's REVIEW.md. The compact `plp` form names no id and is refused by the direct check.
+
+**A Lightning address or an LNURL-pay of any server (owner decision D2 of 17.12.).** wallet-api resolves these at
+third-party servers too; the device checks them the same way. After the user's yes it reads the pay request URL from
+`scanned` itself (`sparkLnurlPayRequestUrl`: a Lightning address as `https://<domain>/.well-known/lnurlp/<user>`
+(LUD-16), an LNURL, an `lnurlp://` URI as https, a link or BIP-21 URI with one of them in `lightning`), asks only a
+server of `sparkLnurlServerHost` (https, the default port, no user info, a public name: no IP literal, not `localhost`,
+no local suffix; or a DFX API host of its list), takes its pay request, requires the callback on the same origin
+(LUD-06 allows any callback URL; the device keeps the conservative rule of wallet-api), asks the callback with only the
+amount of the checked invoice (no comment, no payer data), and signs only exactly the invoice it answers
+(`lnurl-direct`). A server that makes a new invoice for every callback therefore cannot be paid: the device gets
+another invoice than the package's and signs nothing.
+
+The direct check is required for every send of a lookup: without `get` the send ends with `spark-lnurl-unreachable`
+(`SparkLnurlUnreachableError`) before anything is created; with `get`, a request that gives no answer (offline, a
+server whose CORS blocks the request, a 4xx) ends the same way after the yes, unsigned.
 
 ### Spark network
 

@@ -296,17 +296,119 @@ export function sparkLnurlDirectRequest(
   return request.toString();
 }
 
+// --- The direct check of a Lightning address or an LNURL-pay (owner decision D2 of 17.12.) ------------------------
+
+/** Name suffixes of networks that are no public internet, as wallet-api's `publicLnurlHost`. */
+const LOCAL_SUFFIXES = ['.localhost', '.local', '.internal', '.intranet', '.lan', '.home', '.corp', '.home.arpa'];
+const HOST_LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
+const LIGHTNING_ADDRESS = /^([a-z0-9._+-]+)@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/;
+
 /**
- * The direct check (D1): asks the DFX API for the invoice of the scanned link and throws `lnurl-direct` unless its
- * answer's `pr` is exactly the checked invoice, and {@link SparkLnurlUnreachableError} when no answer came: in both
- * cases nothing is signed.
+ * A third-party LNURL server the device asks itself (owner decision D2): https, the default port, no user info, a public
+ * name (two labels at least, no number as the top label, no local suffix; no IP literal), the same rule
+ * as wallet-api's `publicLnurlHost`; also a DFX API host of {@link sparkLnurlDirectHost}.
  */
-export async function checkSparkLnurlDirect(
-  check: Pick<SparkLnurlCheck, 'invoice' | 'destination' | 'offer'>,
+export function sparkLnurlServerHost(url: URL, env: WalletEnv): boolean {
+  if (sparkLnurlDirectHost(url, env)) return true;
+  if (url.protocol !== 'https:' || url.port !== '' || url.username !== '' || url.password !== '') return false;
+  const name = url.hostname.replace(/\.$/, '');
+  const labels = name.split('.');
+  return (
+    labels.length >= 2 &&
+    labels.every((label) => HOST_LABEL.test(label)) &&
+    !/^\d+$/.test(labels[labels.length - 1]) &&
+    !LOCAL_SUFFIXES.some((suffix) => name.endsWith(suffix))
+  );
+}
+
+/** The pay request URL of a Lightning address (LUD-16), `https://<domain>/.well-known/lnurlp/<user>`. */
+function addressUrl(text: string): URL | undefined {
+  const match = LIGHTNING_ADDRESS.exec(text.trim().toLowerCase());
+  return match ? new URL(`https://${match[2]}/.well-known/lnurlp/${match[1]}`) : undefined;
+}
+
+/**
+ * The URL of the pay request the user scanned, read on the device, never from a server answer: a Lightning address, an
+ * LNURL, an `lnurlp://` URI (as https), a link or BIP-21 URI with one of them in `lightning`, or the URL itself.
+ */
+export function sparkLnurlPayRequestUrl(scanned: string): URL | undefined {
+  const text = scanned.trim().replace(/^lightning:/i, '');
+  const address = addressUrl(text);
+  if (address) return address;
+  if (/^lnurlp:\/\//i.test(text)) {
+    try {
+      return new URL(text.replace(/^lnurlp:\/\//i, 'https://'));
+    } catch {
+      return undefined;
+    }
+  }
+  if (!/^lnurl1/i.test(text)) {
+    let url: URL;
+    try {
+      url = new URL(text);
+    } catch {
+      return undefined;
+    }
+    const embedded = url.searchParams.get('lightning');
+    if (embedded !== null && !/^lnurl1/i.test(embedded.trim())) return addressUrl(embedded);
+  }
+  return scannedUrl(text);
+}
+
+/**
+ * The direct check of a Lightning address or an LNURL-pay (owner decision D2): the device asks the server the user
+ * scanned for its pay request and then its callback (on the same origin; with only the amount of the checked invoice)
+ * and signs only exactly the invoice that callback answers. Throws `lnurl-direct` for a scanned text or a server it
+ * does not ask, a pay request that is none, a callback on another origin, or another invoice.
+ */
+async function checkSparkLnurlServer(
+  check: Pick<SparkLnurlCheck, 'invoice' | 'destination'>,
   scanned: string | undefined,
   direct: SparkLnurlDirectCheck,
   env: WalletEnv,
 ): Promise<void> {
+  const payUrl = scanned === undefined ? undefined : sparkLnurlPayRequestUrl(scanned);
+  if (!payUrl || !sparkLnurlServerHost(payUrl, env)) fail('lnurl-direct');
+  const ask = async (url: URL): Promise<unknown> => {
+    try {
+      return await direct.get(url.toString());
+    } catch {
+      throw new SparkLnurlUnreachableError();
+    }
+  };
+  const payRequest = await ask(payUrl);
+  let callback: URL | undefined;
+  try {
+    callback =
+      isRecord(payRequest) && typeof payRequest.callback === 'string' ? new URL(payRequest.callback) : undefined;
+  } catch {
+    callback = undefined;
+  }
+  if (!isRecord(payRequest) || payRequest.tag !== 'payRequest' || callback?.origin !== payUrl.origin) {
+    fail('lnurl-direct');
+  }
+  callback.searchParams.set('amount', String((check.destination.amountSats as number) * 1000));
+  const answer = await ask(callback);
+  const pr = isRecord(answer) && typeof answer.pr === 'string' ? answer.pr.trim().toLowerCase() : undefined;
+  if (pr?.replace(/^lightning:/, '') !== check.invoice) fail('lnurl-direct');
+}
+
+/**
+ * The direct check: for an OpenCryptoPay link (D1) the DFX API's callback of the scanned link with the offer's quote,
+ * for every other lookup (D2) the pay request and callback of the scanned server. Throws `lnurl-direct` unless the
+ * answer's `pr` is exactly the checked invoice, and {@link SparkLnurlUnreachableError} when no answer came: in both
+ * cases nothing is signed.
+ */
+export async function checkSparkLnurlDirect(
+  check: Pick<SparkLnurlCheck, 'invoice' | 'destination' | 'offer' | 'shown'>,
+  scanned: string | undefined,
+  direct: SparkLnurlDirectCheck,
+  env: WalletEnv,
+): Promise<void> {
+  if (check.shown.kind !== 'openCryptoPay') {
+    await checkSparkLnurlServer(check, scanned, direct, env);
+    return;
+  }
   const url = sparkLnurlDirectRequest(check, scanned, env);
   let answer: unknown;
   try {
@@ -318,7 +420,10 @@ export async function checkSparkLnurlDirect(
   if (pr?.replace(/^lightning:/, '') !== check.invoice) fail('lnurl-direct');
 }
 
-/** The direct check is required for this checked lookup: on by default for an OpenCryptoPay link (owner decision D1). */
+/**
+ * The direct check is required for every send of a lookup: OpenCryptoPay (owner decision D1) and Lightning addresses
+ * and LNURL-pay of any server (owner decision D2). A lookup that names no kind is checked as well.
+ */
 export function sparkLnurlDirectRequired(check: Pick<SparkLnurlCheck, 'shown'>): boolean {
-  return check.shown.kind === 'openCryptoPay';
+  return typeof check.shown.lookupId === 'string';
 }
