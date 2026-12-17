@@ -2508,6 +2508,12 @@ export interface WalletSparkSend {
   publishedAt: string | null;
   expiresAt: string | null;
   updatedAt: string;
+  /**
+   * Never sent by wallet-api: set by the device's session (`sends()` of `SparkDeviceSession`) on an unsigned row of a
+   * payment this device already signed a package of. Such a row is listed without its `clientRequestId` (decline-only)
+   * and is never signed again; the earlier payment may still complete, so it must not be paid again.
+   */
+  deviceSigned?: boolean;
 }
 
 // --- LNURL lookups of scan to pay (bearer; switch `walletLookups.lnurl` of wallet-api) --------------------------

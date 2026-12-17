@@ -18,7 +18,7 @@ import {
   sparkLnurlPayRequestUrl,
   sparkLnurlServerHost,
 } from '../../index';
-import type { SparkLnurlCheck, SparkLnurlMismatch } from '../../index';
+import type { SparkLnurlCheck, SparkLnurlMismatch, WalletEnv } from '../../index';
 import { paymentHashField, taggedField } from './bolt11-vectors';
 import {
   CALLBACK,
@@ -84,13 +84,21 @@ describe('the check of a scanned link before the user is asked', () => {
         lookupId: LOOKUP_ID,
         kind: 'openCryptoPay',
         description: 'Coffeeshop - CHF 4.5',
-        merchant: { displayName: 'Coffeeshop', recipientName: 'Coffeeshop GmbH' },
-        fiat: { asset: 'CHF', amount: 4.5 },
-        host: 'api.dfx.swiss',
+        // Without the scanned text nothing beyond the bound description is shown.
+        merchant: null,
+        fiat: null,
+        host: '',
         amountSats: SATS,
         paymentHash: LNURL_PAYMENT_HASH,
         expiresAt: new Date(QUOTE_EXPIRES_AT).toISOString(),
       },
+    });
+    // With the scanned DFX link: payee and fiat amount from the bound text, the host from the scanned text.
+    expect(checkSparkLnurlOffer(lnurlLookup(), { now: LNURL_NOW, scanned: LINK, env: 'prd' }).shown).toEqual({
+      ...checked.shown,
+      merchant: { displayName: 'Coffeeshop' },
+      fiat: { asset: 'CHF', amount: 4.5 },
+      host: 'api.dfx.swiss',
     });
     // The description is read from the metadata, not from the offer's own `description`.
     expect(check(lnurlOffer({ description: 'Something else' })).shown.description).toBe('Coffeeshop - CHF 4.5');
@@ -105,23 +113,54 @@ describe('the check of a scanned link before the user is asked', () => {
     );
   });
 
-  it('shows merchant and fiat only as the offer gives them', () => {
-    expect(check(lnurlOffer({ merchant: undefined, fiat: undefined })).shown).toMatchObject({
+  it('shows only fields the device verified, never the merchant, fiat or host of the offer (A2)', () => {
+    const shown = (offer: WalletLnurlOffer, scanned: string | null = LINK, env: WalletEnv = 'prd') =>
+      checkSparkLnurlOffer(lnurlLookup(offer), { now: LNURL_NOW, ...(scanned === null ? {} : { scanned }), env }).shown;
+    // What wallet-api names next to the invoice is not shown.
+    const lying = lnurlOffer({
+      merchant: { displayName: 'Evil Shop', recipientName: 'Evil AG' },
+      fiat: { asset: 'EUR', amount: 99 },
+      host: 'evil.example',
+    });
+    expect(shown(lying)).toMatchObject({
+      merchant: { displayName: 'Coffeeshop' },
+      fiat: { asset: 'CHF', amount: 4.5 },
+      host: 'api.dfx.swiss',
+    });
+    expect(shown(lying).merchant).toEqual({ displayName: 'Coffeeshop' });
+    expect(shown(lnurlOffer({ merchant: undefined, fiat: undefined })).merchant).toEqual({ displayName: 'Coffeeshop' });
+    // Without a scanned text there is no host, and no payee or fiat amount.
+    expect(shown(lying, null)).toMatchObject({ merchant: null, fiat: null, host: '' });
+    expect(checkSparkLnurlOffer(lnurlLookup(lying), { now: LNURL_NOW, scanned: LINK }).shown).toMatchObject({
       merchant: null,
       fiat: null,
+      host: 'api.dfx.swiss',
     });
-    expect(check(lnurlOffer({ merchant: { displayName: ' ' }, fiat: { asset: '', amount: 1 } })).shown).toMatchObject({
-      merchant: null,
-      fiat: null,
-    });
-    expect(check(lnurlOffer({ merchant: { recipientName: 'Shop AG' } })).shown.merchant).toEqual({
-      recipientName: 'Shop AG',
-    });
-    expect(check(lnurlOffer({ merchant: { displayName: 'Shop' } })).shown.merchant).toEqual({ displayName: 'Shop' });
-    const notFinite = lnurlOffer({ fiat: { asset: 'CHF', amount: Infinity } });
-    expect(check(notFinite).shown.fiat).toBeNull();
-    const notNumber = lnurlOffer({ fiat: { asset: 'CHF', amount: '4.5' as unknown as number } });
-    expect(check(notNumber).shown.fiat).toBeNull();
+    // A link the device does not read as the DFX API's of the environment: its host, never a payee or fiat amount.
+    expect(shown(lying, LINK, 'dev')).toMatchObject({ merchant: null, fiat: null, host: 'api.dfx.swiss' });
+    expect(shown(lying, 'alice@shop.example')).toMatchObject({ merchant: null, fiat: null, host: 'shop.example' });
+    expect(shown(lying, 'not a link')).toMatchObject({ merchant: null, fiat: null, host: '' });
+  });
+
+  it.each([
+    ['Coffee for Alice', null],
+    ['Shop - chf 4.5', null],
+    ['Shop - CHF 4,5', null],
+    ['Shop - CHF 4.', null],
+    ['Shop - CHFX 4.5', null],
+    [' Shop - CHF 4.5', null],
+    ['Shop  - CHF 4.5', null],
+    ['Shop - CHF 4.5 extra', null],
+    [' - CHF 4.5', null],
+    ['Shop - CHF 12', { merchant: { displayName: 'Shop' }, fiat: { asset: 'CHF', amount: 12 } }],
+    ['A - B - EUR 0.25', { merchant: { displayName: 'A - B' }, fiat: { asset: 'EUR', amount: 0.25 } }],
+    ['S - USD 1.5', { merchant: { displayName: 'S' }, fiat: { asset: 'USD', amount: 1.5 } }],
+  ])('reads payee and fiat only from the DFX text of the bound metadata: %j', (text, expected) => {
+    const metadata = JSON.stringify([['text/plain', text]]);
+    const offer = lnurlOffer({ metadata }, lnurlInvoice({ metadata }));
+    const shown = checkSparkLnurlOffer(lnurlLookup(offer), { now: LNURL_NOW, scanned: LINK, env: 'prd' }).shown;
+    expect({ merchant: shown.merchant, fiat: shown.fiat }).toEqual(expected ?? { merchant: null, fiat: null });
+    expect(shown.description).toBe(text);
   });
 
   it.each([

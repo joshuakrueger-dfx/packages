@@ -131,7 +131,7 @@ describe('a send of a scanned link', () => {
         lookupId: LOOKUP_ID,
         kind: 'openCryptoPay',
         description: 'Coffeeshop - CHF 4.5',
-        merchant: { displayName: 'Coffeeshop', recipientName: 'Coffeeshop GmbH' },
+        merchant: { displayName: 'Coffeeshop' },
         fiat: { asset: 'CHF', amount: 4.5 },
         host: 'api.dfx.swiss',
         amountSats: SATS,
@@ -141,6 +141,23 @@ describe('a send of a scanned link', () => {
     });
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(harness.api.sparkSignSend).toHaveBeenCalledTimes(1);
+    await harness.session.disconnect();
+  });
+
+  it("shows the payee, fiat amount and host the device verified, never the offer's (A2)", async () => {
+    const offer = lnurlOffer({
+      merchant: { displayName: 'Evil Shop', recipientName: 'Evil AG' },
+      fiat: { asset: 'EUR', amount: 99 },
+      host: 'evil.example',
+    });
+    const { harness, confirm } = await sendLookup({ lookup: lnurlLookup(offer) });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0].lnurl).toMatchObject({
+      merchant: { displayName: 'Coffeeshop' },
+      fiat: { asset: 'CHF', amount: 4.5 },
+      host: 'api.dfx.swiss',
+    });
+    expect(confirm.mock.calls[0][0].lnurl?.merchant).toEqual({ displayName: 'Coffeeshop' });
     await harness.session.disconnect();
   });
 

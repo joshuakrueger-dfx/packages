@@ -437,6 +437,7 @@ export {
   msatToSats,
 } from './spark/device/bolt11';
 export {
+  DFX_PAYMENT_TEXT,
   SPARK_LNURL_DIRECT_HOSTS,
   SPARK_LNURL_LOCAL_HOSTS,
   SparkLnurlMismatchError,
@@ -531,7 +532,10 @@ export {
   SparkDeviceSession,
   SparkSendOpenError,
   SparkSendUnboundError,
+  SparkSendSignedError,
+  forgetSparkSendRecords,
   SPARK_SEND_RECORD_KEEP_MS,
+  SPARK_SEND_RECORD_MAX_MS,
   SparkSendTooLargeError,
   SparkFeeIncreasedError,
   SparkSwapTooLargeError,

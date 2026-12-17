@@ -180,7 +180,7 @@ describe('one confirmation, one package', () => {
     await harness.session.disconnect();
   });
 
-  it('asks again when the server answers the same payment intent as prepared after the device signed it', async () => {
+  it('never takes up a payment intent again after the device signed it, whatever the server answers (A1)', async () => {
     const harness = await startSession();
     const { api, signers } = harness;
     // The answer to the signature is lost; the server then shows the send as unsigned.
@@ -188,9 +188,11 @@ describe('one confirmation, one package', () => {
     api.sparkSend.mockResolvedValue(preparedSend(SEND_1, [transferLeaf('leaf-p')], { status: 'failed' }));
     await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])], () => true);
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    api.sparkCreateSend.mockClear();
 
     const { confirm } = await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])]);
-    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(api.sparkCreateSend).not.toHaveBeenCalled();
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await harness.session.disconnect();
   });

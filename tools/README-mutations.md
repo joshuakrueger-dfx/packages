@@ -98,6 +98,14 @@ listed as one to take up, the record of a final, declined or listed final send k
 or an old record of a listed open send dropped, one namespace for every wallet, nothing stored when a send starts, a
 followed or sent send not settled, and an amount of wallet-api sent for a code without one (R2).
 
+`tools/mutations-a.json` lists the variants of the fix round A1 to A3 of the security review (A01 to A36; README of the
+wallet, "Scanned destination" and "Scan to pay"): no mark before the signature or the mark only after it, a signed
+send taken up again (in this page load or after a reload), the mark not stored, a signed send offered in the list or
+without its device marker, a signed record dropped after a day, no maximum of a week or another one, records or their
+index left at the sign-out, the record of a final or aged send still binding, and the confirmation of a scanned link
+showing the host, merchant or fiat of wallet-api's offer, a payee and fiat amount of any server or environment, or a
+text the DFX pattern does not match. Expected: `killed 36 / 36`.
+
 `tools/mutations-f.json` lists the variants of an invoice asked for in fiat (F01 to F07; README of the wallet,
 "Receiving"): wallet-api's sats taken without the fiat check, the check made against wallet-api's fiat amount instead
 of the entered one, the invoice's amount not compared with the converted sats, an amount in fiat taken for the Spark
@@ -119,6 +127,7 @@ node tools/mutate.mjs tools/mutations-t.json
 node tools/mutate.mjs tools/mutations-l.json
 node tools/mutate.mjs tools/mutations-s.json
 node tools/mutate.mjs tools/mutations-u.json
+node tools/mutate.mjs tools/mutations-a.json
 node tools/mutate.mjs tools/mutations-k.json
 ```
 
