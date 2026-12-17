@@ -442,7 +442,12 @@ function askedReceiveSats(row: WalletSparkReceive, request: WalletSparkCreateRec
   if (request.amountFiat === undefined) return request.amountSats;
   try {
     return checkSparkFiatQuote(
-      { amountSats: row.amountSats, amountFiat: row.amountFiat ?? null, rate: row.rate ?? null, amountSat: row.amountSats },
+      {
+        amountSats: row.amountSats,
+        amountFiat: row.amountFiat ?? null,
+        rate: row.rate ?? null,
+        amountSat: row.amountSats,
+      },
       request.amountFiat,
     );
   } catch {
