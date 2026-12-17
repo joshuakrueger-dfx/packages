@@ -14,6 +14,8 @@ import {
   type WalletDestination,
   type WalletDestinationAmountSource,
   type WalletSparkBalanceFiat,
+  type WalletHistoryEntryDetail,
+  type WalletHistorySparkPayment,
   type WalletSparkCreateReceiveRequest,
   type WalletSparkReceive,
   type WalletSparkSend,
@@ -275,6 +277,37 @@ describe('the receive, balance and session shapes', () => {
       { amount: '10.50', currency: 'chf' },
       72514.31,
     ]);
+  });
+
+  it('reads a Spark payment of the merged history with what it names', async () => {
+    const spark: WalletHistorySparkPayment = {
+      paymentId: 'p-1',
+      method: 'lightning',
+      invoice: 'lnbc10u1example',
+      address: null,
+      description: 'Coffee',
+    };
+    const entry: WalletHistoryEntryDetail = {
+      id: 's-abc',
+      kind: 'receive',
+      state: 'completed',
+      time: '2026-12-17T10:00:00.000Z',
+      legs: [{ assetId: 'Spark:BTC', amount: '0.00001', direction: 'in' }],
+      fiatLegs: [],
+      chainTxIds: [],
+      dfxReference: null,
+      fees: [],
+      rates: [],
+      paymentMethod: null,
+      times: { created: '2026-12-17T10:00:00.000Z', updated: '2026-12-17T10:00:00.000Z', completed: null },
+      chainTransactions: [],
+      dfx: null,
+      spark,
+    };
+    const mock = createMockHttpClient(entry);
+    const answer = await new WalletApi(mock).historyEntry('s-abc', 't');
+    expect(lastCall(mock)).toEqual({ url: 'wallet/history/s-abc', method: 'GET', token: 't' });
+    expect(answer.spark).toEqual(spark);
   });
 
   it('reads the fiat value of the balance as wallet-api computed it', async () => {

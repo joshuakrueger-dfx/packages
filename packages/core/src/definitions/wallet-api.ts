@@ -1731,6 +1731,22 @@ export interface WalletHistoryEntryDetail extends WalletHistoryEntry {
    * `fiatBalances` is off.
    */
   fiatMovements?: WalletFiatMovement[];
+  /**
+   * The payment of the Spark wallet the entry is (an entry with the id `s-…`, a `receive` or `send` of `Spark:BTC`):
+   * its id in `GET /wallet/spark/payments`, `lightning` or `spark`, and the invoice, the Spark address a send went to
+   * and the description of the invoice, null where it names none. Absent on every other entry and while the spark
+   * family is off.
+   */
+  spark?: WalletHistorySparkPayment;
+}
+
+/** What the history names of a payment of the Spark wallet ({@link WalletHistoryEntryDetail.spark}). */
+export interface WalletHistorySparkPayment {
+  paymentId: string;
+  method: WalletSparkPaymentKind;
+  invoice: string | null;
+  address: string | null;
+  description: string | null;
 }
 
 /** The movements of a fiat balance as the DFX API names them; a later type may follow. */

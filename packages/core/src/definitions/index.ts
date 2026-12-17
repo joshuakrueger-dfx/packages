@@ -376,6 +376,7 @@ export type {
   WalletFiatBalanceCurrency,
   WalletFiatBalances,
   WalletFiatMovement,
+  WalletHistorySparkPayment,
   WalletFiatMovementType,
   WalletHistoryAssetLeg,
   WalletHistoryChainTransaction,
