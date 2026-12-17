@@ -616,7 +616,9 @@ export class SparkWalletStore {
    * Goes on with an open send of `sends.open`, for example after a reload, by its row alone
    * (`sparkSendResume(send)`): a send the device signed (`signed`, `publishing`, `unknown`) is followed to its end and
    * never signed or paid again; one that is not signed yet (`requested`, `prepared`) is taken up with the request id
-   * and the destination and amount of its row, and goes through preparing and `confirming` again. Ends `failed` with
+   * of its row and goes through preparing and `confirming` again. The device runs it as the record it stored when the
+   * user started it, never with the row's destination and amount, and refuses one it holds no record of
+   * (`spark-send-unbound`; such a send is listed decline-only). Ends `failed` with
    * `spark-send-not-open` for an id that is not in the list, and with `spark-send-not-resumable` for an unsigned send
    * without a request id (decline it, or let it expire).
    */

@@ -530,6 +530,8 @@ export {
   LIGHTNING_ADDRESS_MISMATCH,
   SparkDeviceSession,
   SparkSendOpenError,
+  SparkSendUnboundError,
+  SPARK_SEND_RECORD_KEEP_MS,
   SparkSendTooLargeError,
   SparkFeeIncreasedError,
   SparkSwapTooLargeError,

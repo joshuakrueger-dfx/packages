@@ -319,6 +319,20 @@ describe('SparkWalletStore: the sends wallet-api lists', () => {
     store.dispose();
   });
 
+  // R1 of the security review: a send the device cannot bind to a record of its own is refused by the session
+  // (`spark-send-unbound`); the screen ends failed with that code and nothing is paid.
+  it("ends failed with the session's refusal of a send it holds no record of", async () => {
+    const { store, session } = setup();
+    session.sends.mockResolvedValue({ sends: OPEN });
+    session.send.mockRejectedValue(Object.assign(new Error('unbound'), { code: 'spark-send-unbound' }));
+    store.start();
+    await flush();
+    await store.resumeSend('s-5');
+    expect(session.send).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot().sending).toMatchObject({ stage: 'failed', code: 'spark-send-unbound' });
+    store.dispose();
+  });
+
   it('resumes nothing while a send of this screen is on its way', async () => {
     const { store, session } = setup();
     session.sends.mockResolvedValue({ sends: OPEN });
@@ -544,13 +558,13 @@ describe('SparkWalletStore: paying the destination wallet-api classified', () =>
       'the amount of the URI for an invoice without one',
       { kind: 'bolt11', family: 'spark', normalized: 'lnbc1example', amountSats: 100_000, amountSource: 'uri' },
       undefined,
-      { destination: 'lnbc1example', amountSats: 100_000 },
+      { destination: 'lnbc1example', amountSats: 100_000, amountFromCode: true },
     ],
     [
       'the amount of the URI for a Spark address',
       { kind: 'sparkAddress', family: 'spark', normalized: 'spark1example', amountSats: 100_000, amountSource: 'uri' },
       { amountSats: 7 },
-      { destination: 'spark1example', amountSats: 100_000 },
+      { destination: 'spark1example', amountSats: 100_000, amountFromCode: true },
     ],
     [
       'what the user entered in sats when the answer names no amount',

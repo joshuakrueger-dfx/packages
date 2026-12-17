@@ -426,7 +426,7 @@ describe('the direct check (D1)', () => {
   });
 
   it('refuses without a scanned text it can read, and asks nothing', async () => {
-    for (const scanned of [undefined, 'https://evil.example/v1/lnurlp/pl_8sJ2Kd9fQ1', 'hello']) {
+    for (const scanned of ['https://evil.example/v1/lnurlp/pl_8sJ2Kd9fQ1', 'hello']) {
       const get = honestDfx();
       const { harness, state } = await sendLookup({ session: { lnurlDirectCheck: { get } }, request: { scanned } });
       expect(mismatch(state.error)).toBe('lnurl-direct');
@@ -434,6 +434,17 @@ describe('the direct check (D1)', () => {
       unsigned(harness);
       await harness.session.disconnect();
     }
+    // Without any scanned text the lookup is bound to nothing this device holds: refused before anything is read.
+    const get = honestDfx();
+    const { harness, state } = await sendLookup({
+      session: { lnurlDirectCheck: { get } },
+      request: { scanned: undefined },
+    });
+    expect((state.error as { code?: string }).code).toBe('spark-send-unbound');
+    expect(harness.api.lnurlLookup).not.toHaveBeenCalled();
+    expect(harness.api.sparkCreateSend).not.toHaveBeenCalled();
+    unsigned(harness);
+    await harness.session.disconnect();
   });
 
   it('signs nothing when the DFX API cannot be asked (offline, CORS, a refusal)', async () => {

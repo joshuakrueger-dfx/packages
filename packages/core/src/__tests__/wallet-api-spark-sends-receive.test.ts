@@ -170,15 +170,18 @@ describe('sparkSendRequestOfDestination', () => {
     ['a Spark address', address],
   ])('sends the amount of the BIP-21 URI for %s', (_label, destination) => {
     const answer: WalletDestination = { ...destination, amountSats: 100_000, amountSource: source('uri') };
+    // Marked as the code's: the device sends it only when the scanned text names it.
     expect(sparkSendRequestOfDestination(answer)).toEqual({
       destination: destination.normalized,
       amountSats: 100_000,
+      amountFromCode: true,
     });
     // The amount of the URI is the one that is shown and confirmed; another entry does not replace it.
     expect(sparkSendRequestOfDestination(answer, { amountSats: 7 })?.amountSats).toBe(100_000);
     expect(sparkSendRequestOfDestination(answer, { amountFiat: { amount: '1', currency: 'chf' } })).toEqual({
       destination: destination.normalized,
       amountSats: 100_000,
+      amountFromCode: true,
     });
   });
 
@@ -211,6 +214,7 @@ describe('sparkSendRequestOfDestination', () => {
     expect(sparkSendRequestOfDestination({ ...invoice, amountSats: 2500 })).toEqual({
       destination: 'lnbc1example',
       amountSats: 2500,
+      amountFromCode: true,
     });
   });
 

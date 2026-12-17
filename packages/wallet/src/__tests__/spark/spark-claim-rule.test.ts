@@ -66,6 +66,10 @@ import {
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
 import { KeyRing } from '../../derivation/keyring';
 import { SPARK_DEFER_MS } from '../../spark/device/spark-device-session';
+import { typedSends } from './typed-sends';
+
+// These tests send to a destination the user typed (typed-sends.ts).
+typedSends();
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 
