@@ -89,6 +89,7 @@ import {
   WalletLnurlLookup,
   WalletSparkIdentityChallenge,
   WalletSparkIdentityChallengeRequest,
+  WalletSparkLightningAddress,
   WalletSparkPayments,
   WalletSparkPaymentsQuery,
   WalletSparkReceive,
@@ -732,6 +733,15 @@ export class WalletApi {
    */
   async destination(request: WalletDestinationRequest, token?: string): Promise<WalletDestination> {
     return this.sessionCall({ url: WalletApiUrl.destination, method: 'POST', data: request }, token);
+  }
+
+  /**
+   * The wallet's own Lightning address as wallet-api keeps it (feature `lightningAddress`, 403 `WalletFeatureDisabled`
+   * while it is off). Show a `registered` address only when it equals the device's own derivation
+   * (`SparkDeviceSession.lightningAddress` of `@dfx.swiss/wallet` does that).
+   */
+  async sparkLightningAddress(token?: string): Promise<WalletSparkLightningAddress> {
+    return this.sessionCall({ url: WalletApiUrl.sparkLightningAddress, method: 'GET' }, token);
   }
 
   // ----------------------------------------------------------------------------------------------------------

@@ -414,6 +414,7 @@ export { SPARK_MAX_ANSWER_BYTES, sparkClaimSigningPayload } from './spark/device
 export { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark/device/spark-operators';
 export type { SparkOperatorMismatch } from './spark/device/spark-operators';
 export type {
+  LightningAddressBinding,
   SparkSignJob,
   StartedReceive,
   SparkSignContext,
@@ -461,6 +462,24 @@ export type {
   SparkLnurlMismatch,
   SparkLnurlPayRequest,
 } from './spark/device/spark-lnurl-check';
+// The wallet's own Lightning address (wallet-api docs/lightning-address.md): its name, and the one message it signs.
+export {
+  LIGHTNING_ADDRESS_DOMAINS,
+  LIGHTNING_ADDRESS_NAME_LABEL,
+  LIGHTNING_ADDRESS_NAME_LENGTH,
+  LNURL_MESSAGE_PREFIX,
+  LNURL_MESSAGE_VALIDITY_SECONDS,
+  LNURL_MESSAGE_VERSION,
+  checkLightningAddressRegister,
+  isLnurlServerMessage,
+  isSparkIdentityProofText,
+  lightningAddressDescription,
+  lightningAddressName,
+  lightningAddressOf,
+  lightningAddressRegisterMessage,
+  normalizeLightningAddressDomain,
+} from './spark/lightning-address';
+export type { LightningAddressRegister, LightningAddressRegisterRefusal } from './spark/lightning-address';
 export type { Bolt11Info } from './spark/device/bolt11';
 export {
   SparkSendMismatchError,
@@ -489,6 +508,7 @@ export {
   SPARK_SEND_FOLLOW_TIMEOUT_MS,
   SPARK_SEND_MAX_RENEWALS,
   SPARK_SEND_CREATE_ATTEMPTS,
+  LIGHTNING_ADDRESS_MISMATCH,
   SparkDeviceSession,
   SparkSendOpenError,
   SparkSendTooLargeError,
@@ -503,6 +523,7 @@ export {
 } from './spark/device/spark-device-session';
 export type {
   SparkReceiveMismatch,
+  SparkLightningAddressState,
   SparkDeviceStatus,
   SparkDeviceStopReason,
   SparkDeviceState,

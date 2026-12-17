@@ -1,4 +1,5 @@
 import type { WalletSparkRefusalCode } from '@dfx.swiss/core';
+import { isDfxLoginText } from '../../signing/login-text-guard';
 import { bytesToHex, isBytes } from '../../util/bytes';
 import type { SdkFrostJob } from '../sdk-types';
 import type { SparkNetwork } from '../../config/environment';
@@ -7,6 +8,11 @@ import type { SparkOperatorSet } from '../../config/spark-network';
 import { SPARK_CLAIM_JOBS } from './spark-claim-rule';
 import { checkSparkClaimRequest, checkSparkOperatorRecipients } from './spark-operators';
 import type { SparkOperatorMismatch } from './spark-operators';
+import {
+  checkLightningAddressRegister,
+  isLnurlServerMessage,
+  LightningAddressRegisterRefusal,
+} from '../lightning-address';
 import { BREEZ_SIGNER_METHODS, SPARK_SIGNER_METHODS } from './spark-device-signer';
 import { containsSparkIdentityProofTitle, sparkProofBytes } from './spark-identity-proof';
 import { sparkLoginChallengeRefusal } from './spark-login-challenge';
@@ -18,11 +24,13 @@ import type { SparkLoginChallengeRefusal } from './spark-login-challenge';
  * it; a request is signed only when its method is allowed for that job, and for the jobs `receive` and `send` only
  * when the job is a receive the user started, or a send the user confirmed, on this device (a renewal of a leaf, which
  * moves nothing, also in a send of this device the user has not confirmed yet).
+ * The job `address` gets exactly one signature: the register message of this device's own Lightning
+ * address (wallet-api docs/lightning-address.md, section 4).
  */
 
-export type SparkSignJob = 'session' | 'claim' | 'receive' | 'send';
+export type SparkSignJob = 'session' | 'claim' | 'receive' | 'send' | 'address';
 
-export const SPARK_SIGN_JOBS: readonly SparkSignJob[] = ['session', 'claim', 'receive', 'send'];
+export const SPARK_SIGN_JOBS: readonly SparkSignJob[] = ['session', 'claim', 'receive', 'send', 'address'];
 
 /**
  * Derivation paths the Breez signer may use. It derives from the identity key itself, so the empty path `m` is the
@@ -51,6 +59,17 @@ export interface StartedReceive {
  * user started would get any number of them. A call is counted before the signer is asked, whatever it then answers.
  */
 export const SPARK_MAX_RECEIVE_PREPARATIONS = 3;
+
+/**
+ * The Lightning-address row a sign request of the job `address` may be bound to: the `id` that
+ * `GET /v1/wallet/spark/lightning-address` answered with `pending`, the address domain pinned for the environment and
+ * the name this device derived itself from its identity key and that domain (`lightningAddressName`).
+ */
+export interface LightningAddressBinding {
+  id: string;
+  domain: string;
+  name: string;
+}
 
 export interface SparkSignContext {
   /** Receives the user started on this device, by id. */
@@ -101,6 +120,8 @@ export interface SparkSignContext {
    * signs only a login challenge issued to exactly this key; without it, it signs nothing.
    */
   identityPublicKey?: string;
+  /** The row of the job `address`; without it every request of that job is refused. */
+  lightningAddress?: LightningAddressBinding;
   /**
    * The time of the device in milliseconds, by which the timestamp of a login challenge is judged
    * (`SPARK_LOGIN_CHALLENGE_MAX_SKEW_SECONDS`); without it `signAuthenticationChallenge` signs nothing.
@@ -166,7 +187,12 @@ export type SparkRefusalReason =
    * A `signAuthenticationChallenge` whose bytes are no login challenge (`login-challenge`), one issued to another
    * identity key (`login-identity`), or one whose timestamp is not now (`login-stale`).
    */
-  | SparkLoginChallengeRefusal;
+  | SparkLoginChallengeRefusal
+  | 'token-invoice'
+  | 'unbound-address'
+  | 'lnurl-message'
+  | 'login-text'
+  | LightningAddressRegisterRefusal;
 
 export type SparkSignDecision =
   | { allow: true }
@@ -276,7 +302,10 @@ const ARGS: Readonly<Record<string, (args: unknown[]) => boolean>> = {
   prepareLightningReceive: (args) => args.length === 1 && isRecord(args[0]),
 };
 
-/** Checks the job and its reference: `receive`/`send` must name a request of this device, the others none. */
+/**
+ * Checks the job and its reference: `receive`/`send` must name a request of this device, `address` the row answered
+ * `pending` with its `id`, the others none.
+ */
 function bindJob(request: DecodedSignRequest, context: SparkSignContext): SparkSignDecision {
   if (!(SPARK_SIGN_JOBS as readonly string[]).includes(request.job)) return refuse('policy', 'unknown-job');
   const job = request.job as SparkSignJob;
@@ -284,6 +313,10 @@ function bindJob(request: DecodedSignRequest, context: SparkSignContext): SparkS
     return request.jobRef === null ? ALLOW : refuse('invalid-request', 'invalid-job-ref');
   }
   if (typeof request.jobRef !== 'string') return refuse('invalid-request', 'invalid-job-ref');
+  if (job === 'address') {
+    // Its own reason: the session holds back only `unbound-job`, for a receive or send it is still creating.
+    return context.lightningAddress?.id === request.jobRef ? ALLOW : refuse('policy', 'unbound-address');
+  }
   const bound = job === 'receive' ? context.receives.has(request.jobRef) : context.sends.has(request.jobRef);
   if (!bound) return refuse('policy', 'unbound-job');
   // A send is bound at the user's confirmation, not at its creation: until the user said yes, its job gets public
@@ -298,6 +331,54 @@ function bindJob(request: DecodedSignRequest, context: SparkSignContext): SparkS
     return refuse('policy', 'unconfirmed-send');
   }
   return ALLOW;
+}
+
+/** The bytes of `value` when it is a `Uint8Array` or an array of integers 0 to 255, else `undefined`. */
+function bytesOf(value: unknown): Uint8Array | undefined {
+  if (isBytes(value)) return value;
+  return isByteArray(value) ? Uint8Array.from(value) : undefined;
+}
+
+/**
+ * The calls that sign bytes the caller chooses with the identity key, ECDSA over SHA-256, the scheme of the LNURL
+ * server and of wallet-api's identity proof (wallet-api docs/lightning-address.md, section 4): the bytes of each.
+ */
+const CALLER_BYTES: Readonly<Record<string, (args: unknown[]) => unknown>> = {
+  signMessage: (args) => args[0],
+  signAuthenticationChallenge: (args) => args[0],
+  prepareStaticDepositClaim: userStatement,
+  startStaticDepositRefund: userStatement,
+  startWatchtowerExitRecovery: userStatement,
+};
+
+/**
+ * Refuses, under every job, caller-chosen bytes that carry the identity proof's title or are a DFX login text, and,
+ * on every such call but `signMessage`, bytes that are an LNURL server message in any form, the register included: a
+ * compromised sync service could otherwise pass a `transfer-from` as a session challenge and get it signed.
+ */
+function refuseCallerBytes(method: string, args: unknown[]): SparkSignDecision {
+  const bytes = bytesOf(CALLER_BYTES[method]?.(args));
+  if (bytes === undefined) return ALLOW; // no caller bytes; the shape checks below refuse what is malformed
+  // The proof title is refused before this, with bytes that cannot be checked (`IDENTITY_ECDSA_BYTES`).
+  if (isDfxLoginText(bytes)) return refuse('policy', 'login-text');
+  if (method !== 'signMessage' && isLnurlServerMessage(bytes)) return refuse('policy', 'lnurl-message');
+  return ALLOW;
+}
+
+/**
+ * `signMessage` (section 4): signed only in the job `address`, bound to its row, and only for the exact register
+ * message of the device's own name, domain and description with a fresh timestamp. Every other message is refused:
+ * the other LNURL messages, their forms from before `v2`, a DFX login text, the proof title and any free text.
+ */
+function decideMessage(request: DecodedSignRequest, args: unknown[], context: SparkSignContext): SparkSignDecision {
+  // Called only for the job `address`, after the bytes were found to be bytes (`IDENTITY_ECDSA_BYTES`); every other
+  // `signMessage` meets the claim rule.
+  const bound = bindJob(request, context);
+  if (!bound.allow) return bound;
+  if (args.length !== 1) return refuse('invalid-request', 'invalid-args');
+  const binding = context.lightningAddress as LightningAddressBinding;
+  const failed = checkLightningAddressRegister(bytesOf(args[0]) as Uint8Array, binding, context.now ?? Date.now());
+  return failed ? refuse('policy', failed) : ALLOW;
 }
 
 function decideBreez(request: DecodedSignRequest, args: unknown[], context: SparkSignContext): SparkSignDecision {
@@ -335,7 +416,13 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
     if (!bytes) return refuse('policy', 'not-bytes');
     if (containsSparkIdentityProofTitle(bytes)) return refuse('policy', 'identity-proof');
   }
+  // The LNURL server messages, a DFX login text and the proof title on every call that signs bytes the
+  // caller chose (wallet-api docs/lightning-address.md, section 4).
+  const callerBytes = refuseCallerBytes(method, args);
+  if (!callerBytes.allow) return callerBytes;
   if (NEVER.includes(method)) return refuse('policy', 'method-not-allowed');
+  // The job `address` signs exactly the register message of the device's own Lightning address.
+  if (method === 'signMessage' && request.job === 'address') return decideMessage(request, args, context);
   if (method === 'signMessage') {
     // The claim signature rule (README "Claim signature rule"): the device signs only the claim message it built
     // itself and rejects everything else. SDK 0.28.3 ends every claim with a signature over the signing payload of
@@ -359,10 +446,11 @@ export function decideSignRequest(request: DecodedSignRequest, context: SparkSig
   if (!ARGS[method](args)) return refuse('invalid-request', 'invalid-args');
   const job = request.job as SparkSignJob;
 
+  if (method === 'getIdentityPublicKey' || method === 'getPublicKeyForLeaf') return ALLOW; // public data
+  // The job `address` signs nothing but its register message.
+  if (job === 'address') return refuse('policy', 'wrong-job');
+
   switch (method) {
-    case 'getIdentityPublicKey':
-    case 'getPublicKeyForLeaf':
-      return ALLOW; // public data
     case 'signAuthenticationChallenge': {
       // The login challenge rule (README "Login challenge rule"): the call signs the bytes it is given with the
       // identity key, so the device signs only a login challenge of an operator or of the SSP in its one encoding,
