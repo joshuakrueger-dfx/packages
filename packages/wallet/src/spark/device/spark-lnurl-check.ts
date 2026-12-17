@@ -1,7 +1,7 @@
 import type { SparkWalletLnurlShown, WalletLnurlLookup, WalletLnurlOffer, WalletSparkSend } from '@dfx.swiss/core';
 import { sha256 } from '@noble/hashes/sha2';
 import { bech32 } from '@scure/base';
-import type { SparkNetwork } from '../../config/environment';
+import type { SparkNetwork, WalletEnv } from '../../config/environment';
 import { knownSparkNetwork, SPARK_NETWORKS } from '../../config/spark-network';
 import { bytesToHex, utf8ToBytes } from '../../util/bytes';
 import { WalletError } from '../../util/errors';
@@ -200,20 +200,49 @@ export function checkSparkLnurlSend(
   }
 }
 
-// --- The direct check (open decision D1): off unless the app gives `lnurlDirectCheck` ----------------------------
+// --- The direct check (owner decision D1 of 17.12.: yes) --------------------------------------------------------
 
 /**
  * The direct check of wallet-api docs/spark-scan-to-pay.md, section 3: after the user confirmed and before it signs,
  * the device asks the DFX API itself for the invoice of the scanned link and requires exactly the invoice it is about
  * to pay. It is the only check that catches an invoice the sync service made itself with the genuine amount and
- * metadata. Allowing the device this one request is an owner decision (D1, an exception to the wallet client rule), so
- * this package makes no request: the app passes `get` only once the decision is made, and without it the step is off.
+ * metadata. It is the second exception to rule 8 of wallet-api's REVIEW.md (owner decision D1). This package sends
+ * nothing itself: the app passes `get` (its `fetch`); the hosts are the package's own list per environment
+ * ({@link SPARK_LNURL_DIRECT_HOSTS}), never a host of a server's answer. For an OpenCryptoPay link the check is on by
+ * default: without `get` such a payment is refused before the signature.
  */
 export interface SparkLnurlDirectCheck {
-  /** The hosts of the DFX API the device accepts for its own request: its own list, never one of a server's answer. */
-  hosts: readonly string[];
-  /** Sends one GET to `url` and answers its JSON. */
+  /** Sends one GET to `url` and answers its JSON; throws when no JSON answer came (a network error, CORS, a 4xx). */
   get: (url: string) => Promise<unknown>;
+}
+
+/**
+ * The hosts of the DFX API the device asks itself, one per environment, fixed here as in wallet-api's
+ * `src/config/lnurl-hosts.ts`: https, the default port, no user info. `loc` has none; there the local DFX API of the
+ * Full-Stack harness is reached as {@link SPARK_LNURL_LOCAL_HOSTS} (http or https, any port), in `loc` only.
+ */
+export const SPARK_LNURL_DIRECT_HOSTS: Readonly<Record<WalletEnv, readonly string[]>> = Object.freeze({
+  prd: Object.freeze(['api.dfx.swiss']),
+  stg: Object.freeze(['stg.api.dfx.swiss']),
+  dev: Object.freeze(['dev.api.dfx.swiss']),
+  loc: Object.freeze([]),
+});
+export const SPARK_LNURL_LOCAL_HOSTS: readonly string[] = Object.freeze(['localhost', '127.0.0.1']);
+
+/** The device's own request (D1) failed: no answer it could read came back. Nothing was signed. */
+export class SparkLnurlUnreachableError extends WalletError {
+  constructor() {
+    super('spark-lnurl-unreachable', 'The device could not ask the server of the payment request itself');
+  }
+}
+
+/** The origin of `url` is one the device asks itself in `env`: a listed DFX API host, or a local one in `loc`. */
+export function sparkLnurlDirectHost(url: URL, env: WalletEnv): boolean {
+  if (url.username !== '' || url.password !== '') return false;
+  if (env === 'loc' && SPARK_LNURL_LOCAL_HOSTS.includes(url.hostname)) {
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  }
+  return url.protocol === 'https:' && url.port === '' && SPARK_LNURL_DIRECT_HOSTS[env].includes(url.hostname);
 }
 
 const LNURL_BECH32 = /^lnurl1[02-9ac-hj-np-z]+$/;
@@ -246,29 +275,22 @@ function scannedUrl(scanned: string): URL | undefined {
 
 /**
  * The URL of the device's own request (D1), built from what the user scanned, never from the server: the host must be
- * on `hosts` (https, default port, no user info), the link a DFX pay request `…/lnurlp/<id>`; the request is its
- * callback `…/lnurlp/cb/<id>` with the amount of the checked invoice and the offer's quote. Throws `lnurl-direct` for a
- * scanned text it cannot read that way (also the compact `plp` form, which names no id).
+ * one the device asks itself in `env` ({@link sparkLnurlDirectHost}), the link a DFX pay request `…/lnurlp/<id>`; the
+ * request is its callback `…/lnurlp/cb/<id>` on the scanned origin with the amount of the checked invoice and the
+ * offer's quote. Throws `lnurl-direct` for a scanned text it cannot read that way (also the compact `plp` form, which
+ * names no id).
  */
 export function sparkLnurlDirectRequest(
   check: Pick<SparkLnurlCheck, 'destination' | 'offer'>,
   scanned: string | undefined,
-  hosts: readonly string[],
+  env: WalletEnv,
 ): string {
   const url = scanned === undefined ? undefined : scannedUrl(scanned);
   const path = url ? LNURLP_PATH.exec(url.pathname) : null;
-  if (
-    !url ||
-    !path ||
-    url.protocol !== 'https:' ||
-    url.port !== '' ||
-    url.username !== '' ||
-    url.password !== '' ||
-    !hosts.includes(url.hostname)
-  ) {
+  if (!url || !path || !sparkLnurlDirectHost(url, env)) {
     fail('lnurl-direct');
   }
-  const request = new URL(`https://${url.hostname}${path[1]}/cb/${path[2]}`);
+  const request = new URL(`${url.origin}${path[1]}/cb/${path[2]}`);
   request.searchParams.set('amount', String((check.destination.amountSats as number) * 1000));
   if (check.offer.quote?.id) request.searchParams.set('quote', check.offer.quote.id);
   return request.toString();
@@ -276,20 +298,27 @@ export function sparkLnurlDirectRequest(
 
 /**
  * The direct check (D1): asks the DFX API for the invoice of the scanned link and throws `lnurl-direct` unless its
- * answer's `pr` is exactly the checked invoice. A failed request counts as a failed check: nothing is signed.
+ * answer's `pr` is exactly the checked invoice, and {@link SparkLnurlUnreachableError} when no answer came: in both
+ * cases nothing is signed.
  */
 export async function checkSparkLnurlDirect(
   check: Pick<SparkLnurlCheck, 'invoice' | 'destination' | 'offer'>,
   scanned: string | undefined,
   direct: SparkLnurlDirectCheck,
+  env: WalletEnv,
 ): Promise<void> {
-  const url = sparkLnurlDirectRequest(check, scanned, direct.hosts);
+  const url = sparkLnurlDirectRequest(check, scanned, env);
   let answer: unknown;
   try {
     answer = await direct.get(url);
   } catch {
-    fail('lnurl-direct');
+    throw new SparkLnurlUnreachableError();
   }
   const pr = isRecord(answer) && typeof answer.pr === 'string' ? answer.pr.trim().toLowerCase() : undefined;
   if (pr?.replace(/^lightning:/, '') !== check.invoice) fail('lnurl-direct');
+}
+
+/** The direct check is required for this checked lookup: on by default for an OpenCryptoPay link (owner decision D1). */
+export function sparkLnurlDirectRequired(check: Pick<SparkLnurlCheck, 'shown'>): boolean {
+  return check.shown.kind === 'openCryptoPay';
 }

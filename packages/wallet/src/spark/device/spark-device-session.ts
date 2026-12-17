@@ -64,6 +64,8 @@ import {
   checkSparkLnurlOffer,
   checkSparkLnurlSend,
   checkSparkLnurlStillValid,
+  SparkLnurlUnreachableError,
+  sparkLnurlDirectRequired,
 } from './spark-lnurl-check';
 import type { SparkLnurlCheck, SparkLnurlDirectCheck } from './spark-lnurl-check';
 import type { Bolt11Info } from './bolt11';
@@ -230,10 +232,11 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
   /** Makes the request id of a send that is given none; default `crypto.randomUUID()`. */
   uuid?: () => string;
   /**
-   * The direct check of a scanned link (README "Scan to pay", open decision D1): off by default. When given, a send of
-   * an LNURL lookup asks the DFX API itself, after the user's yes and before the signature, for the invoice of the
-   * scanned link (`scanned` of the send request) and signs only exactly that invoice. This package never makes the
-   * request: `get` is the app's, given only once the owner allowed the device this one call.
+   * The direct check of a scanned link (README "Scan to pay", owner decision D1): with it, a send of an LNURL lookup
+   * asks the DFX API itself, after the user's yes and before the signature, for the invoice of the scanned link
+   * (`scanned` of the send request; the host from the package's own list for `env`) and signs only exactly that
+   * invoice. This package never makes the request: `get` is the app's (its `fetch`). On by default for an
+   * OpenCryptoPay link: without `get` such a send ends unsigned with `spark-lnurl-unreachable`.
    */
   lnurlDirectCheck?: SparkLnurlDirectCheck;
 }
@@ -946,6 +949,11 @@ export class SparkDeviceSession implements SparkWalletSession {
     const keys = this.keys;
     // A send of a scanned link: the device reads the lookup and checks its invoice itself before anything is created.
     const lnurl = request.lookupId === undefined ? undefined : await this.lnurlCheck(request);
+    // The direct check (D1) is on by default for an OpenCryptoPay link: without the app's `get` the device cannot ask
+    // the DFX API, and nothing is created, asked or signed.
+    if (lnurl && sparkLnurlDirectRequired(lnurl) && !this.options.lnurlDirectCheck) {
+      throw new SparkLnurlUnreachableError();
+    }
     const destination = lnurl ? lnurl.destination : parseSparkDestination(request.destination as string, this.network);
     const intent = this.sendIntent(request, destination);
     const { api, token } = this.options;
@@ -1195,9 +1203,10 @@ export class SparkDeviceSession implements SparkWalletSession {
           continue;
         }
         const { transfer, expected } = signable;
-        // The direct check (D1), off unless the app gave it: the DFX API itself must answer exactly this invoice.
+        // The direct check (D1): the DFX API itself must answer exactly this invoice. (An OpenCryptoPay link without
+        // the app's `get` was refused before the user was asked.)
         if (lnurl && this.options.lnurlDirectCheck) {
-          await checkSparkLnurlDirect(lnurl, request.scanned, this.options.lnurlDirectCheck);
+          await checkSparkLnurlDirect(lnurl, request.scanned, this.options.lnurlDirectCheck, this.options.env ?? 'prd');
           checkSparkLnurlStillValid(lnurl, this.now());
         }
         progress('signing', row.id);

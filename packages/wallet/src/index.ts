@@ -436,12 +436,17 @@ export {
   msatToSats,
 } from './spark/device/bolt11';
 export {
+  SPARK_LNURL_DIRECT_HOSTS,
+  SPARK_LNURL_LOCAL_HOSTS,
   SparkLnurlMismatchError,
+  SparkLnurlUnreachableError,
   checkSparkLnurlDirect,
   checkSparkLnurlOffer,
   checkSparkLnurlSend,
   checkSparkLnurlStillValid,
+  sparkLnurlDirectHost,
   sparkLnurlDirectRequest,
+  sparkLnurlDirectRequired,
 } from './spark/device/spark-lnurl-check';
 export type { SparkLnurlCheck, SparkLnurlDirectCheck, SparkLnurlMismatch } from './spark/device/spark-lnurl-check';
 export type { Bolt11Info } from './spark/device/bolt11';

@@ -308,6 +308,7 @@ seed, and only as ciphertext (section "Imported seeds").
   (`SPARK_RECEIVE_FOLLOW_GRACE_MS`) still shows it unpaid; `stopped` when `stopped()` says so; `none` for what cannot
   be followed (a Spark address, a receive that is not ready, a wallet-api without `paid`). It reads nothing while the
   page is hidden or offline, as the session does.
+
 - **Sending (spike 6.1):** `send({ destination, amountSats? | amountFiat?, maxTotalSats?, clientRequestId? }, confirm,
 { onProgress? })` reads the destination on the
   device (`parseSparkDestination`: plain Spark address or BOLT11 invoice of the session's network, the two
@@ -382,6 +383,7 @@ seed, and only as ciphertext (section "Imported seeds").
   payment was not sent; what the swap moved comes back with a later sync and is claimed in the same session ([Held
   leaf rule](#held-leaf-rule)). The wallet state carries `claim-sign-context` while a claim had no leaf
   data to hand over (`sparkStateSignError(state)`).
+
 - **The cap of a swap and what it costs (owner decision of 2026-12-15: the cap stays at 1 000 000 sats, with the
   minimal-set rule):** a swap gives away whole leaves, and no leaf the payment does not need. So **a wallet whose
   only leaf that covers a payment is worth more than 1 000 000 sats cannot make that payment** until the cap
@@ -702,12 +704,12 @@ key signs, and a sign request comes from the server. Breez SDK Spark 0.28.3 call
 
 An operator challenge, 72 bytes plus `T`:
 
-| Bytes (hex)  | Field           | Value                                                               |
-| ------------ | --------------- | ------------------------------------------------------------------- |
-| `08 01`      | 1, `version`    | the number 1                                                        |
-| `10` `T`     | 2, `timestamp`  | Unix time in seconds, at most 300 seconds from the device's clock   |
-| `1a 20` + 32 | 3, `nonce`      | 32 bytes of the operator's choice                                   |
-| `22 21` + 33 | 4, `public_key` | the identity public key of this session, compressed, 33 bytes       |
+| Bytes (hex)  | Field           | Value                                                             |
+| ------------ | --------------- | ----------------------------------------------------------------- |
+| `08 01`      | 1, `version`    | the number 1                                                      |
+| `10` `T`     | 2, `timestamp`  | Unix time in seconds, at most 300 seconds from the device's clock |
+| `1a 20` + 32 | 3, `nonce`      | 32 bytes of the operator's choice                                 |
+| `22 21` + 33 | 4, `public_key` | the identity public key of this session, compressed, 33 bytes     |
 
 An SSP challenge, 113 bytes plus `T`:
 
@@ -745,13 +747,13 @@ and the clock (`spark-login-challenge.test.ts` changes every bit of both forms i
 and name the wallet's own key, and so they are none of the other messages a Spark identity key signs or a service
 verifies:
 
-| Message                                  | Begins with                                   | Length                    | A challenge (77 or 118 bytes, begins `08 01`)      |
-| ---------------------------------------- | --------------------------------------------- | ------------------------- | --------------------------------------------------- |
-| claim message (Claim signature rule)     | the 32-byte tag `2c 80 84 46 …`, twice        | at least 184 bytes        | other first byte, shorter                           |
-| identity proof                           | the text `DFX wallet: prove Spark identity`   | text                      | other first byte; `08` and `01` are no text         |
-| LNURL statement of a Breez LNURL server  | `breez-lnurl:`, or a name, `transfer:`, …     | text                      | other first byte; `08` and `01` are no text         |
-| DFX login text                           | `By_signing_this_message,…` or `[env]_By_…`   | text                      | other first byte; `08` and `01` are no text         |
-| transfer payload (leaf id, transfer id…) | the text of a UUID (hex digits)               | 72 bytes plus ciphertext  | other first byte                                    |
+| Message                                  | Begins with                                 | Length                   | A challenge (77 or 118 bytes, begins `08 01`) |
+| ---------------------------------------- | ------------------------------------------- | ------------------------ | --------------------------------------------- |
+| claim message (Claim signature rule)     | the 32-byte tag `2c 80 84 46 …`, twice      | at least 184 bytes       | other first byte, shorter                     |
+| identity proof                           | the text `DFX wallet: prove Spark identity` | text                     | other first byte; `08` and `01` are no text   |
+| LNURL statement of a Breez LNURL server  | `breez-lnurl:`, or a name, `transfer:`, …   | text                     | other first byte; `08` and `01` are no text   |
+| DFX login text                           | `By_signing_this_message,…` or `[env]_By_…` | text                     | other first byte; `08` and `01` are no text   |
+| transfer payload (leaf id, transfer id…) | the text of a UUID (hex digits)             | 72 bytes plus ciphertext | other first byte                              |
 
 A signed challenge opens a session of this wallet at the operator or the SSP that issued it and nothing else; such a
 session moves no funds without the transfer signatures the other rules guard. What the device cannot check is who
@@ -791,11 +793,11 @@ device rebuilds each of them byte for byte as the SDK does (`create_refund_txs`,
 `sighash_from_tx`; `crates/spark/src/utils/transactions.rs`, `utils/htlc_transactions.rs`, `core/constants.rs`,
 `bitcoin/service.rs` at tag 0.28.3, commit `a2732768`), in the three variants the SDK signs:
 
-| Variant          | Spends                          | Sequence                  | Pays                                   |
-| ---------------- | ------------------------------- | ------------------------- | -------------------------------------- |
-| `cpfp`           | output 0 of the node transaction   | the cpfp sequence         | the whole value, and the anchor        |
-| `direct`         | output 0 of the direct transaction | the direct sequence       | the value less 955 sats (if above it)  |
-| `directFromCpfp` | output 0 of the node transaction   | the direct sequence       | the value less 955 sats (if above it)  |
+| Variant          | Spends                             | Sequence            | Pays                                  |
+| ---------------- | ---------------------------------- | ------------------- | ------------------------------------- |
+| `cpfp`           | output 0 of the node transaction   | the cpfp sequence   | the whole value, and the anchor       |
+| `direct`         | output 0 of the direct transaction | the direct sequence | the value less 955 sats (if above it) |
+| `directFromCpfp` | output 0 of the node transaction   | the direct sequence | the value less 955 sats (if above it) |
 
 The sequences count from the sequence of the leaf's refund as it is: a transfer goes one step of 100 blocks down
 (direct: 50 blocks above), a Lightning payment 70 and 85 blocks above that step, a claim keeps the step it stands
@@ -808,15 +810,15 @@ values at the fee boundary, and 88 sequences); `spark-refund-tx.test.ts` compare
 hands them over (`WalletSparkSignContext` of `@dfx.swiss/core`, read strictly with `decodeWalletSparkSignContext`:
 one shape, nothing corrected, nothing ignored):
 
-| Field            | Type                              | Source (the `TreeNode` of the leaf in the SDK)            |
-| ---------------- | --------------------------------- | --------------------------------------------------------- |
-| `purpose`        | `'send'`, `'swap'` or `'claim'`   | which request the context belongs to                      |
-| `leaves[]`       | 1 to 48 entries, each leaf once   | the leaves the request names, no other                    |
-| `leafId`         | string                            | `id`: the id the signing key is derived from              |
-| `nodeTx`         | lower-case hex                    | `node_tx`, raw                                            |
-| `directTx`       | lower-case hex, optional          | `direct_tx`, raw; absent for a leaf without one           |
-| `refundSequence` | unsigned 32-bit number            | `refund_tx.input[0].sequence`, as it is before the request |
-| `verifyingKey`   | lower-case hex, 33 bytes          | `verifying_public_key`                                    |
+| Field            | Type                            | Source (the `TreeNode` of the leaf in the SDK)             |
+| ---------------- | ------------------------------- | ---------------------------------------------------------- |
+| `purpose`        | `'send'`, `'swap'` or `'claim'` | which request the context belongs to                       |
+| `leaves[]`       | 1 to 48 entries, each leaf once | the leaves the request names, no other                     |
+| `leafId`         | string                          | `id`: the id the signing key is derived from               |
+| `nodeTx`         | lower-case hex                  | `node_tx`, raw                                             |
+| `directTx`       | lower-case hex, optional        | `direct_tx`, raw; absent for a leaf without one            |
+| `refundSequence` | unsigned 32-bit number          | `refund_tx.input[0].sequence`, as it is before the request |
+| `verifyingKey`   | lower-case hex, 33 bytes        | `verifying_public_key`                                     |
 
 It travels as `signContext` of a send (purpose `send`, with the package), and as `request.context` of a
 `prepareTransfer` (purpose `swap`) and of a `prepareClaim` (purpose `claim`) sign request, next to `args`. A
@@ -850,12 +852,12 @@ key of their own node id (`leaves_to_send` and `with_node_id_keys`, `crates/spar
 
 **What the refunds pay, and when the device expects them.** The output script is never taken from a request:
 
-| The device                                                                                   | Refunds it builds, per leaf                                                                                                                                                             | Further checks                                                                                                                              |
-| -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| signs the package of a send to a Spark address, after the user's yes                         | pay the identity key inside the confirmed address                                                                                                                                       | the leaves of the context are exactly those of the package; their values add up to exactly `amountSat + feeSat`                             |
-| signs the package of a Lightning send, after the user's yes                                  | pay the HTLC of the payment hash the device decodes from the confirmed invoice: the pinned SSP takes it with the preimage, the wallet's own identity key gets it back after 2160 blocks | the same; an invoice without exactly one payment hash is not paid                                                                           |
+| The device                                                                                     | Refunds it builds, per leaf                                                                                                                                                             | Further checks                                                                                                                                                          |
+| ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| signs the package of a send to a Spark address, after the user's yes                           | pay the identity key inside the confirmed address                                                                                                                                       | the leaves of the context are exactly those of the package; their values add up to exactly `amountSat + feeSat`                                                         |
+| signs the package of a Lightning send, after the user's yes                                    | pay the HTLC of the payment hash the device decodes from the confirmed invoice: the pinned SSP takes it with the preimage, the wallet's own identity key gets it back after 2160 blocks | the same; an invoice without exactly one payment hash is not paid                                                                                                       |
 | answers a `prepareTransfer` sign request: a leaf swap inside a send the user confirmed with it | pay the pinned SSP; only the cpfp refund may be signed with an adaptor                                                                                                                  | once per confirmation; the leaves are worth exactly the swap value the user confirmed; no leaf the confirmed total does not need; at most `SPARK_SWAP_MAX_SATS` (below) |
-| answers a `prepareClaim` sign request (jobs `claim`, confirmed `send`)                       | pay the wallet's own key of the leaf, which the signer derives from the leaf id (`getPublicKeyForLeaf`)                                                                                 | the leaves of the context are exactly those of the claim; [Held leaf rule](#held-leaf-rule)                                                 |
+| answers a `prepareClaim` sign request (jobs `claim`, confirmed `send`)                         | pay the wallet's own key of the leaf, which the signer derives from the leaf id (`getPublicKeyForLeaf`)                                                                                 | the leaves of the context are exactly those of the claim; [Held leaf rule](#held-leaf-rule)                                                                             |
 
 The hashes of these refunds are the expected set of the job (`claim`, or `send` with the id of that send). `signFrost`
 answers a call only when every job of it names a leaf, a hash and a verifying key of one entry of that set, with an
@@ -935,11 +937,11 @@ builds the transactions itself and signs on equality only.
 
 **The four kinds.** The SDK takes one of four arms for a leaf (`RenewalArm::for_leaf`); the device builds all four:
 
-| Kind (`renew_leaf` job)                 | When the SDK takes it                                    | Transactions, each one FROST job, in the SDK's order                                                                                                                              |
-| --------------------------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `refund` (`RenewRefundTimelock`)        | the default: the node transaction's timelock is above 100 | node and direct node on output 0 of the parent, one step of 100 blocks lower (direct: 50 above); cpfp, direct and direct-from-cpfp refund on them at 2000 and 2050                 |
+| Kind (`renew_leaf` job)                 | When the SDK takes it                                     | Transactions, each one FROST job, in the SDK's order                                                                                                                              |
+| --------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `refund` (`RenewRefundTimelock`)        | the default: the node transaction's timelock is above 100 | node and direct node on output 0 of the parent, one step of 100 blocks lower (direct: 50 above); cpfp, direct and direct-from-cpfp refund on them at 2000 and 2050                |
 | `node` (`RenewNodeTimelock`)            | the node transaction's timelock is 1 to 100               | split node and direct split node on output 0 of the parent at 0 and 50; node and direct node on the split node at 2000 and 2050; the three refunds on them at 2000 and 2050       |
-| `zero` (`RenewNodeZeroTimelock`)        | the node transaction's timelock is 0                      | node and direct node on output 0 of the leaf's own node transaction at 0 and 50; cpfp and direct-from-cpfp refund on the node at 2000 and 2050 (the SDK signs no direct refund)    |
+| `zero` (`RenewNodeZeroTimelock`)        | the node transaction's timelock is 0                      | node and direct node on output 0 of the leaf's own node transaction at 0 and 50; cpfp and direct-from-cpfp refund on the node at 2000 and 2050 (the SDK signs no direct refund)   |
 | `decrement` (`DecrementRefundTimelock`) | a returned leaf whose refund timelock is above 300        | no node transaction; the refunds the leaf has, on its node and direct transaction as they are, at the step of 100 blocks at or below one step lower (direct: 50 above), flag kept |
 
 Every node transaction spends output 0 of the transaction it builds on and pays **the script of that output**, the
@@ -963,17 +965,17 @@ on the `signFrost` sign request: `request.context` next to `request.args`
 (`WalletSparkRenewContext` of `@dfx.swiss/core`, read strictly with `decodeWalletSparkRenewContext`). A `signFrost`
 request with a context is a renewal and nothing else; one without is judged by the [FROST rule](#frost-rule).
 
-| Field            | Type                                         | Source (the `TreeNode` of the leaf in the SDK, before the renewal)                              |
-| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `purpose`        | `'renew'`                                    | fixed                                                                                            |
-| `leaves[]`       | 1 to 48 entries, each leaf once              | the leaves whose FROST jobs the request carries                                                  |
-| `leafId`         | string                                       | the id the signing key is derived from (`LeafSigningKey.derived_from`): `derivation.leafId.id` of the jobs |
-| `kind`           | `'refund'`, `'node'`, `'zero'`, `'decrement'` | `RenewalArm::for_leaf(leaf)`                                                                     |
-| `nodeTx`         | lower-case hex                               | `node_tx`, raw                                                                                   |
-| `directTx`       | lower-case hex, optional                     | `direct_tx`, raw; absent for a leaf without one                                                  |
-| `refundSequence` | unsigned 32-bit number                       | `refund_tx.input[0].sequence`                                                                    |
-| `verifyingKey`   | lower-case hex, 33 bytes                     | `verifying_public_key`                                                                           |
-| `parentNodeTx`   | lower-case hex; for `refund` and `node` only | `node_tx` of the node `parent_node_id` names, raw; absent for `zero` and `decrement`             |
+| Field            | Type                                          | Source (the `TreeNode` of the leaf in the SDK, before the renewal)                                         |
+| ---------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `purpose`        | `'renew'`                                     | fixed                                                                                                      |
+| `leaves[]`       | 1 to 48 entries, each leaf once               | the leaves whose FROST jobs the request carries                                                            |
+| `leafId`         | string                                        | the id the signing key is derived from (`LeafSigningKey.derived_from`): `derivation.leafId.id` of the jobs |
+| `kind`           | `'refund'`, `'node'`, `'zero'`, `'decrement'` | `RenewalArm::for_leaf(leaf)`                                                                               |
+| `nodeTx`         | lower-case hex                                | `node_tx`, raw                                                                                             |
+| `directTx`       | lower-case hex, optional                      | `direct_tx`, raw; absent for a leaf without one                                                            |
+| `refundSequence` | unsigned 32-bit number                        | `refund_tx.input[0].sequence`                                                                              |
+| `verifyingKey`   | lower-case hex, 33 bytes                      | `verifying_public_key`                                                                                     |
+| `parentNodeTx`   | lower-case hex; for `refund` and `node` only  | `node_tx` of the node `parent_node_id` names, raw; absent for `zero` and `decrement`                       |
 
 **What the device checks before it signs one hash**, from the bytes alone (`SparkSighashError` otherwise; the
 request is refused with `policy`):
@@ -1086,10 +1088,10 @@ wallet-api could give is the word of the party the rule is to bind, and a leaf c
 its ownership with: the claim request names it by id only, and the same id is a leaf that comes in or a leaf that is
 held. What the device does know is what passed through its own signer since `connect`:
 
-| The signer answered                                                         | The device knows                                                              | A claim that names the leaf                                                                    |
-| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| a `prepareClaim` (by `nodeId` of each leaf)                                 | the wallet holds the leaf since then                                          | is answered only when it is that claim again: the same transfer id, key ciphertext and sender signature for the leaf (the SDK repeats a claim that did not go through); refused otherwise |
-| a `prepareTransfer` of a confirmed send that went out: its package, once wallet-api took the signature (or the answer was lost), or a leaf swap (by `nodeId` and by `signingKey.derivedFrom`) | the device gave the leaf away: the wallet holds it no longer, and the leaf leaves the set | is answered like the claim of any leaf that comes in                                          |
+| The signer answered                                                                                                                                                                           | The device knows                                                                          | A claim that names the leaf                                                                                                                                                               |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a `prepareClaim` (by `nodeId` of each leaf)                                                                                                                                                   | the wallet holds the leaf since then                                                      | is answered only when it is that claim again: the same transfer id, key ciphertext and sender signature for the leaf (the SDK repeats a claim that did not go through); refused otherwise |
+| a `prepareTransfer` of a confirmed send that went out: its package, once wallet-api took the signature (or the answer was lost), or a leaf swap (by `nodeId` and by `signingKey.derivedFrom`) | the device gave the leaf away: the wallet holds it no longer, and the leaf leaves the set | is answered like the claim of any leaf that comes in                                                                                                                                      |
 
 The set holds only the leaves the wallet holds: a leaf leaves it when the device signed it away, and only the leaves of
 that transfer leave it. A package that wallet-api did not take (it ran out, its answer was too large, or the account
@@ -1113,12 +1115,12 @@ through. What the forged claim yields then goes to the pinned operators only, en
 
 **The identity key** signs exactly four things, and nothing else:
 
-| #   | What                                                                 | Where                                                                                           | Rule                                              |
-| --- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------- |
-| a   | the claim message the device built itself                            | sign request `signMessage`, jobs `claim` and `send`                                             | [Claim signature rule](#claim-signature-rule)     |
-| b   | a validated login challenge of an operator or the SSP, of this identity | sign request `signAuthenticationChallenge`, job `session`                                    | [Login challenge rule](#login-challenge-rule)     |
-| c   | the device's own identity proof                                      | the device's foreground flow (`signSparkIdentityProof`), never a sign request                   | "Identity proof" above                            |
-| d   | the signatures inside the transfer packages it built                 | inside `prepareTransfer`: the SDK's signer signs the package it builds (`transferUserSignature`) | only inside a confirmed send: its package, or the leaf swap with the pinned SSP the user confirmed with it |
+| #   | What                                                                    | Where                                                                                            | Rule                                                                                                       |
+| --- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| a   | the claim message the device built itself                               | sign request `signMessage`, jobs `claim` and `send`                                              | [Claim signature rule](#claim-signature-rule)                                                              |
+| b   | a validated login challenge of an operator or the SSP, of this identity | sign request `signAuthenticationChallenge`, job `session`                                        | [Login challenge rule](#login-challenge-rule)                                                              |
+| c   | the device's own identity proof                                         | the device's foreground flow (`signSparkIdentityProof`), never a sign request                    | "Identity proof" above                                                                                     |
+| d   | the signatures inside the transfer packages it built                    | inside `prepareTransfer`: the SDK's signer signs the package it builds (`transferUserSignature`) | only inside a confirmed send: its package, or the leaf swap with the pinned SSP the user confirmed with it |
 
 In (d) the signed bytes are built by the SDK's signer itself (`prepare_transfer`,
 `crates/spark/src/signer/spark_signer_adapter.rs` of SDK 0.28.3): per leaf the leaf id, the transfer id and the
@@ -1144,15 +1146,15 @@ or `send` job must be one this device started (`policy` otherwise). In the job o
 yet, only the two public-key methods and the renewal of a leaf (`signFrost` with a renewal context) are answered;
 `send` in the table below means a send the user confirmed, except for a renewal.
 
-| Method                        | Jobs                             | What the device checks before the signer is called                                                                                                                                                                                                         | What it cannot check                                                       |
-| ----------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `getIdentityPublicKey`        | all                              | no argument                                                                                                                                                                                                                                                | public data                                                                |
-| `getPublicKeyForLeaf`         | all                              | one leaf id                                                                                                                                                                                                                                                | public data                                                                |
-| `signAuthenticationChallenge` | `session`                        | the bytes are a login challenge in its one encoding, issued to this session's identity key, with a timestamp within 300 s of the device clock; no identity-proof title                                                                                    | who issued the challenge                                                   |
-| `signMessage`                 | `claim`, `send`                  | the bytes equal the open claim the device built itself, in the job it was prepared in, once                                                                                                                                                                | whether the transfer exists                                                |
-| `prepareClaim`                | `claim`, `send`                  | the shape of the request; exactly the pinned operators and threshold; no leaf the device knows the wallet to hold ([Held leaf rule](#held-leaf-rule)); a sign context for exactly its leaves, from which the device builds refunds to the wallet's own keys | the transfer id, leaves held before this `connect`, that the leaves exist  |
-| `prepareTransfer`             | `send`                           | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold; a confirmation of the user that named a swap, and one swap per confirmation; a sign context for exactly its leaves; leaves worth exactly the confirmed swap value, a minimal set of at most `SPARK_SWAP_MAX_SATS` ([FROST rule](#frost-rule)) | that the SSP returns the value                                             |
-| `prepareLightningReceive`     | `receive` (BOLT11, started here) | exactly the pinned operators and threshold; at most `SPARK_MAX_RECEIVE_PREPARATIONS` (3) calls of the signer per receive                                                                                                                                  | nothing is signed; a preimage is split                                     |
+| Method                        | Jobs                             | What the device checks before the signer is called                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | What it cannot check                                                         |
+| ----------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `getIdentityPublicKey`        | all                              | no argument                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | public data                                                                  |
+| `getPublicKeyForLeaf`         | all                              | one leaf id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | public data                                                                  |
+| `signAuthenticationChallenge` | `session`                        | the bytes are a login challenge in its one encoding, issued to this session's identity key, with a timestamp within 300 s of the device clock; no identity-proof title                                                                                                                                                                                                                                                                                                                                               | who issued the challenge                                                     |
+| `signMessage`                 | `claim`, `send`                  | the bytes equal the open claim the device built itself, in the job it was prepared in, once                                                                                                                                                                                                                                                                                                                                                                                                                          | whether the transfer exists                                                  |
+| `prepareClaim`                | `claim`, `send`                  | the shape of the request; exactly the pinned operators and threshold; no leaf the device knows the wallet to hold ([Held leaf rule](#held-leaf-rule)); a sign context for exactly its leaves, from which the device builds refunds to the wallet's own keys                                                                                                                                                                                                                                                          | the transfer id, leaves held before this `connect`, that the leaves exist    |
+| `prepareTransfer`             | `send`                           | the receiver is the pinned SSP of the session's network; exactly the pinned operators and threshold; a confirmation of the user that named a swap, and one swap per confirmation; a sign context for exactly its leaves; leaves worth exactly the confirmed swap value, a minimal set of at most `SPARK_SWAP_MAX_SATS` ([FROST rule](#frost-rule))                                                                                                                                                                   | that the SSP returns the value                                               |
+| `prepareLightningReceive`     | `receive` (BOLT11, started here) | exactly the pinned operators and threshold; at most `SPARK_MAX_RECEIVE_PREPARATIONS` (3) calls of the signer per receive                                                                                                                                                                                                                                                                                                                                                                                             | nothing is signed; a preimage is split                                       |
 | `signFrost`                   | `claim`, `receive`, `send`       | every job: `adaptorV2` false; derivation `signingLeaf`; leaf, hash and verifying key are a hash the device computed itself in this job and has not signed yet; an adaptor only on the cpfp refund of a leaf swap ([FROST rule](#frost-rule)). With a context (`claim`, `send`): every job is the hash of a transaction of the renewal the device built from that context, which pays the leaf's own script or the wallet's own key of the leaf; no adaptor; no hash it signed before ([Renewal rule](#renewal-rule)) | the operators' commitments; that the leaf exists (a false one moves nothing) |
 
 For `signFrost` the job `receive` is listed because the job is not refused as such; no request of a receive names a
@@ -1209,15 +1211,19 @@ are the HTLC of its payment hash, so the package can pay nothing else. Before th
 signature the device checks the send and the expiry once more: a quote that ran out while the user decided signs
 nothing, and the prepared send is refused.
 
-**What only the direct check catches (open decision D1).** All of the above is checked against data that came through
-the sync service. A dishonest sync service can make an invoice of its own with the genuine amount and the description
-hash of the genuine metadata and put its payment hash into the offer: every check above passes and the device pays that
-invoice (the residual trust the owner accepted with decision E3). Only the direct check closes this: after the user's
-yes the device asks the DFX API itself for the invoice of the scanned link (`GET https://<host>/v1/lnurlp/cb/<id>`,
-host and id read from `scanned`, never from a server answer, the host on the app's own list) and signs only exactly
-the invoice it gets (`lnurl-direct`). It is a separate step, `lnurlDirectCheck` of `SparkDeviceSession` with the hosts
-and the app's `get`, off by default: this package makes no network call, and allowing the device this one request
-is an exception to the wallet client rule that only the owner can grant. The compact `plp` form names no id and is
+**The direct check (owner decision D1 of 17.12.).** All of the above is checked against data that came through the
+sync service. A dishonest sync service can make an invoice of its own with the genuine amount and the description hash
+of the genuine metadata and put its payment hash into the offer: every check above passes. Only the direct check
+closes this: after the user's yes and before the signature the device asks the DFX API itself for the invoice of the
+scanned link (`GET <origin>/v1/lnurlp/cb/<id>?amount=<msat>&quote=<quote id>`, origin and id read from `scanned`, never
+from a server answer) and signs only exactly the invoice it gets (`lnurl-direct`). The host must be the DFX API of the
+session's `env` on this package's own list (`SPARK_LNURL_DIRECT_HOSTS`: `prd` `api.dfx.swiss`, `stg`
+`stg.api.dfx.swiss`, `dev` `dev.api.dfx.swiss`; https, default port; `loc` has none and takes the local hosts
+`SPARK_LNURL_LOCAL_HOSTS` over http or https, in `loc` only). The request is the app's: `lnurlDirectCheck: { get }`
+of `SparkDeviceSession`, the app's `fetch`; this package makes no network call itself. It is the second exception to
+rule 8 of wallet-api's REVIEW.md. For an OpenCryptoPay link it is on by default: without `get` the send ends with
+`spark-lnurl-unreachable` (`SparkLnurlUnreachableError`) before anything is created; with `get`, a request that gives
+no answer (offline, CORS, a 4xx) ends the same way after the yes, unsigned. The compact `plp` form names no id and is
 refused by the direct check.
 
 ### Spark network

@@ -4,8 +4,13 @@ import {
   checkSparkLnurlOffer,
   checkSparkLnurlSend,
   checkSparkLnurlStillValid,
+  SPARK_LNURL_DIRECT_HOSTS,
+  SPARK_LNURL_LOCAL_HOSTS,
   SparkLnurlMismatchError,
+  SparkLnurlUnreachableError,
+  sparkLnurlDirectHost,
   sparkLnurlDirectRequest,
+  sparkLnurlDirectRequired,
 } from '../../index';
 import type { SparkLnurlCheck, SparkLnurlMismatch } from '../../index';
 import { paymentHashField, taggedField } from './bolt11-vectors';
@@ -29,8 +34,6 @@ import {
   SATS,
   sha256Hex,
 } from './lnurl-vectors';
-
-const HOSTS = ['api.dfx.swiss'];
 
 function mismatchOf(run: () => unknown): SparkLnurlMismatch | string {
   try {
@@ -274,17 +277,17 @@ describe('the direct check (D1)', () => {
       `https://app.dfx.swiss/pl?lightning=${encodeLnurl(LINK)}`,
       LINK,
     ]) {
-      expect(sparkLnurlDirectRequest(checked(), scanned, HOSTS)).toBe(expected);
+      expect(sparkLnurlDirectRequest(checked(), scanned, 'prd')).toBe(expected);
     }
     // The offer names another host and link: the scanned text decides.
     const lying = {
       ...checked(),
       offer: lnurlOffer({ link: 'https://evil.example/v1/lnurlp/x', callback: 'https://evil.example/cb' }),
     };
-    expect(sparkLnurlDirectRequest(lying, LINK, HOSTS)).toBe(expected);
+    expect(sparkLnurlDirectRequest(lying, LINK, 'prd')).toBe(expected);
     // Without a quote (a plain LNURL-pay), only the amount.
     const plain = { ...checked(), offer: lnurlOffer({ quote: undefined }) };
-    expect(sparkLnurlDirectRequest(plain, LINK, HOSTS)).toBe(`${CALLBACK}?amount=${SATS * 1000}`);
+    expect(sparkLnurlDirectRequest(plain, LINK, 'prd')).toBe(`${CALLBACK}?amount=${SATS * 1000}`);
   });
 
   it.each([
@@ -302,17 +305,15 @@ describe('the direct check (D1)', () => {
     ['a link with a broken LNURL inside', 'https://app.dfx.swiss/pl?lightning=lnurl1broken'],
     ['an LNURL of no URL', encodeLnurl('not a url')],
   ])('refuses %s', (_name, scanned) => {
-    expect(mismatchOf(() => sparkLnurlDirectRequest(checked(), scanned, HOSTS))).toBe('lnurl-direct');
+    expect(mismatchOf(() => sparkLnurlDirectRequest(checked(), scanned, 'prd'))).toBe('lnurl-direct');
   });
 
   it('signs only when the DFX API answers exactly this invoice', async () => {
     const get = jest.fn(async () => ({ pr: lnurlInvoice() }));
-    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { hosts: HOSTS, get }))).toBe('passed');
+    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { get }, 'prd'))).toBe('passed');
     expect(get.mock.calls).toEqual([[expected]]);
     const upper = jest.fn(async () => ({ pr: ` LIGHTNING:${lnurlInvoice().toUpperCase()} ` }));
-    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { hosts: HOSTS, get: upper }))).toBe(
-      'passed',
-    );
+    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { get: upper }, 'prd'))).toBe('passed');
     for (const answer of [
       { pr: lnurlInvoice({ paymentHash: 'cd'.repeat(32) }) },
       { pr: 7 },
@@ -321,22 +322,72 @@ describe('the direct check (D1)', () => {
       ['pr'],
     ]) {
       const other = jest.fn(async () => answer);
-      expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { hosts: HOSTS, get: other }))).toBe(
+      expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { get: other }, 'prd'))).toBe(
         'lnurl-direct',
       );
     }
     const failing = jest.fn(async () => {
       throw new Error('offline');
     });
-    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { hosts: HOSTS, get: failing }))).toBe(
-      'lnurl-direct',
+    // No answer is no check: nothing is signed, and the app can say that the server could not be asked.
+    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), LINK, { get: failing }, 'prd'))).toBe(
+      'other: The device could not ask the server of the payment request itself',
     );
     // A scanned text it cannot read asks nothing.
     const unasked = jest.fn();
-    expect(
-      await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), undefined, { hosts: HOSTS, get: unasked })),
-    ).toBe('lnurl-direct');
+    expect(await asyncMismatchOf(() => checkSparkLnurlDirect(checked(), undefined, { get: unasked }, 'prd'))).toBe(
+      'lnurl-direct',
+    );
     expect(unasked).not.toHaveBeenCalled();
+  });
+
+  it('asks only the DFX API host of its own environment, a local one only in loc', () => {
+    expect(SPARK_LNURL_DIRECT_HOSTS).toEqual({
+      prd: ['api.dfx.swiss'],
+      stg: ['stg.api.dfx.swiss'],
+      dev: ['dev.api.dfx.swiss'],
+      loc: [],
+    });
+    expect(SPARK_LNURL_LOCAL_HOSTS).toEqual(['localhost', '127.0.0.1']);
+    const host = (url: string, env: 'prd' | 'stg' | 'dev' | 'loc') => sparkLnurlDirectHost(new URL(url), env);
+    expect(host('https://api.dfx.swiss/x', 'prd')).toBe(true);
+    expect(host('https://stg.api.dfx.swiss/x', 'stg')).toBe(true);
+    expect(host('https://dev.api.dfx.swiss/x', 'dev')).toBe(true);
+    for (const [url, env] of [
+      ['https://dev.api.dfx.swiss/x', 'prd'],
+      ['https://api.dfx.swiss/x', 'dev'],
+      ['https://api.dfx.swiss/x', 'loc'],
+      ['http://api.dfx.swiss/x', 'prd'],
+      ['https://api.dfx.swiss:444/x', 'prd'],
+      ['https://u:p@api.dfx.swiss/x', 'prd'],
+      ['http://localhost:3000/x', 'dev'],
+      ['http://localhost:3000/x', 'prd'],
+      ['https://localhost/x', 'stg'],
+      ['ftp://localhost/x', 'loc'],
+      ['http://u@localhost:3000/x', 'loc'],
+      ['http://10.0.0.1/x', 'loc'],
+    ] as const) {
+      expect([url, env, host(url, env)]).toEqual([url, env, false]);
+    }
+    expect(host('http://localhost:3000/x', 'loc')).toBe(true);
+    expect(host('https://127.0.0.1:8443/x', 'loc')).toBe(true);
+    // In loc the request stays on the scanned local origin, with its port.
+    expect(sparkLnurlDirectRequest(checked(), 'http://localhost:3000/v1/lnurlp/pl_8sJ2Kd9fQ1', 'loc')).toBe(
+      `http://localhost:3000/v1/lnurlp/cb/pl_8sJ2Kd9fQ1?amount=${SATS * 1000}&quote=${QUOTE_ID}`,
+    );
+    expect(mismatchOf(() => sparkLnurlDirectRequest(checked(), LINK, 'dev'))).toBe('lnurl-direct');
+  });
+
+  it('is required for an OpenCryptoPay link only', () => {
+    expect(sparkLnurlDirectRequired(checked())).toBe(true);
+    for (const kind of ['lnurlPay', 'lightningAddress', 'OpenCryptoPay', '']) {
+      expect(sparkLnurlDirectRequired({ shown: { ...checked().shown, kind } })).toBe(false);
+    }
+    const unreachable = new SparkLnurlUnreachableError();
+    expect([unreachable.code, unreachable.message]).toEqual([
+      'spark-lnurl-unreachable',
+      'The device could not ask the server of the payment request itself',
+    ]);
   });
 
   it('names the mismatch in its code and message', () => {

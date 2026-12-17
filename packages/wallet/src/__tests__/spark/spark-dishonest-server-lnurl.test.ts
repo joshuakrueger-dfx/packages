@@ -55,9 +55,13 @@ function lnurlSend(
 
 type Harness = Awaited<ReturnType<typeof startSession>>;
 
+/** The app's `get` of the direct check (D1) against an honest DFX API: it answers the genuine invoice. */
+const honestDfx = () => jest.fn(async (_url: string) => ({ pr: lnurlInvoice() }));
+
 /**
  * Starts the send of the lookup `LOOKUP_ID`: wallet-api answers `lookup` for the lookup and `row` for `POST send`.
- * `decide` answers the user (default yes). Returns what happened.
+ * `decide` answers the user (default yes). The app scanned `LINK` and gives the direct check (D1) an honest DFX API,
+ * unless `session` or `request` say otherwise. Returns what happened.
  */
 async function sendLookup(
   options: {
@@ -68,14 +72,14 @@ async function sendLookup(
     session?: Partial<SparkDeviceSessionOptions>;
   } = {},
 ): Promise<{ harness: Harness; confirm: jest.Mock; state: { error?: unknown; result?: unknown } }> {
-  const harness = await startSession(options.session ? { session: options.session } : {});
+  const harness = await startSession({ session: options.session ?? { lnurlDirectCheck: { get: honestDfx() } } });
   harness.api.lnurlLookup.mockResolvedValue(options.lookup ?? lnurlLookup());
   harness.api.sparkCreateSend.mockResolvedValue(options.row ?? lnurlSend());
   harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
   const confirm = jest.fn(options.decide ?? (() => true));
   const state: { error?: unknown; result?: unknown } = {};
   void harness.session
-    .send({ lookupId: LOOKUP_ID, clientRequestId: SEND_1.clientRequestId, ...options.request }, confirm)
+    .send({ lookupId: LOOKUP_ID, clientRequestId: SEND_1.clientRequestId, scanned: LINK, ...options.request }, confirm)
     .then(
       (result) => (state.result = result),
       (error: unknown) => (state.error = error),
@@ -232,8 +236,14 @@ describe('a send of a scanned link that needs a leaf swap first', () => {
 describe('the quote runs out between the confirmation and the signature', () => {
   /** A quote of five minutes: it runs out before the package (ten minutes) and the invoice (an hour). */
   const SHORT = NOW + 300_000;
-  const shortOffer = () => lnurlOffer({ expiresAt: new Date(SHORT).toISOString() });
-  const short = () => ({ lookup: lnurlLookup(shortOffer()), row: lnurlSend(lnurlInvoice(), {}, shortOffer()) });
+  // A plain LNURL-pay without the direct check, so that the device's own expiry check before the signature is what
+  // stops it (the direct check, which checks the expiry again, has its own case below).
+  const shortOffer = () => lnurlOffer({ kind: 'lnurlPay', expiresAt: new Date(SHORT).toISOString() });
+  const short = () => ({
+    lookup: lnurlLookup(shortOffer()),
+    row: lnurlSend(lnurlInvoice(), {}, shortOffer()),
+    session: {},
+  });
 
   it('signs nothing once the quote has run out while the user decided', async () => {
     const { harness, confirm, state } = await sendLookup({
@@ -279,40 +289,113 @@ describe('the direct check (D1)', () => {
   };
   const forgedSend = () => lnurlSend(forged, {}, forgedOffer());
 
-  it('is off by default: a consistent forged invoice is signed, and no request leaves the device', async () => {
-    const { harness } = await sendLookup({ lookup: lnurlLookup(forgedOffer()), row: forgedSend() });
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+  const unsigned = (harness: Harness) => {
+    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    expect(harness.api.sparkSignSend).not.toHaveBeenCalled();
+  };
+
+  // Owner decision D1 of 17.12.: on by default for an OpenCryptoPay link. Red on 0231f3f3, where the forged invoice
+  // was signed when the app gave no `get`.
+  it("is on by default for an OpenCryptoPay link: without the app's get nothing is created, asked or signed", async () => {
+    const { harness, confirm, state } = await sendLookup({
+      lookup: lnurlLookup(forgedOffer()),
+      row: forgedSend(),
+      session: {},
+    });
+    expect(codeOf(state.error)).toBe('spark-lnurl-unreachable');
+    expect(harness.api.sparkCreateSend).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    unsigned(harness);
     await harness.session.disconnect();
   });
 
-  it('refuses the forged invoice once the app switches it on: the DFX API answers the genuine one', async () => {
-    const get = jest.fn(async () => ({ pr: lnurlInvoice() }));
+  it('refuses the forged invoice: the DFX API answers the genuine one, asked at the host of the scanned text', async () => {
+    const get = honestDfx();
     const { harness, confirm, state } = await sendLookup({
       lookup: lnurlLookup(forgedOffer()),
       row: forgedSend(),
       request: { scanned: encodeLnurl(LINK) },
-      session: { lnurlDirectCheck: { hosts: ['api.dfx.swiss'], get } },
+      session: { lnurlDirectCheck: { get } },
     });
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(get.mock.calls).toEqual([
       [`https://api.dfx.swiss/v1/lnurlp/cb/pl_8sJ2Kd9fQ1?amount=${SATS * 1000}&quote=${QUOTE_ID}`],
     ]);
     expect(mismatch(state.error)).toBe('lnurl-direct');
-    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    unsigned(harness);
     expect(harness.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
     await harness.session.disconnect();
   });
 
-  it('signs the genuine invoice when the DFX API answers it, and refuses without a scanned text', async () => {
-    const get = jest.fn(async () => ({ pr: lnurlInvoice() }));
-    const on = { session: { lnurlDirectCheck: { hosts: ['api.dfx.swiss'], get } } };
-    const genuine = await sendLookup({ ...on, request: { scanned: LINK } });
+  it('asks only after the yes, and signs the genuine invoice when the DFX API answers it', async () => {
+    const get = honestDfx();
+    const order: string[] = [];
+    get.mockImplementation(async () => {
+      order.push('asked');
+      return { pr: lnurlInvoice() };
+    });
+    const genuine = await sendLookup({
+      session: { lnurlDirectCheck: { get } },
+      decide: () => {
+        order.push('yes');
+        return true;
+      },
+    });
+    expect(order).toEqual(['yes', 'asked']);
     expect(genuine.harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await genuine.harness.session.disconnect();
-    const unscanned = await sendLookup(on);
-    expect(mismatch(unscanned.state.error)).toBe('lnurl-direct');
-    expect(unscanned.harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
-    await unscanned.harness.session.disconnect();
+  });
+
+  it('refuses without a scanned text it can read, and asks nothing', async () => {
+    for (const scanned of [undefined, 'https://evil.example/v1/lnurlp/pl_8sJ2Kd9fQ1', 'hello']) {
+      const get = honestDfx();
+      const { harness, state } = await sendLookup({ session: { lnurlDirectCheck: { get } }, request: { scanned } });
+      expect(mismatch(state.error)).toBe('lnurl-direct');
+      expect(get).not.toHaveBeenCalled();
+      unsigned(harness);
+      await harness.session.disconnect();
+    }
+  });
+
+  it('signs nothing when the DFX API cannot be asked (offline, CORS, a refusal)', async () => {
+    const get = jest.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    const { harness, state } = await sendLookup({ session: { lnurlDirectCheck: { get } } });
+    expect(codeOf(state.error)).toBe('spark-lnurl-unreachable');
+    expect(get).toHaveBeenCalledTimes(1);
+    unsigned(harness);
+    expect(harness.api.sparkRefuseSend).toHaveBeenCalledTimes(1);
+    await harness.session.disconnect();
+  });
+
+  it('asks the DFX API of its own environment only', async () => {
+    const devLink = 'https://dev.api.dfx.swiss/v1/lnurlp/pl_8sJ2Kd9fQ1';
+    const inDev = honestDfx();
+    const dev = await sendLookup({
+      session: { env: 'dev', lnurlDirectCheck: { get: inDev } },
+      request: { scanned: devLink },
+    });
+    expect(inDev.mock.calls[0][0]).toBe(
+      `https://dev.api.dfx.swiss/v1/lnurlp/cb/pl_8sJ2Kd9fQ1?amount=${SATS * 1000}&quote=${QUOTE_ID}`,
+    );
+    expect(dev.harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
+    await dev.harness.session.disconnect();
+    // The production host in a dev session, and the dev host in a session without an environment (production).
+    for (const [session, scanned] of [
+      [{ env: 'dev' as const }, LINK],
+      [{}, devLink],
+    ] as const) {
+      const get = honestDfx();
+      const { harness, state } = await sendLookup({
+        session: { ...session, lnurlDirectCheck: { get } },
+        request: { scanned },
+      });
+      expect(mismatch(state.error)).toBe('lnurl-direct');
+      expect(get).not.toHaveBeenCalled();
+      unsigned(harness);
+      await harness.session.disconnect();
+    }
   });
 
   it('signs nothing when the quote runs out while the direct check waits', async () => {
@@ -320,18 +403,26 @@ describe('the direct check (D1)', () => {
       jest.setSystemTime(QUOTE_EXPIRES_AT);
       return { pr: lnurlInvoice() };
     });
-    const { harness, state } = await sendLookup({
-      request: { scanned: LINK },
-      session: { lnurlDirectCheck: { hosts: ['api.dfx.swiss'], get } },
-    });
+    const { harness, state } = await sendLookup({ session: { lnurlDirectCheck: { get } } });
     expect(mismatch(state.error)).toBe('lnurl-expired');
-    expect(harness.signers.sparkSigner.prepareTransfer).not.toHaveBeenCalled();
+    unsigned(harness);
+    await harness.session.disconnect();
+  });
+
+  it("is not required for a plain LNURL-pay of the DFX API without the app's get", async () => {
+    const plain = lnurlOffer({ kind: 'lnurlPay', quote: undefined, expiresAt: undefined });
+    const { harness } = await sendLookup({
+      lookup: lnurlLookup(plain),
+      row: lnurlSend(lnurlInvoice(), {}, plain),
+      session: {},
+    });
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     await harness.session.disconnect();
   });
 
   it('is not asked for a send that is no send of a lookup', async () => {
     const get = jest.fn();
-    const harness = await startSession({ session: { lnurlDirectCheck: { hosts: ['api.dfx.swiss'], get } } });
+    const harness = await startSession({ session: { lnurlDirectCheck: { get } } });
     await harness.openSend([preparedSend(SEND_1, [transferLeaf('leaf-p')])], () => true);
     expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(get).not.toHaveBeenCalled();
