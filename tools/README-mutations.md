@@ -77,7 +77,7 @@ payment hash; a prepared send of another invoice or of a lookup; and in the sess
 prepared send not compared, no expiry before the signature, a lookup or an amount next to the invoice, the invoice not
 shown as a scanned link, and another environment.
 
-`tools/mutations-d.json` lists the variants of the scanned destination (D01 to D38; README of the wallet, "Scanned
+`tools/mutations-s.json` lists the variants of the scanned destination (S01 to S38; README of the wallet, "Scanned
 destination"): in the signer the scanned text not read, an LNURL or a Lightning address paid as a plain destination,
 another destination, another amount than the URI's, a fiat amount for a URI with one, another amount for an invoice
 with its own, the Lightning value of a URI not taken; in the binding of wallet-api's answer another Spark address,
@@ -110,6 +110,7 @@ node tools/mutate.mjs tools/mutations-z.json
 node tools/mutate.mjs tools/mutations-h.json
 node tools/mutate.mjs tools/mutations-t.json
 node tools/mutate.mjs tools/mutations-l.json
+node tools/mutate.mjs tools/mutations-s.json
 node tools/mutate.mjs tools/mutations-k.json
 ```
 
