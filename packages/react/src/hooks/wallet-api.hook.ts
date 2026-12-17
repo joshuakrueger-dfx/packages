@@ -67,6 +67,8 @@ import {
   WalletImportedSeedList,
   WalletImportedSeedRequest,
   WalletSessionReloadSecret,
+  WalletLightningAddress,
+  WalletLightningAddressAnswer,
   WalletDestination,
   WalletDestinationRequest,
   WalletPaymentConfirmationBeginRequest,
@@ -106,6 +108,12 @@ export interface WalletApiInterface {
    * only while the session is live. Keep it in memory only.
    */
   getSessionReloadSecret: () => Promise<WalletSessionReloadSecret>;
+  /** The account's own Lightning address (`GET wallet/lightning-address`, feature `lightningAddress`). */
+  getLightningAddress: () => Promise<WalletLightningAddressAnswer>;
+  /** Claims a username for the account's Spark identity (`PUT wallet/lightning-address`). */
+  claimLightningAddress: (username: string) => Promise<WalletLightningAddress>;
+  /** Releases the active address (`POST wallet/lightning-address/release`). */
+  releaseLightningAddress: () => Promise<void>;
   getAddresses: () => Promise<WalletAddress[]>;
   upsertAddress: (request: WalletUpsertAddressRequest) => Promise<WalletAddress>;
   /** Balance, UTXOs and capped history of up to 50 own addresses. */
@@ -310,6 +318,22 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
 
   const getSessionReloadSecret = useCallback(
     () => sessionCall<WalletSessionReloadSecret>({ url: WalletApiUrl.sessionReloadSecret, method: 'POST' }),
+    [sessionCall],
+  );
+
+  const getLightningAddress = useCallback(
+    () => sessionCall<WalletLightningAddressAnswer>({ url: WalletApiUrl.ownLightningAddress, method: 'GET' }),
+    [sessionCall],
+  );
+
+  const claimLightningAddress = useCallback(
+    (username: string) =>
+      sessionCall<WalletLightningAddress>({ url: WalletApiUrl.ownLightningAddress, method: 'PUT', data: { username } }),
+    [sessionCall],
+  );
+
+  const releaseLightningAddress = useCallback(
+    () => sessionCall<void>({ url: WalletApiUrl.ownLightningAddressRelease, method: 'POST' }),
     [sessionCall],
   );
 
@@ -742,6 +766,9 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
       getCredentials,
       logout,
       getSessionReloadSecret,
+      getLightningAddress,
+      claimLightningAddress,
+      releaseLightningAddress,
       getAddresses,
       upsertAddress,
       getBitcoinAccount,
@@ -805,6 +832,9 @@ export function useWalletApi(sessionToken?: string): WalletApiInterface {
       getCredentials,
       logout,
       getSessionReloadSecret,
+      getLightningAddress,
+      claimLightningAddress,
+      releaseLightningAddress,
       getAddresses,
       upsertAddress,
       getBitcoinAccount,

@@ -16,6 +16,8 @@ import {
   type WalletSparkBalanceFiat,
   type WalletHistoryEntryDetail,
   type WalletHistorySparkPayment,
+  type WalletLightningAddress,
+  type WalletLightningAddressAnswer,
   type WalletSparkCreateReceiveRequest,
   type WalletSparkReceive,
   type WalletSparkSend,
@@ -308,6 +310,32 @@ describe('the receive, balance and session shapes', () => {
     const answer = await new WalletApi(mock).historyEntry('s-abc', 't');
     expect(lastCall(mock)).toEqual({ url: 'wallet/history/s-abc', method: 'GET', token: 't' });
     expect(answer.spark).toEqual(spark);
+  });
+
+  it('reads, claims and releases the own Lightning address', async () => {
+    const address: WalletLightningAddress = {
+      username: 'alice',
+      address: null,
+      claimedAt: '2026-12-17T10:00:00.000Z',
+    };
+    const answer: WalletLightningAddressAnswer = { lightningAddress: address };
+    const mock = createMockHttpClient(answer);
+    const api = new WalletApi(mock);
+    await expect(api.ownLightningAddress('t')).resolves.toEqual(answer);
+    expect(lastCall(mock)).toEqual({ url: 'wallet/lightning-address', method: 'GET', token: 't' });
+    await api.claimLightningAddress('alice', 't');
+    expect(lastCall(mock)).toEqual({
+      url: 'wallet/lightning-address',
+      method: 'PUT',
+      data: { username: 'alice' },
+      token: 't',
+    });
+    await api.releaseLightningAddress('t');
+    expect(lastCall(mock)).toEqual({ url: 'wallet/lightning-address/release', method: 'POST', token: 't' });
+    expect([WalletApiUrl.ownLightningAddress, WalletApiUrl.ownLightningAddressRelease]).toEqual([
+      'wallet/lightning-address',
+      'wallet/lightning-address/release',
+    ]);
   });
 
   it('reads the fiat value of the balance as wallet-api computed it', async () => {

@@ -377,6 +377,8 @@ export type {
   WalletFiatBalances,
   WalletFiatMovement,
   WalletHistorySparkPayment,
+  WalletLightningAddress,
+  WalletLightningAddressAnswer,
   WalletFiatMovementType,
   WalletHistoryAssetLeg,
   WalletHistoryChainTransaction,

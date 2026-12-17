@@ -81,6 +81,8 @@ import {
   WalletRevokeFinishRequest,
   WalletRevokeFinishResponse,
   WalletSessionReloadSecret,
+  WalletLightningAddress,
+  WalletLightningAddressAnswer,
   WalletSessionResponse,
   WalletSparkAnswerRequest,
   WalletSparkCreateReceiveRequest,
@@ -177,6 +179,26 @@ export class WalletApi {
    */
   async sessionReloadSecret(token?: string): Promise<WalletSessionReloadSecret> {
     return this.sessionCall({ url: WalletApiUrl.sessionReloadSecret, method: 'POST' }, token);
+  }
+
+  // --- Lightning address ------------------------------------------------------------------------------------
+
+  /** The account's own Lightning address (feature `lightningAddress`; 403 `WalletFeatureDisabled` while off). */
+  async ownLightningAddress(token?: string): Promise<WalletLightningAddressAnswer> {
+    return this.sessionCall({ url: WalletApiUrl.ownLightningAddress, method: 'GET' }, token);
+  }
+
+  /**
+   * Claims `username` for the identity of the account's stored Spark address: 400 `LightningAddressInvalid`, 409
+   * `SparkAddressMissing`, `LightningAddressExists` (release it first) or `LightningAddressTaken`.
+   */
+  async claimLightningAddress(username: string, token?: string): Promise<WalletLightningAddress> {
+    return this.sessionCall({ url: WalletApiUrl.ownLightningAddress, method: 'PUT', data: { username } }, token);
+  }
+
+  /** Releases the active address (204); the username stays the account's. */
+  async releaseLightningAddress(token?: string): Promise<void> {
+    return this.sessionCall({ url: WalletApiUrl.ownLightningAddressRelease, method: 'POST' }, token);
   }
 
   // --- Addresses --------------------------------------------------------------------------------------------

@@ -341,6 +341,32 @@ describe('useWalletApi', () => {
     expect(mockSetAuthToken).not.toHaveBeenCalled();
   });
 
+  it('reads, claims and releases the own Lightning address with the wallet session', async () => {
+    const { useWalletApi: rootUseWalletApi } = await import('../index');
+    const hook = rootUseWalletApi('wallet-session');
+    const address = { username: 'alice', address: 'alice@pay.example', claimedAt: '2026-12-17T10:00:00.000Z' };
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ lightningAddress: address }) });
+    await expect(hook.getLightningAddress()).resolves.toEqual({ lightningAddress: address });
+    let [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/lightning-address$/);
+    expect(init.method).toBe('GET');
+    expect(authorization(init)).toBe('Bearer wallet-session');
+
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => address });
+    await expect(hook.claimLightningAddress('alice')).resolves.toEqual(address);
+    [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/lightning-address$/);
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body as string)).toEqual({ username: 'alice' });
+
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 204, json: async () => undefined });
+    await hook.releaseLightningAddress();
+    [url, init] = lastCall();
+    expect(url).toMatch(/\/v1\/wallet\/lightning-address\/release$/);
+    expect(init.method).toBe('POST');
+    expect(mockSetAuthToken).not.toHaveBeenCalled();
+  });
+
   it('does not clear the customer session on a wallet 401', async () => {
     mockFetch.mockResolvedValue({
       ok: false,

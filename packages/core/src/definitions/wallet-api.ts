@@ -57,6 +57,8 @@ export const WalletApiUrl = {
   logout: 'wallet/logout',
   // The reload secret of the session (`sessionReloadSecret`).
   sessionReloadSecret: 'wallet/session/reload-secret',
+  ownLightningAddress: 'wallet/lightning-address',
+  ownLightningAddressRelease: 'wallet/lightning-address/release',
   addresses: 'wallet/addresses',
   config: 'wallet/config',
   chains: 'wallet/chains',
@@ -2657,4 +2659,20 @@ export interface WalletEvmRpcRequest {
   id: number | string;
   method: string;
   params?: unknown[];
+}
+
+/**
+ * The account's own Lightning address (`/wallet/lightning-address`, feature `lightningAddress`; wallet-api
+ * docs/lightning-address.md): the username it claimed, `address` (`username@domain`) when the deployment names a
+ * domain, else null, and when it was claimed.
+ */
+export interface WalletLightningAddress {
+  username: string;
+  address: string | null;
+  claimedAt: string;
+}
+
+/** Answer of `GET /wallet/lightning-address` (bearer): the active address, or null. */
+export interface WalletLightningAddressAnswer {
+  lightningAddress: WalletLightningAddress | null;
 }
