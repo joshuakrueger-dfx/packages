@@ -1263,6 +1263,37 @@ list per `env` (`SPARK_LNURL_DIRECT_HOSTS`, `SPARK_LNURL_LOCAL_HOSTS`) and the p
 `sparkLnurlServerHost`, never a list of the app: pass `lnurlDirectCheck: { get }` and the session's `env`. A `hosts`
 field passed from plain JavaScript is ignored.
 
+**Accepted limit of the host rule.** `sparkLnurlServerHost` judges the name only. A public name that resolves to a
+private or loopback address (for example a wildcard DNS name of an IP address) passes it: the browser then sends the
+device's `GET` to that address. The browser can resolve names, the page cannot, so the device has no cheap way to
+check the address; the request is a plain CORS `GET` without cookies, login or payer data, its answer is used only
+for the payment the user confirms, and a reply that is no pay request or no matching invoice pays nothing. It is an
+accepted limit (security review of the scan-to-pay heads, finding #4); wallet-api itself sends no request there.
+
+### Scanned destination
+
+wallet-api's destination answer (`POST /wallet/destination`) says what a scanned, pasted or typed text is. The device
+does not take that answer's word for it: it reads the scanned text itself and pays only what it read
+(`spark-scanned-destination.ts`).
+
+- `readSparkScannedDestination(text, { env, bitcoinNetwork })` reads, without any server, a BOLT11 invoice or a Spark
+  address (of either Spark network), an LNURL-pay or a Lightning address by the rules of wallet-api's LNURL reader
+  (`readSparkLnurlTarget`; `resolver` `service` for the DFX API host of `env`, `device` for a public third-party
+  server), a Bitcoin address, or a BIP-21 URI with its address, `amount` and readable `lightning` value. Everything
+  else is `SparkDestinationMismatchError` `unreadable`.
+- `bindSparkScannedDestination(text, answer, options)` requires the answer to name exactly what the device read: the
+  same kind, invoice, Spark address, pay request and Lightning address, the same Bitcoin address (by its output
+  script), the amount of the invoice or the URI and no other, and for an LNURL the `resolver` of the device's host
+  rules; of a BIP-21 URI the address or the readable `lightning` value. It answers what is paid (`paid`,
+  `uriAmountSats`), and the app shows that receiver in full and chooses the path by it: an LNURL-pay or a Lightning
+  address only through a lookup of the DFX API with the direct check (D1) or the device's own fetch (D2), never as a
+  plain destination.
+- Inside the signer: `send({ destination, scanned })` (`sendDestination` of `useSparkWallet` passes the scanned text)
+  runs `checkSparkScannedSend` before anything is created: the destination must be the invoice or Spark address the
+  device reads in `scanned` (or the `lightning` value of a scanned BIP-21 URI), never a text it reads as an LNURL or a
+  Lightning address, and the amount of a BIP-21 URI is the amount sent. A mismatch is `spark-destination-mismatch`;
+  nothing is created, asked or signed.
+
 ### Spark network
 
 The Spark network is not compiled into the app: the device follows wallet-api, whose sync service runs the SDK.

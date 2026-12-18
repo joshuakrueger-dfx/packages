@@ -71,6 +71,7 @@ import {
   sparkLnurlDirectRequired,
 } from './spark-lnurl-check';
 import type { SparkLnurlCheck, SparkLnurlDirectCheck, SparkLnurlInvoiceCheck } from './spark-lnurl-check';
+import { checkSparkScannedSend } from './spark-scanned-destination';
 import type { Bolt11Info } from './bolt11';
 import {
   byteArrayHex,
@@ -963,6 +964,11 @@ export class SparkDeviceSession implements SparkWalletSession {
     }
     const lnurl = fetched ?? lookup;
     const destination = lnurl ? lnurl.destination : parseSparkDestination(request.destination as string, this.network);
+    // A send of a scanned destination pays only what the device reads in the scanned text itself, whatever wallet-api's
+    // destination answer named (README "Scanned destination"): nothing is created otherwise.
+    if (!lnurl && request.scanned !== undefined) {
+      checkSparkScannedSend(request.scanned, destination, request, { env: this.options.env ?? 'prd' });
+    }
     const intent = this.sendIntent(request, destination);
     const { api, token } = this.options;
     const progress = (stage: SparkSendStage, sendId?: string) =>

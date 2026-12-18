@@ -369,6 +369,57 @@ export function sparkLnurlPayRequestUrl(scanned: string): URL | undefined {
   return scannedPayRequest(scanned)?.url;
 }
 
+/** The `tag` values of LNURLs that are no pay request (LUD-04 login, LUD-08 fast withdraw, LUD-07 channel). */
+const NOT_PAY_TAGS: readonly string[] = ['withdrawRequest', 'login', 'channelRequest'];
+/** The paths of DFX API payment links that are pay requests as plain URLs, as wallet-api reads them. */
+const DFX_PAY_PATH = /^\/v1\/(?:lnurlp\/[A-Za-z0-9_-]+|plp|paymentLink\/payment)$/;
+
+/** An LNURL-pay or a Lightning address as the device reads it from the scanned text. */
+export interface SparkLnurlTarget {
+  kind: 'lnurlPay' | 'lightningAddress';
+  /** The URL of the pay request, as wallet-api names it in `normalized`. */
+  url: URL;
+  /** For a Lightning address: the address in lower case. */
+  address?: string;
+}
+
+/**
+ * Reads the scanned text as an LNURL-pay target on the device, by the rules of wallet-api's `readLnurlTarget`: a
+ * Lightning address (LUD-16), an LNURL in bech32 (LUD-01), an `lnurlp://` URI (as https), an https link with an LNURL in
+ * its `lightning` parameter, or a DFX API payment-link URL. `undefined` for every other text, also for an LNURL that is
+ * no pay request (withdraw, login, channel) or that is broken: such a text is never paid as an LNURL.
+ */
+export function readSparkLnurlTarget(scanned: string): SparkLnurlTarget | undefined {
+  const text = scanned.trim().replace(/^lightning:/i, '');
+  const address = addressOf(text);
+  if (address) return { kind: 'lightningAddress', url: address.url, address: address.address };
+  let url: URL | undefined;
+  if (/^lnurl1/i.test(text)) {
+    url = scannedUrl(text);
+  } else if (/^lnurlp:\/\//i.test(text)) {
+    url = httpUrl(text.replace(/^lnurlp:\/\//i, 'https://'));
+  } else if (/^https?:\/\//i.test(text)) {
+    const outer = httpUrl(text);
+    const embedded = outer?.searchParams.get('lightning');
+    if (embedded === null || embedded === undefined) {
+      url = outer && DFX_PAY_PATH.test(outer.pathname) ? outer : undefined;
+    } else {
+      url = /^lnurl1/i.test(embedded) ? scannedUrl(embedded) : undefined;
+    }
+  }
+  if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) return undefined;
+  const tag = url.searchParams.get('tag');
+  return tag !== null && NOT_PAY_TAGS.includes(tag) ? undefined : { kind: 'lnurlPay', url };
+}
+
+function httpUrl(text: string): URL | undefined {
+  try {
+    return new URL(text);
+  } catch {
+    return undefined;
+  }
+}
+
 /** One GET of the device; every failure to get an answer is {@link SparkLnurlUnreachableError}. */
 async function askServer(direct: SparkLnurlDirectCheck, url: URL): Promise<unknown> {
   try {

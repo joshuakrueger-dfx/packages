@@ -77,6 +77,20 @@ payment hash; a prepared send of another invoice or of a lookup; and in the sess
 prepared send not compared, no expiry before the signature, a lookup or an amount next to the invoice, the invoice not
 shown as a scanned link, and another environment.
 
+`tools/mutations-d.json` lists the variants of the scanned destination (D01 to D38; README of the wallet, "Scanned
+destination"): in the signer the scanned text not read, an LNURL or a Lightning address paid as a plain destination,
+another destination, another amount than the URI's, a fiat amount for a URI with one, another amount for an invoice
+with its own, the Lightning value of a URI not taken; in the binding of wallet-api's answer another Spark address,
+invoice, kind, family, invoice amount, amount source, URI amount, pay request, Lightning address, resolver, amount of
+a Spark address or LNURL, Bitcoin address, Bitcoin amount or family, an address for a URI without one, Lightning for a
+URI whose Lightning value is unreadable, the URI's amount not bound; in the reader a required or doubled parameter, an
+amount below a sat or in the wrong unit, an address of another network, an LNURL of a host the device does not ask,
+the DFX API read as a third-party server, an unreadable amount ignored, an unreadable address read as Lightning; and
+in the LNURL reader a withdraw read as a pay request, any link, a link's Lightning value as any text, another scheme
+and an `lnurlp` URI as http. Two more variants run by hand, because they live in core and react: the scanned text not
+put into the request (`sparkSendRequestOfDestination`, killed by `wallet-api-spark-sends-receive.test.ts`) and not
+passed by `sendDestination` of the store (killed by `spark-wallet.open-sends-receive.test.ts`).
+
 `tools/mutations-f.json` lists the variants of an invoice asked for in fiat (F01 to F07; README of the wallet,
 "Receiving"): wallet-api's sats taken without the fiat check, the check made against wallet-api's fiat amount instead
 of the entered one, the invoice's amount not compared with the converted sats, an amount in fiat taken for the Spark

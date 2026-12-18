@@ -60,9 +60,11 @@ export interface SparkWalletSendRequest {
    */
   lookupId?: string;
   /**
-   * With `lookupId`: the raw text the user scanned or pasted. Read only by the device's direct check of the link
-   * (`lnurlDirectCheck` of `SparkDeviceSession`, off by default), which takes host and id from it, never from a
-   * server answer.
+   * The raw text the user scanned or pasted. With `lookupId`: read by the device's direct check of the link
+   * (`lnurlDirectCheck` of `SparkDeviceSession`), which takes host and id from it, never from a server answer. With
+   * `destination`: the device reads it itself and pays only what it reads there (the same invoice or Spark address,
+   * the amount of a BIP-21 URI; never a text it reads as an LNURL or a Lightning address), whatever wallet-api's
+   * destination answer named (`checkSparkScannedSend` of `@dfx.swiss/wallet`).
    */
   scanned?: string;
   /**
@@ -334,13 +336,21 @@ export function sparkSendRequestOfSend(
  * - `uri`: the destination itself fixes none and the BIP-21 URI names one: it is sent as `amountSats` (owner decision
  *   of 2026-12-11; the user sees it in the confirmation of the prepared send);
  * - no amount in the answer: the amount the user entered, in sats or in fiat.
+ *
+ * `scanned`, the text the answer was asked for, goes with the request: the device then pays only what it reads in
+ * that text itself, so a destination or an amount of the answer that is not the scanned one is refused before
+ * anything is created.
  */
 export function sparkSendRequestOfDestination(
   destination: Pick<WalletDestination, 'kind' | 'family' | 'normalized' | 'amountSats' | 'amountSource'>,
   entered: { amountSats?: number; amountFiat?: WalletSparkAmountFiat } = {},
+  scanned?: string,
 ): SparkWalletSendRequest | undefined {
   if (destination.family !== 'spark' || !['bolt11', 'sparkAddress'].includes(destination.kind)) return undefined;
-  const request: SparkWalletSendRequest = { destination: destination.normalized };
+  const request: SparkWalletSendRequest = {
+    destination: destination.normalized,
+    ...(scanned === undefined ? {} : { scanned }),
+  };
   if (destination.amountSource === 'invoice') return request;
   if (destination.amountSats !== undefined) return { ...request, amountSats: destination.amountSats };
   if (entered.amountFiat) return { ...request, amountFiat: entered.amountFiat };

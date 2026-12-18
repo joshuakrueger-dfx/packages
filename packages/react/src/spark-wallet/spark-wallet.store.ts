@@ -559,8 +559,9 @@ export class SparkWalletStore {
   };
 
   /**
-   * Asks wallet-api what a scanned, pasted or typed text is (`POST wallet/destination`); the app decodes nothing
-   * itself. `destination.normalized` of the answer is what `send` takes. The newest call wins.
+   * Asks wallet-api what a scanned, pasted or typed text is (`POST wallet/destination`). `destination.normalized` of
+   * the answer is what `sendDestination` takes, together with the scanned text, which the device reads itself before
+   * it creates anything. The newest call wins.
    */
   readonly checkDestination = async (input: string): Promise<void> => {
     const run = ++this.destinationRun;
@@ -598,8 +599,12 @@ export class SparkWalletStore {
     entered: { amountSats?: number; amountFiat?: WalletSparkAmountFiat } = {},
   ): Promise<void> => {
     const { destination } = this.state;
+    // The scanned text goes with the request: the device pays only what it reads there itself, never another
+    // destination or amount of wallet-api's answer (`scanned` of the request).
     const request =
-      destination.status === 'ready' ? sparkSendRequestOfDestination(destination.destination, entered) : undefined;
+      destination.status === 'ready'
+        ? sparkSendRequestOfDestination(destination.destination, entered, destination.input)
+        : undefined;
     if (!request) {
       if (!this.sendBusy()) this.set({ sending: { stage: 'failed', code: 'spark-destination-not-payable' } });
       return Promise.resolve();

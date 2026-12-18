@@ -666,6 +666,8 @@ export interface WalletDestination {
    * wallet-api before the field: then every such target is a lookup.
    */
   resolver?: 'service' | 'device' | string;
+  /** Only for `lightningAddress`: the address in lower case. */
+  address?: string;
   /** The destination as the send routes take it (`POST /wallet/spark/send`, `POST /wallet/bitcoin/:blockchain/prepare`). */
   normalized: string;
   /** Only for `bitcoinAddress`: the blockchain id of the Bitcoin routes. */
