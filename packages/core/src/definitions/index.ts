@@ -531,6 +531,7 @@ export type {
   WalletSparkIdentityChallengeRequest,
   WalletSparkIdentityProof,
   WalletSparkIdentityPurpose,
+  WalletSparkLightningAddress,
   WalletSparkJob,
   WalletSparkLocalOperators,
   WalletSparkNetwork,

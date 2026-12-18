@@ -128,12 +128,20 @@ node tools/mutate.mjs tools/mutations-l.json
 node tools/mutate.mjs tools/mutations-s.json
 node tools/mutate.mjs tools/mutations-u.json
 node tools/mutate.mjs tools/mutations-a.json
+node tools/mutate.mjs tools/mutations-k.json
 ```
+
+`tools/mutations-k.json` (K01 to K06) checks the integration of DFXswiss/packages#363 (the device rule of the job
+`address`, wallet-api docs/lightning-address.md of DFXswiss/wallet-api#199) into this line, where `signMessage` is
+also the claim signature rule: the register of the job `address` meets the register check and not the claim rule,
+LNURL messages and DFX login texts stay refused on every call that signs caller-chosen bytes, the session hands the
+policy the row of the job, a register is signed only for the device's own name, the job `address` signs no FROST job,
+and a DFX login text is refused in the claim jobs as well.
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
 only those mutations (`node tools/mutate.mjs tools/mutations-b.json B03 B61`). The runner first checks that the
 unchanged tests pass, restores every file it changed, and takes about 15 minutes on four cores.
 
-Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10`, `killed 12 / 12`, `killed 14 / 14` and `killed 64 / 64`,
+Expected: `killed 68 / 68`, `killed 8 / 8`, `killed 16 / 16`, `killed 10 / 10`, `killed 10 / 10`, `killed 12 / 12`, `killed 14 / 14`, `killed 64 / 64` and `killed 6 / 6`,
 exit code 0. A mutation whose text is no longer found exactly once is reported `invalid`
 and must be rewritten for the changed code; a `survived` mutation needs a test that fails on it.

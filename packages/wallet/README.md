@@ -261,6 +261,35 @@ seed, and only as ciphertext (section "Imported seeds").
   `claim-answer-too-large` until a later sync claims (`sparkStateSizeError(state)`). The types are
   `WalletSparkSendSizeErrorCode` and `WalletSparkStateSizeErrorCode`. Paying the same amount again as it is does not
   help in either case; a smaller amount may.
+  `signAuthenticationChallenge` only for job `session`, `prepareClaim` only for `claim`, `prepareLightningReceive`
+  (BOLT11) and `signSparkInvoice` (Spark address, sats only) only for a `receive` the user started on this device,
+  `prepareTransfer` only as a leaf swap whose receiver is the pinned SSP identity, and `signFrost` and
+  `signLeafRefundSpend` only inside one of these jobs (a `receive` or `send` job must be one of this device).
+  Public keys (`getIdentityPublicKey`, `getPublicKeyForLeaf`) are answered. `signMessage` is signed only in the job
+  `address`, for the Lightning address below; it refuses every other message. It always refuses the static-deposit
+  methods (`getStaticDepositPublicKey`, `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refunds:
+  they would reveal the deposit secret), watchtower recovery and token methods, and every call of the Breez signer
+  (its allow-list of derivation paths is empty and never contains `m`, the identity key). On every call that signs
+  bytes the caller chooses with the identity key (`signMessage`, `signAuthenticationChallenge` and the `userStatement`
+  of `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) it refuses, under every
+  job, bytes with the title of wallet-api's Spark identity proof and a DFX login text, and on all of them but
+  `signMessage` every message form of the LNURL server (`isLnurlServerMessage`: bytes that start with `breez-lnurl:`,
+  and the forms from before `v2`). Refusal codes: `policy`, `unknown-method`, `invalid-request`, `locked`. A refusal
+  never signs.
+- **Lightning address (wallet-api `docs/lightning-address.md`):** the wallet's own address `<name>@<domain>`. The
+  domain is pinned per environment in the client (`LIGHTNING_ADDRESS_DOMAINS`, chosen by the `env` option of
+  `SparkDeviceSession`); an environment without one signs no register message and shows no address. The name is the
+  first 16 lower-case hex characters of SHA-256 over `dfx-lightning-address:v1`, LF, the domain, LF, the identity
+  public key (`lightningAddressName`, known-answer vectors in `src/__tests__/fixtures/lightning-address-v1.json`).
+  The sync service of wallet-api registers it; a sign request of the job `address` names the row that
+  `GET spark/lightning-address` answers `pending` with its `id`, and the device signs only the register message of its
+  own name on that domain: exactly the six LF-separated fields `breez-lnurl:v2`, `register`, the domain, the name, the
+  SHA-256 hex of `Pay to <name>@<domain>` and a timestamp within 600 s of the device clock
+  (`checkLightningAddressRegister`). `lightningAddress()` reads the address (`WalletApi.sparkLightningAddress`) and
+  answers `off`, `pending`, `failed` with wallet-api's code, or `registered` only when the address equals the device's
+  own derivation (otherwise `failed` with `address-mismatch`); it keeps the result (`lightningAddressState`) and emits
+  `lightningAddress` when it changes. The route answers 403 `WalletFeatureDisabled` while wallet-api's feature
+  `lightningAddress` is off, which reads as `off`.
 - **Wire format:** SDK values travel as JSON; a `Uint8Array` is `{ "$bytes": "<lower-case hex>" }`, a `bigint`
   `{ "$bigint": "<decimal>" }` (`encodeSparkJson`, `decodeSparkJson`). An object with a key `__proto__`,
   `constructor` or `prototype` is refused in both directions (`spark-codec-invalid`; a sign request with one is
@@ -1632,6 +1661,82 @@ nothing broadcast) is only reported while no attempt for that `prepareId` had an
 remembers lost answers per `prepareId`, so such a 4xx on a resume (e.g. 410 `PrepareExpired`) stays
 `submit-unknown`. When resuming from a new instance, pass `send.submit(prepared, signed, { outcomeUnknown: true })`.
 A refusal with `retryable` is wallet-api's stored outcome and is handled as the list below says.
+
+**Passkey confirmation of a transaction** (wallet-api feature `transactionPasskeyConfirmation`, in
+`src/config/environments/<env>.ts` of wallet-api; it is the only switch of this confirmation, and an app has no switch
+of its own for it: it reads the feature from `features` of `GET /v1/wallet/config` (`isWalletFeatureEnabled`, an
+absent switch counts as off); with the feature off nothing changes and no confirmation request is sent). With the option
+`confirmTransaction` (a `TransactionConfirmer`), `send()`, `cancelPayment()` and `speedUp()` run that gate after
+`confirm` said yes and before they sign (in `confirmSignSubmit`, their one confirmation point). Before it runs the gate,
+`BitcoinSend` computes the txid of the checked PSBT on this device
+(`bitcoinPsbtTxid`; another txid than the prepared one is `txid-mismatch`, released, nothing signed) and hands the gate
+`{ blockchain, prepareId, txid }`. The gate is usually
+`WalletApiAuth.transactionConfirmation(token, { blockchain, prepareId, txid }, credentialId)`:
+`POST prepare/:prepareId/confirm/begin`, then one assertion of the session's passkey with user verification and without
+the PRF extension: the authenticator evaluates no PRF, so a passkey without PRF confirms exactly like one with it, and
+no PRF output exists to read, keep or send. Before the ceremony it checks that the begin names this `prepareId` and this `txid` and
+that the challenge is 64 bytes whose last 32 bytes are `transactionConfirmationDigest(payment)`: SHA-256 of the UTF-8
+text `dfx-wallet-transaction-confirmation:v1`, blockchain, lower-case `prepareId` and lower-case txid, joined by `\n`
+(as wallet-api builds it). It also checks the `kind` of the answer: only `passkey`, or no `kind` (a wallet-api that
+does not send it), is confirmed; `password` or any other kind is refused. Otherwise it is `confirmation-mismatch`, no
+ceremony runs, and `BitcoinSend` releases the payment. `credentialId` is required: the passkey that opened the session (`WalletApiAuthResult.credentialId`, base64url);
+without it `transactionConfirmation` is `credential-required` before anything is sent. Its answer goes with every
+attempt of `submit` as `confirmation`. A gate answers `undefined` when wallet-api has the feature off (the gate reads
+`features` of the config; one that cannot read it rejects): the payment is then signed and submitted as without a
+gate, with no confirmation. There is no confirmation of the device alone. When wallet-api's feature is switched off
+after the gate read it as on, the begin answers 403 `WalletFeatureDisabled`: `transactionConfirmation` fails closed
+with `confirmation-unavailable` (the refusal as `cause`), no ceremony runs, the payment is released and nothing is
+signed; the app shows the error and reads the config again for the next payment. The opposite case is not caught on
+this device: when the gate reads the feature as off (a stale, forged or faulty config; an absent switch counts as off)
+while wallet-api has it on, `BitcoinSend` signs without a ceremony and submits, and only wallet-api's submit check
+stops the payment (403 `TransactionConfirmationRequired`, `submit-refused`, the payment is released, nothing is
+queued). The app's reading of the config decides whether a ceremony is asked; wallet-api's check at submit is the only
+enforcement. A rejected gate releases the
+prepared payment and signs nothing. With a gate, `sign` and `signAsync` sign only a
+payment whose gate succeeded on the same instance, once per success: same `prepareId`, and the prepared `txid` and the
+txid of the PSBT they are handed are both the confirmed one. They read the PSBT once and sign (or hand the signer)
+exactly those bytes, so a `prepared` object whose PSBT changed after the gate is `confirmation-required` before any key
+or signer sees it. Every other signature is `confirmation-required`, also while the gate still runs. `cancel()` drops an unused success. A run of the gate whose
+payment is released while it runs (`cancel()` while the passkey dialog is open, or a later run for the same payment
+that rejects and releases it), or that a later run for the same payment replaced, records no success when it resolves:
+its `transactionConfirmation()` throws `send-cancelled` and nothing is signed. A new run also voids an earlier unused
+success of the same payment. Another flow that signs a prepared payment (for example a speed-up) calls the gate with one line,
+`const confirmation = await send.transactionConfirmation(prepared)`, then `send.sign(prepared)` and
+`send.submit(prepared, signed, confirmation ? { confirmation } : undefined)`. `BitcoinSubmitError.confirmation` keeps the
+confirmation: `send.submit(error.prepared, error.signed, { confirmation: error.confirmation })` resubmits the same signed
+payment without a second ceremony. wallet-api's refusals `TransactionConfirmationRequired` and
+`TransactionConfirmationInvalid` (nothing queued) release the prepared payment when the instance has a gate or the
+submit carried a confirmation; without either a `BitcoinSend` keeps it, as for every other final refusal. After an
+attempt with an unknown outcome for the same `prepareId` (a lost answer, or `{ outcomeUnknown: true }`), these two
+refusals prove nothing: the earlier attempt may still reach wallet-api's queue and has used the confirmation up. Then
+`submit` throws `submit-unknown` with `refusal`, releases nothing, and the app asks `send.outcome(prepareId)` (409
+`PaymentNotSubmitted`: nothing was sent) instead of telling the customer that nothing was sent.
+The ceremony is the same for a PRF session and a password session: it asks no password and opens no secret.
+`BitcoinSend` with a hardware `signer` runs the same gate before `signPsbt`. A DFX Ultra payment has no class of its
+own here: its client confirms after the review with
+`WalletApiAuth.transactionConfirmation(token, { blockchain, prepareId: preparedId, txid: bitcoinPsbtTxid(psbt) }, credentialId)`,
+where `psbt` is the PSBT it checked, and passes the answer as `confirmation` to `WalletApi.ultraSubmit`, which wallet-api
+checks like a Bitcoin submit. `SparkDeviceSession.send` takes no passkey confirmation: while wallet-api's
+`transactionPasskeyConfirmation` is on, wallet-api refuses every Spark send, `POST spark/send` and
+`POST spark/send/:id/signature` answer 403 `TransactionConfirmationRequired` and store nothing, so `send()` throws that
+refusal (wallet-api README, "Transaction confirmation"). When the feature is switched on after the send was prepared,
+`send()` has already signed the transfer on this device when the signature route answers 403: the signed transfer is
+only in the memory of that call and is dropped with the error, wallet-api stored no signature, so the sync service
+publishes nothing, and the prepared send expires at wallet-api. Nothing signed leaves the device.
+`SparkDeviceSession` answers wallet-api's sign requests by itself (`decideSignRequest`,
+`src/spark/device/spark-sign-policy.ts`), within the job wallet-api names (`session`, `claim`, `receive`, `send`,
+`address`), and
+runs no gate for any of them. What the policy checks: `signAuthenticationChallenge` only in job `session`;
+`prepareClaim` only in job `claim`; `prepareLightningReceive` and `signSparkInvoice` only in a `receive` the user
+started on this device and only of its own kind (sats only for an invoice); `prepareTransfer` only to the pinned SSP; a
+`receive` or `send` job only when it names a receive or send of this device; an `address` job only for the row
+wallet-api answers `pending`, and only the register message of the device's own Lightning address, nothing else.
+Within any other bound job, also `session` and `claim`, the device answers `signFrost` and `signLeafRefundSpend` (`default: ALLOW`) without reading what they pay:
+for them the policy checks the job, not the payee. wallet-api's `transactionPasskeyConfirmation` does not refuse the
+jobs `session`, `claim` and `receive`. The `send` job is part of a send the user started with `send()`, a transaction
+that pays someone else: it is covered by that send's refusal while wallet-api's switch is on (above: wallet-api refuses
+the send and stores nothing), not by being exempt.
+`LoginAutoSigner` signs the DFX login text only and moves no value.
 
 wallet-api owns the life cycle of a payment (its `docs/payment-lifecycle.md`): it stores every submitted payment with
 its status, refuses a second payment while one is unresolved, and answers every refusal with a message for the user
