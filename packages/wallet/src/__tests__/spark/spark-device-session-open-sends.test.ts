@@ -14,7 +14,8 @@ import {
   SparkPreparedSend,
 } from '../../spark/device/spark-device-session';
 import { SPARK_SSP_IDENTITY_PUBLIC_KEY } from '../../spark/device/spark-ssp';
-import { hexToBytes } from '../../util/bytes';
+import { bytesToHex, hexToBytes } from '../../util/bytes';
+import { createDefaultKeyValueStore, type KeyValueStore } from '../../util/kv-store';
 import { BOLT11_250K } from './bolt11-vectors';
 import {
   apiError,
@@ -108,7 +109,17 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 10; i++) await jest.advanceTimersByTimeAsync(0);
 }
 
-async function start() {
+/** The device's storage of the sends started here, with the record of the send `REQUEST_ID` as `request` bound it. */
+async function recordsWith(request?: Record<string, unknown>): Promise<KeyValueStore> {
+  const store = createDefaultKeyValueStore();
+  if (request) {
+    const identity = bytesToHex(katKeys().sparkIdentity().publicKey);
+    await store.set(`spark-send-records:${identity}`, REQUEST_ID, { request, storedAt: NOW });
+  }
+  return store;
+}
+
+async function start(sendRecords?: KeyValueStore) {
   const api = fakeWalletApi();
   const signers = fakeSigners();
   const waiting: ((value: { requests: WalletSparkSignRequest[] }) => void)[] = [];
@@ -123,6 +134,7 @@ async function start() {
     environment: { visible: () => page.visible, online: () => page.online, subscribe: () => () => undefined },
     token: 'tok',
     accountId: FAKE_ACCOUNT_ID,
+    ...(sendRecords ? { sendRecords } : {}),
   });
   await session.connect(katKeys());
   await flush();
@@ -148,14 +160,17 @@ describe('SparkDeviceSession.sends', () => {
     const list = { sends: [sendRow('prepared'), sendRow('published', { id: 's-0' })] };
     api.sparkSends.mockResolvedValue(list);
 
-    await expect(session.sends()).resolves.toBe(list);
+    // An unsigned send this device holds no record of is listed decline-only (no request id).
+    await expect(session.sends()).resolves.toEqual({
+      sends: [{ ...list.sends[0], clientRequestId: null }, list.sends[1]],
+    });
     expect(api.sparkSends).toHaveBeenLastCalledWith({}, 'tok');
     await session.sends({ open: true });
     expect(api.sparkSends).toHaveBeenLastCalledWith({ open: true }, 'tok');
   });
 });
 
-describe('resuming a send from its row, with nothing stored on the device', () => {
+describe('resuming a send this device started, by the record it stored then', () => {
   it.each([
     ['a send in sats to a Spark address', sendRow('prepared'), { destination: RECEIVER.address, amountSats: 1000 }],
     [
@@ -188,8 +203,8 @@ describe('resuming a send from its row, with nothing stored on the device', () =
       ),
       { destination: BOLT11_250K },
     ],
-  ])('takes %s up again: the row carries everything send() needs', async (_label, listed, created) => {
-    const { api, signers, session } = await start();
+  ])('takes %s up again: the record, not the row, carries what send() needs', async (_label, listed, created) => {
+    const { api, signers, session } = await start(await recordsWith({ ...created, scanned: created.destination }));
     api.sparkSends.mockResolvedValue({ sends: [listed] });
     // wallet-api answers the request id of the intent with the same send, in whatever state it is.
     api.sparkCreateSend.mockResolvedValue(listed);
@@ -266,7 +281,10 @@ describe('resuming a send from its row, with nothing stored on the device', () =
     const { api, session, signRequests } = await start();
     api.sparkCreateSend.mockResolvedValue(sendRow('requested'));
     api.sparkSend.mockImplementation(() => new Promise(() => undefined));
-    void session.send({ destination: RECEIVER.address, amountSats: 1000, clientRequestId: REQUEST_ID }, () => true);
+    void session.send(
+      { destination: RECEIVER.address, scanned: RECEIVER.address, amountSats: 1000, clientRequestId: REQUEST_ID },
+      () => true,
+    );
     await flush();
     api.sparkRefuseSend.mockResolvedValue(sendRow('refused'));
 

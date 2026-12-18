@@ -1291,8 +1291,20 @@ does not take that answer's word for it: it reads the scanned text itself and pa
 - Inside the signer: `send({ destination, scanned })` (`sendDestination` of `useSparkWallet` passes the scanned text)
   runs `checkSparkScannedSend` before anything is created: the destination must be the invoice or Spark address the
   device reads in `scanned` (or the `lightning` value of a scanned BIP-21 URI), never a text it reads as an LNURL or a
-  Lightning address, and the amount of a BIP-21 URI is the amount sent. A mismatch is `spark-destination-mismatch`;
-  nothing is created, asked or signed.
+  Lightning address, and the amount of a BIP-21 URI is the amount sent. An amount of wallet-api's answer
+  (`amountFromCode` of the request) goes only when the scanned text names that amount itself. A mismatch is
+  `spark-destination-mismatch`; nothing is created, asked or signed.
+- Every send is bound to an input this device holds: `scanned` (scanned, pasted or typed text), a lookup with its
+  `scanned` text, or an invoice the device fetched itself (`lnurlInvoice`). Anything else is `spark-send-unbound`
+  (`SparkSendUnboundError`) before anything is created.
+- Resume: with `sendRecords` (a `KeyValueStore` of the device, for example `createDefaultKeyValueStore()`) the session
+  stores the bound request of every send under its `clientRequestId`, in a namespace of the wallet's Spark identity,
+  before the send is created. A send taken up again (a request without a device-held input, as `sparkSendRequestOfSend`
+  builds it from wallet-api's row) runs as that record, never with the row's destination or amount; the lookup and
+  the fetched invoice are checked again as at the start. `sends()` lists an unsigned send without a record (another
+  device, a reload in a fresh profile, a send wallet-api made up) without its request id, so `sparkSendResume` answers
+  `declineOnly`: it can be declined, or paid by scanning the code again. A record goes when its send is final
+  (`send`, `readSend`, `followSend`, `sends`), when it is declined, and a day after wallet-api stopped listing it.
 
 ### Spark network
 

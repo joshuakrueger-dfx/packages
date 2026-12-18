@@ -68,6 +68,12 @@ export interface SparkWalletSendRequest {
    */
   scanned?: string;
   /**
+   * Set by `sparkSendRequestOfDestination` when `amountSats` is the amount wallet-api's destination answer named, not
+   * one the user entered. The device then sends it only when the scanned text names that amount itself (a BIP-21
+   * URI); otherwise the send is refused before it is created (`spark-destination-mismatch`).
+   */
+  amountFromCode?: boolean;
+  /**
    * Instead of `destination` and `lookupId`: the invoice of a Lightning address or an LNURL-pay of a third-party server
    * that the device fetched itself from the scanned server (owner decision D2; `fetchSparkLnurlInvoice` of
    * `@dfx.swiss/wallet`). The device checks it again (amount, description hash of `metadata`, network, expiry), hands
@@ -315,7 +321,9 @@ export function sparkSendResume(
  * The request that takes an unsigned send of the list up again, from its row alone: the destination as stored, the
  * amount as it was entered (`amountFiat` when the amount was entered in fiat, else `amountSats`) and the
  * `clientRequestId` of the payment intent, which makes wallet-api answer the same send. `undefined` unless the row is
- * `takeUp` ({@link sparkSendResume}). Nothing else is needed, so a reloaded app stores nothing.
+ * `takeUp` ({@link sparkSendResume}). The device does not pay the row's destination and amount: it runs the send as
+ * the record it stored when the user started it (`sendRecords` of `SparkDeviceSession`), and lists a send it holds no
+ * record of without its request id, so it is decline-only.
  */
 export function sparkSendRequestOfSend(
   send: Pick<WalletSparkSend, 'status' | 'signedAt' | 'clientRequestId' | 'destination' | 'amountSats' | 'amountFiat'>,
@@ -352,7 +360,9 @@ export function sparkSendRequestOfDestination(
     ...(scanned === undefined ? {} : { scanned }),
   };
   if (destination.amountSource === 'invoice') return request;
-  if (destination.amountSats !== undefined) return { ...request, amountSats: destination.amountSats };
+  if (destination.amountSats !== undefined) {
+    return { ...request, amountSats: destination.amountSats, amountFromCode: true };
+  }
   if (entered.amountFiat) return { ...request, amountFiat: entered.amountFiat };
   return { ...request, ...(entered.amountSats === undefined ? {} : { amountSats: entered.amountSats }) };
 }

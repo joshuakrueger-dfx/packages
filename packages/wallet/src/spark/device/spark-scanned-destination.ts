@@ -276,7 +276,7 @@ export function bindSparkScannedDestination(
 export function checkSparkScannedSend(
   scanned: string,
   destination: SparkDestination,
-  request: { amountSats?: number; amountFiat?: unknown },
+  request: { amountSats?: number; amountFiat?: unknown; amountFromCode?: boolean },
   options: SparkScannedOptions,
 ): void {
   const read = readSparkScannedDestination(scanned, options);
@@ -288,7 +288,11 @@ export function checkSparkScannedSend(
   const uri = read.kind === 'bip21' ? read.amountSats : undefined;
   if (own !== undefined) {
     if (request.amountFiat !== undefined || (request.amountSats ?? own) !== own) fail('amount');
-  } else if (uri !== undefined && (request.amountFiat !== undefined || request.amountSats !== uri)) {
+  } else if (uri !== undefined) {
+    if (request.amountFiat !== undefined || request.amountSats !== uri) fail('amount');
+  } else if (request.amountFromCode) {
+    // wallet-api named an amount for a destination whose scanned text names none: only an amount the user entered
+    // goes with it.
     fail('amount');
   }
 }

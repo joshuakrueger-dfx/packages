@@ -510,6 +510,8 @@ export {
   SPARK_SEND_CREATE_ATTEMPTS,
   SparkDeviceSession,
   SparkSendOpenError,
+  SparkSendUnboundError,
+  SPARK_SEND_RECORD_KEEP_MS,
   SparkSendTooLargeError,
   SparkFeeIncreasedError,
   SparkSwapTooLargeError,

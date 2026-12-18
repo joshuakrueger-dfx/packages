@@ -39,6 +39,10 @@ import {
 } from './fake-signers';
 import { refundJob } from './session-harness';
 import { PAYMENT_CONFIRMATION_DISABLED } from '../../session/payment-confirmation';
+import { typedSends } from './typed-sends';
+
+// These tests send to a destination the user typed (typed-sends.ts).
+typedSends();
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const RECEIVER = fixture.vectors[1].spark;

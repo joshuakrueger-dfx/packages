@@ -28,7 +28,8 @@ import type {
   WalletSparkState,
   SparkWalletLnurlInvoice,
 } from '@dfx.swiss/core';
-import { decodeWalletSparkRenewContext, WALLET_SPARK_SIGN_MAX_LEAVES } from '@dfx.swiss/core';
+import { decodeWalletSparkRenewContext, sparkSendResume, WALLET_SPARK_SIGN_MAX_LEAVES } from '@dfx.swiss/core';
+import type { KeyValueStore } from '../../util/kv-store';
 import type { SparkNetwork } from '../../config/environment';
 import {
   checkSparkLocalOperators,
@@ -46,7 +47,7 @@ import {
   PaymentConfirmationRestartError,
 } from '../../session/payment-confirmation';
 import type { PaymentPasskey } from '../../session/payment-confirmation';
-import { hexToBytes } from '../../util/bytes';
+import { bytesToHex, hexToBytes } from '../../util/bytes';
 import { Emitter } from '../../util/emitter';
 import { WalletError } from '../../util/errors';
 import { browserEnvironment, SparkEnvironment, sparkRetryDelay } from '../environment';
@@ -244,7 +245,32 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
    * `spark-lnurl-unreachable`.
    */
   lnurlDirectCheck?: SparkLnurlDirectCheck;
+  /**
+   * The device's own storage of the payments the user started here (README "Scanned destination", resume): for each
+   * send the request as the device bound it to the scanned text (the scanned or typed text, the lookup or the invoice
+   * the device fetched, the confirmed amount), by its `clientRequestId` and in a namespace of the wallet's Spark
+   * identity. A send taken up again (`send` without a device-held input) is bound to this record, never to the row
+   * wallet-api lists; without the record it is refused (`spark-send-unbound`) and `sends()` lists it as decline-only.
+   * A record goes when its send is final or declined. Without this option nothing is stored and no send is taken up.
+   */
+  sendRecords?: KeyValueStore;
 }
+
+/** A send that names nothing this device holds (no scanned text, lookup or fetched invoice, and no stored record). */
+export class SparkSendUnboundError extends WalletError {
+  constructor() {
+    super('spark-send-unbound', 'This payment is not bound to a code scanned on this device; scan the code again');
+  }
+}
+
+/** The request of a send as the device bound it, kept in `sendRecords` under its `clientRequestId`. */
+interface SparkSendRecord {
+  request: Omit<SparkSendRequest, 'clientRequestId'>;
+  storedAt: number;
+}
+
+/** How long a record of a send wallet-api no longer lists is kept (a send that was never created). */
+export const SPARK_SEND_RECORD_KEEP_MS = 24 * 60 * 60 * 1000;
 
 /** How long `send` and `followSend` follow a signed payment to its end. */
 export const SPARK_SEND_FOLLOW_TIMEOUT_MS = 120_000;
@@ -890,11 +916,83 @@ export class SparkDeviceSession implements SparkWalletSession {
 
   /**
    * The sends wallet-api lists for the account (`GET sends`): those that are not final and, unless `open` is true,
-   * those that became final in the last 24 hours. This list, not a storage of the device, says which payments are
-   * unfinished after a reload: `sparkSendResume(row)` of `@dfx.swiss/core` names what to do with each.
+   * those that became final in the last 24 hours. This list says which payments are unfinished after a reload, and
+   * `sparkSendResume(row)` of `@dfx.swiss/core` names what to do with each; an unsigned send this device holds no
+   * record of (`sendRecords`) is listed without its request id, so it is decline-only.
    */
-  sends(query: WalletSparkSendsQuery = {}): Promise<WalletSparkSends> {
-    return this.options.api.sparkSends(query, this.options.token);
+  async sends(query: WalletSparkSendsQuery = {}): Promise<WalletSparkSends> {
+    const answer = await this.options.api.sparkSends(query, this.options.token);
+    const records = await this.recordIds();
+    const listed = new Set<string>();
+    for (const row of answer.sends) {
+      if (typeof row.clientRequestId !== 'string') continue;
+      listed.add(row.clientRequestId);
+      if (sparkSendResume(row) === 'final') await this.dropRecord(row.clientRequestId);
+    }
+    // A record of a send wallet-api no longer lists (never created, or long final) goes after a day.
+    const now = this.now();
+    for (const [id, record] of records) {
+      if (!listed.has(id) && now - record.storedAt > SPARK_SEND_RECORD_KEEP_MS) await this.dropRecord(id);
+    }
+    // An unsigned send this device holds no record of cannot be bound to a scanned code: it is listed without its
+    // request id, so it can only be declined (`sparkSendResume` answers `declineOnly`) or paid again by a new scan.
+    return {
+      ...answer,
+      sends: answer.sends.map((row) =>
+        sparkSendResume(row) === 'takeUp' && !records.has(row.clientRequestId as string)
+          ? { ...row, clientRequestId: null }
+          : row,
+      ),
+    };
+  }
+
+  /** The namespace of this wallet's records: the Spark identity of the running key ring. */
+  private recordNamespace(): string | undefined {
+    const keys = this.keys;
+    return keys ? `spark-send-records:${bytesToHex(keys.sparkIdentity().publicKey)}` : undefined;
+  }
+
+  private async recordIds(): Promise<Map<string, SparkSendRecord>> {
+    const store = this.options.sendRecords;
+    const namespace = this.recordNamespace();
+    const records = new Map<string, SparkSendRecord>();
+    if (!store || !namespace) return records;
+    for (const id of await store.keys(namespace)) {
+      const record = await store.get<SparkSendRecord>(namespace, id);
+      if (record) records.set(id, record);
+    }
+    return records;
+  }
+
+  private async keepRecord(clientRequestId: string, request: SparkSendRequest): Promise<void> {
+    const store = this.options.sendRecords;
+    const namespace = this.recordNamespace();
+    if (!store || !namespace) return;
+    const { clientRequestId: _id, ...bound } = request;
+    await store.set(namespace, clientRequestId, { request: bound, storedAt: this.now() } satisfies SparkSendRecord);
+  }
+
+  private async dropRecord(clientRequestId: string | null | undefined): Promise<void> {
+    const store = this.options.sendRecords;
+    const namespace = this.recordNamespace();
+    if (!store || !namespace || typeof clientRequestId !== 'string') return;
+    await store.delete(namespace, clientRequestId);
+  }
+
+  /**
+   * The request a send runs with. One that names what this device holds (the scanned or typed text, a lookup with its
+   * scanned text, or an invoice the device fetched itself) runs as it is. Any other (a send taken up again from
+   * wallet-api's list, whose destination and amount are wallet-api's word) runs as the record this device stored when
+   * the user started it, with nothing of the row; without a record it is refused before anything is created.
+   */
+  private async boundRequest(request: SparkSendRequest): Promise<SparkSendRequest> {
+    if (request.lnurlInvoice !== undefined || request.scanned !== undefined) return request;
+    const id = request.clientRequestId;
+    const namespace = this.recordNamespace();
+    const record =
+      id === undefined || !namespace ? undefined : await this.options.sendRecords?.get<SparkSendRecord>(namespace, id);
+    if (!record) throw new SparkSendUnboundError();
+    return { ...record.request, clientRequestId: id };
   }
 
   /**
@@ -904,7 +1002,11 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   async declineSend(id: string): Promise<WalletSparkSend> {
     this.unbind(id);
-    return this.stored(id, () => this.options.api.sparkRefuseSend(id, { code: 'user-declined' }, this.options.token));
+    const row = await this.stored(id, () =>
+      this.options.api.sparkRefuseSend(id, { code: 'user-declined' }, this.options.token),
+    );
+    await this.dropRecord(row.clientRequestId);
+    return row;
   }
 
   /**
@@ -941,6 +1043,10 @@ export class SparkDeviceSession implements SparkWalletSession {
    * The result names where the payment ended (`sparkSendResult`): `unknown` and `pending` must not be paid again.
    * Nothing is signed when a check fails or the user declines; a prepared send that is not signed is refused at
    * wallet-api (`POST send/:id/refusal`), so it is closed at once.
+   *
+   * Every send is bound to an input this device holds: the scanned or typed text (`scanned`), a lookup with its
+   * scanned text, or an invoice the device fetched itself; a send taken up again runs as the record the device stored
+   * when it started (`sendRecords`). Anything else ends with {@link SparkSendUnboundError} before it is created.
    */
   async send(
     request: SparkSendRequest,
@@ -949,6 +1055,18 @@ export class SparkDeviceSession implements SparkWalletSession {
       approval: WalletPaymentApproval,
     ) => SparkSendDecision | Promise<SparkSendDecision>,
     options: SparkSendOptions = {},
+  ): Promise<SparkSendResult> {
+    this.requireRunning();
+    return this.settled(await this.sendBound(await this.boundRequest(request), confirm, options));
+  }
+
+  private async sendBound(
+    request: SparkSendRequest,
+    confirm: (
+      prepared: SparkPreparedSend,
+      approval: WalletPaymentApproval,
+    ) => SparkSendDecision | Promise<SparkSendDecision>,
+    options: SparkSendOptions,
   ): Promise<SparkSendResult> {
     this.requireRunning();
     const keys = this.keys;
@@ -966,15 +1084,16 @@ export class SparkDeviceSession implements SparkWalletSession {
     const destination = lnurl ? lnurl.destination : parseSparkDestination(request.destination as string, this.network);
     // A send of a scanned destination pays only what the device reads in the scanned text itself, whatever wallet-api's
     // destination answer named (README "Scanned destination"): nothing is created otherwise.
-    if (!lnurl && request.scanned !== undefined) {
-      checkSparkScannedSend(request.scanned, destination, request, { env: this.options.env ?? 'prd' });
-    }
     const intent = this.sendIntent(request, destination);
+    if (!lnurl)
+      checkSparkScannedSend(request.scanned as string, destination, request, { env: this.options.env ?? 'prd' });
     const { api, token } = this.options;
     const progress = (stage: SparkSendStage, sendId?: string) =>
       options.onProgress?.({ stage, clientRequestId: intent.clientRequestId, ...(sendId ? { sendId } : {}) });
     const check = { network: this.network, ...this.ssp() };
 
+    // What the user started is kept on this device, so a send taken up again is bound to it, not to wallet-api's row.
+    await this.keepRecord(intent.clientRequestId, request);
     progress('creating');
     let row = await this.creatingRequest(() => this.createSend(destination, intent, lookup && request.lookupId));
     /**
@@ -1310,7 +1429,15 @@ export class SparkDeviceSession implements SparkWalletSession {
 
   /** Reads a send by its id, for example after a reload; signs and changes nothing. */
   async readSend(id: string): Promise<SparkSendResult> {
-    return sparkSendResult(await this.stored(id, () => this.options.api.sparkSend(id, this.options.token)));
+    return this.settled(
+      sparkSendResult(await this.stored(id, () => this.options.api.sparkSend(id, this.options.token))),
+    );
+  }
+
+  /** A send that ended needs no record on this device any more. */
+  private async settled(result: SparkSendResult): Promise<SparkSendResult> {
+    if (result.final) await this.dropRecord(result.send.clientRequestId);
+    return result;
   }
 
   /**
@@ -1320,7 +1447,7 @@ export class SparkDeviceSession implements SparkWalletSession {
    */
   async followSend(id: string, options: { timeoutMs?: number } = {}): Promise<SparkSendResult> {
     const first = await this.stored(id, () => this.options.api.sparkSend(id, this.options.token));
-    return this.stored(id, () => this.follow(first, options.timeoutMs));
+    return this.settled(await this.stored(id, () => this.follow(first, options.timeoutMs)));
   }
 
   /**

@@ -19,6 +19,10 @@ import {
   useFakeClock,
   refundJob,
 } from './session-harness';
+import { typedSends } from './typed-sends';
+
+// These tests send to a destination the user typed (typed-sends.ts).
+typedSends();
 
 useFakeClock();
 

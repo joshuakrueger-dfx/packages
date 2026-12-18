@@ -437,6 +437,8 @@ export async function startSession(options: HarnessOptions = {}) {
       .send(
         {
           destination: first.destination,
+          // The text the user scanned: the device pays only what it reads there (README "Scanned destination").
+          scanned: first.destination,
           amountSats: first.amountSats as number,
           clientRequestId: first.clientRequestId as string,
         },

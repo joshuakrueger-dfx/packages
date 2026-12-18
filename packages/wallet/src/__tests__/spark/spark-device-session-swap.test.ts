@@ -41,6 +41,10 @@ import {
   useFakeClock,
 } from './session-harness';
 import type { HarnessOptions, SendShape } from './session-harness';
+import { typedSends } from './typed-sends';
+
+// These tests send to a destination the user typed (typed-sends.ts).
+typedSends();
 
 useFakeClock();
 

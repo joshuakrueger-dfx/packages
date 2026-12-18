@@ -91,6 +91,13 @@ and an `lnurlp` URI as http. Two more variants run by hand, because they live in
 put into the request (`sparkSendRequestOfDestination`, killed by `wallet-api-spark-sends-receive.test.ts`) and not
 passed by `sendDestination` of the store (killed by `spark-wallet.open-sends-receive.test.ts`).
 
+`tools/mutations-u.json` lists the variants of the binding of every send to an input the device holds (U01 to U14;
+README of the wallet, "Scanned destination", resume): a send without anything the device holds run as it is, the
+row's destination and amount over the device's record, a send without a record run as the row, a send without a record
+listed as one to take up, the record of a final, declined or listed final send kept, an unlisted record dropped at once
+or an old record of a listed open send dropped, one namespace for every wallet, nothing stored when a send starts, a
+followed or sent send not settled, and an amount of wallet-api sent for a code without one (R2).
+
 `tools/mutations-f.json` lists the variants of an invoice asked for in fiat (F01 to F07; README of the wallet,
 "Receiving"): wallet-api's sats taken without the fiat check, the check made against wallet-api's fiat amount instead
 of the entered one, the invoice's amount not compared with the converted sats, an amount in fiat taken for the Spark
@@ -111,6 +118,7 @@ node tools/mutate.mjs tools/mutations-h.json
 node tools/mutate.mjs tools/mutations-t.json
 node tools/mutate.mjs tools/mutations-l.json
 node tools/mutate.mjs tools/mutations-s.json
+node tools/mutate.mjs tools/mutations-u.json
 ```
 
 Options: `--out <file>` writes the results as JSON, `--tree <dir>` runs in another checkout, and ids after the file run
