@@ -150,8 +150,10 @@ export interface SparkWalletPreparedSend {
 /**
  * What the device checked of the offer of an LNURL lookup and what the confirmation shows (README of
  * `@dfx.swiss/wallet`, "Scan to pay"). `description` is the `text/plain` entry of the metadata whose SHA-256 the
- * device found as the invoice's description hash: bound to the invoice. `merchant`, `fiat` and `host` come from the
- * offer next to it and are only shown, never bound.
+ * device found as the invoice's description hash: bound to the invoice. Every field is one the device verified, none
+ * is wallet-api's word: `merchant` (the payee) and `fiat` are read from that bound description where it is the DFX
+ * API's text of a payment link (`<payee> - <CCY> <amount>`) of a link the device reads as the DFX API's, else `null`;
+ * `host` is the host of the scanned text (for a lookup: empty without one).
  */
 export interface SparkWalletLnurlShown {
   /** The lookup of wallet-api; empty for an invoice the device fetched itself (`lnurlInvoice`, owner decision D2). */
@@ -160,6 +162,7 @@ export interface SparkWalletLnurlShown {
   /** For a Lightning address the device fetched itself: the address in lower case. */
   address?: string;
   description: string;
+  /** The payee of the DFX API's bound text; `recipientName` is never set by the device (kept for the type). */
   merchant: { displayName?: string; recipientName?: string } | null;
   fiat: { asset: string; amount: number } | null;
   host: string;
@@ -301,7 +304,9 @@ export interface SparkWalletSendOptions {
  *   {@link sparkSendRequestOfSend} takes the same send up, prepares, checks and confirms it again. The user may
  *   decline it instead.
  * - `declineOnly`: not signed yet, but the row has no `clientRequestId` (a send made without one): it cannot be taken
- *   up through `send()`; it is declined or left to expire.
+ *   up through `send()`; it is declined or left to expire. The device's session lists a send this way also when it
+ *   holds no record of it, and when it signed a package of it before (`deviceSigned`: it may still complete, so it is
+ *   not paid again; a new payment needs a new scan).
  * - `final`: `published`, `failed`, `refused`, `expired`.
  */
 export type SparkWalletSendResume = 'follow' | 'takeUp' | 'declineOnly' | 'final';

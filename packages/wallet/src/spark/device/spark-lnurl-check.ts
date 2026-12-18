@@ -58,9 +58,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
-}
+/**
+ * The DFX API's `text/plain` metadata of a payment link: `<payee> - <CCY> <amount>` (for example
+ * `Coffeeshop - CHF 4.5`). Only this text names a payee and a fiat amount the invoice binds.
+ */
+export const DFX_PAYMENT_TEXT = /^(\S(?:.*\S)?) - ([A-Z]{3}) (\d+(?:\.\d+)?)$/;
 
 /** What the device checked of a lookup: the invoice it pays, what the user is shown, and until when it may sign. */
 export interface SparkLnurlCheck {
@@ -112,10 +114,16 @@ function decodeFor(bolt11: string, network: SparkNetwork): Bolt11Info {
  * a description hash equal to the SHA-256 of the offer's metadata (so the metadata text shown is the one the invoice
  * commits to), exactly one payment hash, the one the offer names, and an expiry that has not passed, nor has the
  * offer's. Throws {@link SparkLnurlMismatchError}.
+ *
+ * What it answers to show (`shown`) is only what the device verified: the description and, for a scanned link of the
+ * DFX API of `env` ({@link sparkLnurlDirectHost}) whose description is its text of a payment link
+ * (`<payee> - <CCY> <amount>`, {@link DFX_PAYMENT_TEXT}), the payee as `merchant` and the fiat amount as `fiat`, both
+ * bound by the description hash; `merchant` and `fiat` are `null` otherwise, whatever wallet-api's offer names. `host`
+ * is the host of the scanned text (`scanned`), empty without one; never the offer's `host`.
  */
 export function checkSparkLnurlOffer(
   lookup: Pick<WalletLnurlLookup, 'id' | 'status' | 'offer'>,
-  options: { network?: SparkNetwork; now?: number } = {},
+  options: { network?: SparkNetwork; now?: number; scanned?: string; env?: WalletEnv } = {},
 ): SparkLnurlCheck {
   const network = knownSparkNetwork(options.network);
   const now = options.now ?? Date.now();
@@ -151,15 +159,13 @@ export function checkSparkLnurlOffer(
   if (!(expiresAt > now)) fail('lnurl-expired');
 
   const amountSats = msatToSats(msat as bigint);
-  const merchant = isRecord(offer.merchant) ? offer.merchant : undefined;
-  const displayName = text(merchant?.displayName);
-  const recipientName = text(merchant?.recipientName);
-  const fiatAsset = isRecord(offer.fiat) ? text(offer.fiat.asset) : undefined;
-  const fiatAmount = isRecord(offer.fiat) ? offer.fiat.amount : undefined;
-  const fiat =
-    fiatAsset && typeof fiatAmount === 'number' && Number.isFinite(fiatAmount)
-      ? { asset: fiatAsset, amount: fiatAmount }
-      : null;
+  // Shown only what the device verified (README "Scan to pay"): payee and fiat amount from the metadata text the
+  // invoice's description hash binds, never wallet-api's `merchant` and `fiat` next to it; the host from the scanned
+  // text, never the offer's `host`.
+  const link = options.scanned === undefined ? undefined : sparkLnurlPayRequestUrl(options.scanned);
+  // The payee and fiat amount of the DFX API's text, only for a link the device itself reads as one of the DFX API.
+  const dfx = link !== undefined && options.env !== undefined && sparkLnurlDirectHost(link, options.env);
+  const bound = dfx ? DFX_PAYMENT_TEXT.exec(description) : null;
   return {
     invoice: decoded.invoice,
     destination: { kind: 'bolt11', invoice: decoded.invoice, amountSats },
@@ -169,12 +175,9 @@ export function checkSparkLnurlOffer(
       lookupId: lookup.id,
       kind: String(offer.kind),
       description,
-      merchant:
-        displayName || recipientName
-          ? { ...(displayName ? { displayName } : {}), ...(recipientName ? { recipientName } : {}) }
-          : null,
-      fiat,
-      host: String(offer.host),
+      merchant: bound ? { displayName: bound[1] } : null,
+      fiat: bound ? { asset: bound[2], amount: Number(bound[3]) } : null,
+      host: link?.hostname ?? '',
       amountSats,
       paymentHash: decoded.paymentHash as string,
       expiresAt: new Date(expiresAt).toISOString(),

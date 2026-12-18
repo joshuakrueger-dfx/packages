@@ -251,7 +251,11 @@ export interface SparkDeviceSessionOptions extends SparkNetworkGate {
    * the device fetched, the confirmed amount), by its `clientRequestId` and in a namespace of the wallet's Spark
    * identity. A send taken up again (`send` without a device-held input) is bound to this record, never to the row
    * wallet-api lists; without the record it is refused (`spark-send-unbound`) and `sends()` lists it as decline-only.
-   * A record goes when its send is final or declined. Without this option nothing is stored and no send is taken up.
+   * Before the device signs a package of a send, its record is marked signed (persisted before the signature is
+   * posted): a signed record is never taken up again (`spark-send-signed`), whatever wallet-api lists later, and
+   * `sends()` lists such a send as decline-only with `deviceSigned`. A record goes when its send is final or declined,
+   * at the latest {@link SPARK_SEND_RECORD_MAX_MS} after its last activity, and with {@link forgetSparkSendRecords}
+   * (sign-out). Without this option nothing is stored and no send is taken up.
    */
   sendRecords?: KeyValueStore;
 }
@@ -263,14 +267,48 @@ export class SparkSendUnboundError extends WalletError {
   }
 }
 
+/**
+ * A send this device already signed a package for (its record is marked signed): it is only followed, never signed
+ * again. A new payment needs a new scan, and the earlier one may still complete.
+ */
+export class SparkSendSignedError extends WalletError {
+  constructor() {
+    super(
+      'spark-send-signed',
+      'This device already signed this payment; it may still complete. Do not pay it again; scan the code again only for a new payment',
+    );
+  }
+}
+
 /** The request of a send as the device bound it, kept in `sendRecords` under its `clientRequestId`. */
 interface SparkSendRecord {
   request: Omit<SparkSendRequest, 'clientRequestId'>;
+  /** The last activity of the user's payment on this device: started, taken up again, or signed. */
   storedAt: number;
+  /** When this device signed a package of the send; set (and persisted) before the signature is posted. */
+  signedAt?: number;
+  /** The send at wallet-api whose package this device signed. */
+  sendId?: string;
 }
 
-/** How long a record of a send wallet-api no longer lists is kept (a send that was never created). */
+/** How long an unsigned record of a send wallet-api no longer lists is kept (a send that was never created). */
 export const SPARK_SEND_RECORD_KEEP_MS = 24 * 60 * 60 * 1000;
+/** The longest a record is kept on the device after its last activity (`storedAt`), whatever wallet-api lists. */
+export const SPARK_SEND_RECORD_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The namespace of the index of wallets with records on this device (key: the hex Spark identity). */
+const SPARK_SEND_RECORD_INDEX = 'spark-send-records';
+
+/**
+ * Removes every record of every wallet on this device (`sendRecords` of {@link SparkDeviceSession}), for the sign-out
+ * and the removal of a wallet from the device. A send signed before is then no longer marked on this device.
+ */
+export async function forgetSparkSendRecords(store: KeyValueStore): Promise<void> {
+  for (const identity of await store.keys(SPARK_SEND_RECORD_INDEX)) {
+    await store.clear(`${SPARK_SEND_RECORD_INDEX}:${identity}`);
+  }
+  await store.clear(SPARK_SEND_RECORD_INDEX);
+}
 
 /** How long `send` and `followSend` follow a signed payment to its end. */
 export const SPARK_SEND_FOLLOW_TIMEOUT_MS = 120_000;
@@ -644,6 +682,8 @@ export class SparkDeviceSession implements SparkWalletSession {
    * sign requests of its job get public keys only.
    */
   private readonly boundSends = new Map<string, BoundSend>();
+  /** The request ids of the sends this session signed a package of; never taken up again (`spark-send-signed`). */
+  private readonly signedRequests = new Set<string>();
   /**
    * The hashes the device computed for the leaves of the `prepareClaim` and `prepareTransfer` sign requests it
    * answered, per job: the only hashes `signFrost` signs besides those of {@link packageSighashes} (README "FROST
@@ -927,22 +967,35 @@ export class SparkDeviceSession implements SparkWalletSession {
     for (const row of answer.sends) {
       if (typeof row.clientRequestId !== 'string') continue;
       listed.add(row.clientRequestId);
-      if (sparkSendResume(row) === 'final') await this.dropRecord(row.clientRequestId);
+      if (sparkSendResume(row) === 'final') {
+        await this.dropRecord(row.clientRequestId);
+        records.delete(row.clientRequestId);
+      }
     }
-    // A record of a send wallet-api no longer lists (never created, or long final) goes after a day.
+    // An unsigned record of a send wallet-api no longer lists (never created, or long final) goes after a day; every
+    // record goes at the latest a week after its last activity, whatever wallet-api lists.
     const now = this.now();
     for (const [id, record] of records) {
-      if (!listed.has(id) && now - record.storedAt > SPARK_SEND_RECORD_KEEP_MS) await this.dropRecord(id);
+      const unlisted =
+        !listed.has(id) && record.signedAt === undefined && now - record.storedAt > SPARK_SEND_RECORD_KEEP_MS;
+      if (unlisted || now - record.storedAt > SPARK_SEND_RECORD_MAX_MS) {
+        await this.dropRecord(id);
+        records.delete(id);
+      }
     }
     // An unsigned send this device holds no record of cannot be bound to a scanned code: it is listed without its
     // request id, so it can only be declined (`sparkSendResume` answers `declineOnly`) or paid again by a new scan.
+    // One whose record is marked signed is listed the same way and with `deviceSigned`: this device signed a package
+    // of this payment before, so it is never signed again; it may still complete.
     return {
       ...answer,
-      sends: answer.sends.map((row) =>
-        sparkSendResume(row) === 'takeUp' && !records.has(row.clientRequestId as string)
-          ? { ...row, clientRequestId: null }
-          : row,
-      ),
+      sends: answer.sends.map((row) => {
+        if (sparkSendResume(row) !== 'takeUp') return row;
+        const id = row.clientRequestId as string;
+        const signed = this.signedRequests.has(id) || records.get(id)?.signedAt !== undefined;
+        if (records.has(id) && !signed) return row;
+        return { ...row, clientRequestId: null, ...(signed ? { deviceSigned: true } : {}) };
+      }),
     };
   }
 
@@ -964,12 +1017,40 @@ export class SparkDeviceSession implements SparkWalletSession {
     return records;
   }
 
-  private async keepRecord(clientRequestId: string, request: SparkSendRequest): Promise<void> {
+  private async keepRecord(
+    clientRequestId: string,
+    request: SparkSendRequest,
+    signed?: { signedAt: number; sendId: string },
+  ): Promise<void> {
     const store = this.options.sendRecords;
     const namespace = this.recordNamespace();
     if (!store || !namespace) return;
     const { clientRequestId: _id, ...bound } = request;
-    await store.set(namespace, clientRequestId, { request: bound, storedAt: this.now() } satisfies SparkSendRecord);
+    // `storedAt` is the last time the user acted on the payment here (started, taken up, signed).
+    const record: SparkSendRecord = { request: bound, storedAt: this.now(), ...signed };
+    await store.set(SPARK_SEND_RECORD_INDEX, namespace.slice(SPARK_SEND_RECORD_INDEX.length + 1), true);
+    await store.set(namespace, clientRequestId, record);
+  }
+
+  /**
+   * Marks the send of `clientRequestId` as signed by this device, before the package is signed: in this session, and
+   * in its record (persisted; written again when it went meanwhile). From then on it is never taken up again as a send
+   * (`spark-send-signed`).
+   */
+  private async markSigned(clientRequestId: string, request: SparkSendRequest, sendId: string): Promise<void> {
+    this.signedRequests.add(clientRequestId);
+    await this.keepRecord(clientRequestId, request, { signedAt: this.now(), sendId });
+  }
+
+  /** Refuses a send this device signed a package of before (in this session or in its record). */
+  private async refuseSigned(clientRequestId: string | undefined): Promise<void> {
+    if (clientRequestId === undefined) return;
+    if (this.signedRequests.has(clientRequestId)) throw new SparkSendSignedError();
+    const record = await this.options.sendRecords?.get<SparkSendRecord>(
+      this.recordNamespace() as string,
+      clientRequestId,
+    );
+    if (record?.signedAt !== undefined) throw new SparkSendSignedError();
   }
 
   private async dropRecord(clientRequestId: string | null | undefined): Promise<void> {
@@ -1047,6 +1128,8 @@ export class SparkDeviceSession implements SparkWalletSession {
    * Every send is bound to an input this device holds: the scanned or typed text (`scanned`), a lookup with its
    * scanned text, or an invoice the device fetched itself; a send taken up again runs as the record the device stored
    * when it started (`sendRecords`). Anything else ends with {@link SparkSendUnboundError} before it is created.
+   * A send this device signed a package of before (in this page load, or after a reload by its record) is never
+   * taken up again, also not with a scanned text: it ends with {@link SparkSendSignedError} before anything is asked.
    */
   async send(
     request: SparkSendRequest,
@@ -1057,6 +1140,7 @@ export class SparkDeviceSession implements SparkWalletSession {
     options: SparkSendOptions = {},
   ): Promise<SparkSendResult> {
     this.requireRunning();
+    await this.refuseSigned(request.clientRequestId);
     return this.settled(await this.sendBound(await this.boundRequest(request), confirm, options));
   }
 
@@ -1365,6 +1449,9 @@ export class SparkDeviceSession implements SparkWalletSession {
         // No package is signed without a yes of the user that stands: not for a send declined meanwhile, and not for
         // one whose yes went into a signature before.
         this.requireConfirmed(row.id);
+        // Persisted before the package is signed: whatever wallet-api answers or lists later, this payment is never
+        // signed again as a new send, only followed. A store that fails here ends the send unsigned.
+        await this.markSigned(intent.clientRequestId, request, row.id);
         const signature = {
           type: 'transfer' as const,
           signed: encodeSparkJson(await signer.prepareTransfer(transfer)),
@@ -1471,7 +1558,13 @@ export class SparkDeviceSession implements SparkWalletSession {
       throw new WalletError('spark-amount-invalid', 'The invoice of a payment request fixes its amount');
     }
     const lookup = await this.options.api.lnurlLookup(request.lookupId as string, {}, this.options.token);
-    return checkSparkLnurlOffer(lookup, { network: this.network, now: this.now() });
+    return checkSparkLnurlOffer(lookup, {
+      network: this.network,
+      now: this.now(),
+      // A lookup always comes with its scanned text here (`boundRequest`).
+      scanned: request.scanned as string,
+      env: this.options.env ?? 'prd',
+    });
   }
 
   /**

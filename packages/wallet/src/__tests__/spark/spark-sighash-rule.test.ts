@@ -343,25 +343,26 @@ describe('FROST rule: the hashes of a package end with its confirmation', () => 
   /** The same send again, as wallet-api answers it when it shows it as prepared: with another package. */
   const again = () => [preparedSend({ ...SEND_1, transferId: 't2' }, [transferLeaf('leaf-q')])];
 
-  it('signs no hash of a package after the send was declined, also when the send is confirmed again', async () => {
+  it('signs no hash of a package after the send was declined; the same intent is not signed again', async () => {
     const harness = await confirmedSend();
     await harness.session.declineSend('s-1');
-    // The app sends the same intent again; the server answers the send as prepared, with another package.
+    // The app sends the same intent again; the server would answer the send as prepared, with another package. The
+    // device signed a package of this intent before, so it signs nothing for it any more (A1).
     await harness.openSend(again(), () => true);
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(await harness.frost(JOB, packageRefund('leaf-p'))).toBe(REFUSED);
-    expect(await harness.frost(JOB, packageRefund('leaf-q'))).toBe('signed');
+    expect(await harness.frost(JOB, packageRefund('leaf-q'))).toBe(REFUSED);
     await harness.session.disconnect();
   });
 
-  it('signs no hash of a package of the session before a disconnect, also when the send is confirmed again', async () => {
+  it('signs no hash of a package of the session before a disconnect; the same intent is not signed again', async () => {
     const harness = await confirmedSend();
     await harness.reconnect(katKeys());
     harness.api.sparkSignSend.mockReturnValue(new Promise(() => undefined));
     await harness.openSend(again(), () => true);
-    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(2);
+    expect(harness.signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(await harness.frost(JOB, packageRefund('leaf-p'))).toBe(REFUSED);
-    expect(await harness.frost(JOB, packageRefund('leaf-q'))).toBe('signed');
+    expect(await harness.frost(JOB, packageRefund('leaf-q'))).toBe(REFUSED);
     await harness.session.disconnect();
   });
 });

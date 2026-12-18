@@ -303,15 +303,13 @@ describe('SparkDeviceSession.send: the signature of a send is too large', () => 
     await session.disconnect();
   });
 
-  it('signs nothing more for that send: a repetition of the same payment intent finds it closed', async () => {
+  it('signs nothing more for that send: a repetition of the same payment intent is refused on the device', async () => {
     const { api, signers, session, confirm } = await sending(TOO_LARGE);
-    // The same request id again: wallet-api answers the same send, closed only if the device closed it.
-    api.sparkCreateSend.mockImplementation(async () =>
-      sendRow(api.sparkRefuseSend.mock.calls.length > 0 ? 'refused' : 'prepared'),
-    );
-    const again = await session.send(SEND, confirm);
+    api.sparkCreateSend.mockClear();
+    // The same request id again: the device signed a package of it, so it is never taken up again (A1).
+    await expect(session.send(SEND, confirm)).rejects.toMatchObject({ code: 'spark-send-signed' });
 
-    expect(again).toMatchObject({ outcome: 'refused', final: true, mayPayAgain: true });
+    expect(api.sparkCreateSend).not.toHaveBeenCalled();
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(signers.sparkSigner.prepareTransfer).toHaveBeenCalledTimes(1);
     expect(api.sparkSignSend).toHaveBeenCalledTimes(1);

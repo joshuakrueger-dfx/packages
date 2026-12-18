@@ -332,7 +332,8 @@ describe('SparkDeviceSession.send: the passkey prompt starts in the confirming c
     expect(first.progress.map((step) => step.stage)).not.toContain('verifying');
 
     // A yes without approve() is enough while no passkey is asked.
-    expect((await send(context, () => true).outcome).result?.outcome).toBe('published');
+    const next = { ...REQUEST, clientRequestId: '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f03' };
+    expect((await send(context, () => true, next).outcome).result?.outcome).toBe('published');
     expect(context.passkey.required).toHaveBeenCalledTimes(2);
   });
 

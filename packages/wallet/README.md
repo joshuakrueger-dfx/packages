@@ -1199,11 +1199,24 @@ the lookup and checks its offer itself (`checkSparkLnurlOffer`, `spark-lnurl-che
 - its amount is whole sats and the amount of the offer (`lnurl-amount`): the sats the user confirms are the invoice's;
 - its description hash is the SHA-256 of the offer's metadata (`lnurl-description`); the confirmation shows the
   `text/plain` entry of that metadata as `lnurl.description` of the prepared send, so the merchant and amount text the
-  user reads is the one the invoice commits to. `merchant`, `fiat` and `host` come from the offer and are shown next to
-  it, not bound;
+  user reads is the one the invoice commits to;
 - it carries exactly one payment hash, the one the offer names (`lnurl-payment-hash`);
 - neither the invoice nor the offer's quote has run out (`lnurl-expired`); `lnurl.expiresAt` is the earlier of the
   two.
+
+**What the confirmation shows (security review A2).** Only fields the device verified, never wallet-api's word: the
+invoice's sats (the headline), the bound description, and `host`, the host of the scanned text (`scanned`), never the
+offer's `host`. `merchant` (the payee, `displayName` only) and `fiat` are read from the bound description, and only
+where it is the DFX API's text of a payment link, `<payee> - <CCY> <amount>` (`DFX_PAYMENT_TEXT`, for example
+`Coffeeshop - CHF 4.5`), of a scanned link the device reads as the DFX API's of its `env` (`sparkLnurlDirectHost`);
+otherwise both are `null`, whatever the offer's `merchant` and `fiat` say. The offer's `recipientName` is never shown.
+
+The quote id of the direct check (D1) is wallet-api's (`offer.quote.id`), and so is the amount, the invoice's sats
+the user confirmed. Neither needs the device's trust: the DFX API answers the callback of the scanned link with the
+invoice of that quote for that amount, and the device signs only when that invoice is exactly the one it is about to
+pay (`lnurl-direct`). A quote id or amount wallet-api made up gets no invoice or another one from the DFX API, and
+nothing is signed; the DFX API binds the payment of the link to its own quote, whose amount and currency are the text
+the invoice's description hash binds. The sats stay the headline of the confirmation.
 
 The send is bound to this invoice: wallet-api must prepare the send of this lookup with exactly this invoice as its
 destination and in its stored offer (`lnurl-send`), the package must pay it (`target`, as every send) and its refunds
@@ -1270,6 +1283,16 @@ check the address; the request is a plain CORS `GET` without cookies, login or p
 for the payment the user confirms, and a reply that is no pay request or no matching invoice pays nothing. It is an
 accepted limit (security review of the scan-to-pay heads, finding #4); wallet-api itself sends no request there.
 
+**Scanning contacts the third-party server before the confirmation (security review A7).** For a Lightning address or
+an LNURL-pay of another server (D2) the device asks the scanned server for its pay request as soon as the code is
+scanned, before the user confirms anything, and for the invoice once the amount is entered, as other LNURL wallets do.
+That server therefore learns that someone scanned its code, and when: the IP address of the device, the time, and the
+browser's usual request headers (no cookies, no login, no payer data, no amount before it is entered). The user does
+not choose the server beyond scanning its code. The name-based host filter (`sparkLnurlServerHost`, above) is the only
+filter before that request: it refuses IP literals, `localhost`, local suffixes and other ports, but not a public name
+that resolves to a private address, and it does not judge whether the server is honest; only the checks of the invoice
+do (amount, description hash, network, expiry).
+
 ### Scanned destination
 
 wallet-api's destination answer (`POST /wallet/destination`) says what a scanned, pasted or typed text is. The device
@@ -1303,8 +1326,24 @@ does not take that answer's word for it: it reads the scanned text itself and pa
   builds it from wallet-api's row) runs as that record, never with the row's destination or amount; the lookup and
   the fetched invoice are checked again as at the start. `sends()` lists an unsigned send without a record (another
   device, a reload in a fresh profile, a send wallet-api made up) without its request id, so `sparkSendResume` answers
-  `declineOnly`: it can be declined, or paid by scanning the code again. A record goes when its send is final
-  (`send`, `readSend`, `followSend`, `sends`), when it is declined, and a day after wallet-api stopped listing it.
+  `declineOnly`: it can be declined, or paid by scanning the code again.
+- One payment, one signed package (security review A1): before the device signs a package of a send, it marks the
+  send's record signed (`signedAt`, `sendId`) and waits until the store holds it; a store that fails ends the send
+  unsigned. The session also keeps the mark in memory for the page load, so it holds without `sendRecords` too. A send
+  marked signed is never taken up again: `send` with its `clientRequestId` ends with `spark-send-signed`
+  (`SparkSendSignedError`) before anything is created or asked, also when the request carries the scanned text again
+  ("Try again" in the same page load) and whatever wallet-api lists (`unknown`, `publishing`, or the same payment as
+  `prepared` with a new send id). `sends()` lists such a row without its request id and with `deviceSigned: true`:
+  decline-only, and the app warns that the earlier payment may still complete. A new payment needs a new scan (a new
+  request id); the app says that the earlier one may still complete. What is signed is only followed
+  (`followSend`, `readSend`).
+- Retention (security review A3): a record goes when its send is final (`send`, `readSend`, `followSend`, `sends`), when
+  it is declined, an unsigned record a day after wallet-api stopped listing it (`SPARK_SEND_RECORD_KEEP_MS`), and every
+  record at the latest a week after its last activity (stored or signed; `SPARK_SEND_RECORD_MAX_MS`), whatever
+  wallet-api lists. After that week a signed send that wallet-api still lists unsigned is decline-only without the
+  `deviceSigned` warning (its invoice has long run out). `forgetSparkSendRecords(store)` removes the records of every
+  wallet on the device (an index `spark-send-records` names the wallets); the app calls it at the sign-out and when
+  the user switches to another passkey on the device, not at the idle lock, after which the same wallet resumes.
 
 ### Spark network
 
